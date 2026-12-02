@@ -1,3 +1,4 @@
+import warnings
 import numpy as np
 import pandas as pd
 import seaborn as sns
@@ -6,13 +7,27 @@ from pathlib import Path
 from scipy.optimize import linear_sum_assignment
 from reticulate_tree import ReticulateTree
 
+# Methods that can only infer a single reticulation by design.
+# Exported so downstream scripts can check method membership.
+# For these methods, Jaccard metrics use best-match-only (no penalty for
+# unmatched reticulations in the reference network).
+SINGLE_RETICULATION_METHODS = {'grampa'}
+
 '''
-bug in the edit distance calculation, it doesn't match internal nodes and it does in fact mess up the score
-must check that the GED for the polyphest's mul2net is OK...
+Edit distance: fixed in ReticulateTree.get_edit_distance (it took the first,
+loose upper bound of nx.optimize_graph_edit_distance instead of the minimum).
+Still to check: the GED inside Polyphest's mul2net folding (polyphest_multree_to_dag).
 '''
 
 def compare_num_rets(ret_count_A, ret_count_B):
-    return abs(ret_count_A - ret_count_B)
+    """
+    Return signed difference: ret_count_B - ret_count_A (predicted - truth).
+    Positive = over-estimation, Negative = under-estimation.
+    Also returns absolute difference for backward compatibility.
+    """
+    signed_diff = ret_count_B - ret_count_A
+    abs_diff = abs(signed_diff)
+    return {'signed': signed_diff, 'abs': abs_diff}
 
 def j_dist(intersect, union):
     return 0.0 if union == 0 else 1.0 - (intersect / union)
@@ -45,6 +60,23 @@ def compare_ploidy_diff(leaf_counts_A, leaf_counts_B):
         union += max(c1, c2)
     
     return {'dist': j_dist(intersect, union), 'FP': FP, 'FN': FN, 'TP': TP}
+
+def compare_polyploid_species(leaf_counts_A, leaf_counts_B):
+    '''
+    Jaccard distance on the sets of polyploid species (species with >1 copy).
+    Binary metric: only cares about WHICH species are polyploid, not copy counts.
+    Returns float distance in [0, 1]. 0 = same polyploid species, 1 = completely different.
+    '''
+    polyploids_A = {sp for sp, count in leaf_counts_A.items() if count > 1}
+    polyploids_B = {sp for sp, count in leaf_counts_B.items() if count > 1}
+
+    if len(polyploids_A) == 0 and len(polyploids_B) == 0:
+        return 0.0  # Both diploid-only — perfect agreement
+
+    intersection = len(polyploids_A & polyploids_B)
+    union = len(polyploids_A | polyploids_B)
+    return 1.0 - (intersection / union) if union > 0 else 1.0
+
 
 def jaccard(a, b):
     '''Jaccard similarity between two sets; 1.0 if both empty.'''
@@ -109,13 +141,14 @@ def compute_leaves_stats(sets1, sets2, row_ind, col_ind, debug=False):
     # sum up totals
     totals = {}
     totals['dist'] = sum(j_dist(inter, lenA + lenB - inter) for inter, lenA, lenB in stats)
-    totals['FP'] = sum((lenB - inter) / lenB for inter, _, lenB in stats)
-    totals['FN'] = sum((lenA - inter) / lenA for inter, lenA, _ in stats)
+    # Handle zero-division when networks have no reticulations/polyploids
+    totals['FP'] = sum((lenB - inter) / lenB if lenB > 0 else 0.0 for inter, _, lenB in stats)
+    totals['FN'] = sum((lenA - inter) / lenA if lenA > 0 else 0.0 for inter, lenA, _ in stats)
 
     if debug:
         print('dists:', [j_dist(inter, lenA + lenB - inter) for inter, lenA, lenB in stats])
-        print('FPs:', [(lenB - inter) / lenB for inter, _, lenB in stats])
-        print('FNs:', [(lenA - inter) / lenA for inter, lenA, _ in stats])
+        print('FPs:', [(lenB - inter) / lenB if lenB > 0 else 0.0 for inter, _, lenB in stats])
+        print('FNs:', [(lenA - inter) / lenA if lenA > 0 else 0.0 for inter, lenA, _ in stats])
 
     return totals
 
@@ -140,28 +173,41 @@ def compute_sisters_stats(sisters1, sisters2, keys1, keys2, row_ind, col_ind, de
 
     return totals
 
-def correct_and_normalize_stats(totals, max_len, intersect_len, len1, len2, debug=False):
+def correct_and_normalize_stats(totals, max_len, intersect_len, len1, len2, debug=False, partial_match=False):
     '''
     Normalize total_dist, total_FP, total_FN by max_len and account for unmatched groups.
     Modifies the `totals` dict in place.
     Assumes that at most one input set is empty (i.e., max_len > 0).
     totals = {'dist': float, 'FP': float, 'FN': float}
-    '''
-    # account for unmatched groups
-    totals['dist'] += (max_len - intersect_len) # unmatched groups count as full distance
-    totals['FP'] += max(0, max_len - len1) # unmatched groups in set2 count as full FP
-    totals['FN'] += max(0, max_len - len2) # unmatched groups in set1 count as full FN
 
-    # normalize by max number of groups
-    totals['dist'] /= max_len
-    totals['FP'] /= max_len
-    totals['FN'] /= max_len
+    If partial_match=True, normalize by the number of matched pairs (intersect_len)
+    instead of max_len and skip the unmatched penalty.  This is fair for methods
+    that can only infer a limited number of reticulations (e.g. GRAMPA).
+    '''
+    if partial_match and intersect_len > 0:
+        # No penalty for unmatched groups; normalize by matched pairs only
+        totals['dist'] /= intersect_len
+        totals['FP'] /= intersect_len
+        totals['FN'] /= intersect_len
+    else:
+        # Standard: account for unmatched groups
+        totals['dist'] += (max_len - intersect_len) # unmatched groups count as full distance
+        totals['FP'] += max(0, max_len - len1) # unmatched groups in set2 count as full FP
+        totals['FN'] += max(0, max_len - len2) # unmatched groups in set1 count as full FN
+
+        # normalize by max number of groups
+        totals['dist'] /= max_len
+        totals['FP'] /= max_len
+        totals['FN'] /= max_len
 
     if debug:
-        print(f'Corrections: dist +{(max_len - intersect_len)}, FP +{max(0, max_len - len1)}, FN +{max(0, max_len - len2)}')
-        print(f'Corrected norm. stats: dist={totals['dist']:.4f}, FP={totals['FP']:.4f}, FN={totals['FN']:.4f}')
+        mode = 'partial' if partial_match else 'standard'
+        print(f'Corrections ({mode}): dist +{(max_len - intersect_len) if not partial_match else 0}, '
+              f'FP +{max(0, max_len - len1) if not partial_match else 0}, '
+              f'FN +{max(0, max_len - len2) if not partial_match else 0}')
+        print(f'Corrected norm. stats: dist={totals["dist"]:.4f}, FP={totals["FP"]:.4f}, FN={totals["FN"]:.4f}')
 
-def match_and_compare(leaves1, leaves2, sisters1=None, sisters2=None, precomputed_match=None, debug=False):
+def match_and_compare(leaves1, leaves2, sisters1=None, sisters2=None, precomputed_match=None, debug=False, partial_match=False):
     '''
     Leaves mode:
         (1 - Total Jaccard) over matched reticulation leaf sets.
@@ -199,7 +245,7 @@ def match_and_compare(leaves1, leaves2, sisters1=None, sisters2=None, precompute
     else:
         raise ValueError(f'Unknown mode: {mode}')
 
-    correct_and_normalize_stats(totals, max_len, len(row_ind), len(sets1), len(sets2), debug=debug)
+    correct_and_normalize_stats(totals, max_len, len(row_ind), len(sets1), len(sets2), debug=debug, partial_match=partial_match)
 
     # NOTE: true positives (TP) can't be derived as 1 - tot_dist in this case, because
     # the denominator is different in each case (unmatched groups count as full distance/FP/FN).
@@ -207,7 +253,7 @@ def match_and_compare(leaves1, leaves2, sisters1=None, sisters2=None, precompute
     # eg:
     # tot_TP_prec = sum(inter / a_len if a_len else 0.0 for inter, a_len, _ in stats)
     # tot_TP_rec  = sum(inter / b_len if b_len else 0.0 for inter, _, b_len in stats)
-    
+
     '''
 Clustering A: A1={1,2,3} (size 3), A2={4} (size 1) — 2 clusters
 Clustering B: B1={1,2} (size 2), B2={6,4,5} (size 3) — 2 clusters
@@ -230,46 +276,154 @@ Rec = TP / (TP + FN) = (2, 1) / (2, 1 + 1, 0) = 2/3 + 1 = 5/3 -> /2 = 0.8333
 
     return totals
 
-def pairwise_compare(obj1, obj2, df=None):
+# Distinct mu precondition failures already reported, so a run warns once per
+# reason instead of thousands of times for the same cause.
+_MU_REPORTED = set()
+
+
+def compare_mu(obj1, obj2):
+    '''
+    mu-distance columns for one pair.
+
+    Only the normalized distance is reported, since that is the one comparable
+    across networks of different sizes. The published unnormalized count stays
+    available as get_mu_distance(normalize=False); reporting both doubled the
+    cost because each call rebuilds both representations.
+
+    A pair on mismatched taxa, or whose networks fall outside the semi-binary
+    stack-free class of Theorem 1, cannot be scored. Raising would discard the
+    other metrics for that pair, which are still valid, so instead the distance
+    is NaN and mu_scored is 0.0.
+
+    Every value returned here must be numeric. Metrics land in a long-format
+    'value' column that aggregate_replicates runs mean/std/min/max over, and a
+    string there raises TypeError and takes the whole summary down. That is why
+    the reason is emitted as a warning rather than returned as a column.
+
+    mu_scored exists so the loss is countable: its mean over a group is the
+    fraction of pairs that could be scored, which appears in every summary
+    table. Without it a mean over mu_distance would quietly skip the failures
+    and only n_valid would record them.
+
+    Only precondition failures are caught. Anything else propagates.
+    '''
+    try:
+        return {
+            'mu_distance': obj1.get_mu_distance(obj2, normalize=True),
+            'mu_scored':   1.0,
+        }
+    except ValueError as exc:
+        reason = str(exc)
+        key = reason.split('.')[0]
+        if key not in _MU_REPORTED:
+            _MU_REPORTED.add(key)
+            warnings.warn(f'mu-distance not computed for at least one pair: {reason}',
+                          RuntimeWarning, stacklevel=2)
+        return {
+            'mu_distance': float('nan'),
+            'mu_scored':   0.0,
+        }
+
+
+def pairwise_compare(obj1, obj2, df=None, partial_match=False, edit_distance=True):
     '''
     Compare two ReticulateTree objects (or their cached rows in df).
     If df is provided, obj1/obj2 are treated as row labels (names).
+
+    edit_distance=True (default, as in the original version) includes the
+    graph edit distance of the folded networks, exact (ReticulateTree.
+    get_edit_distance). It is NP-hard and can run for very long on large
+    networks: pass edit_distance=False to skip it (the benchmark scripts
+    disabled it), or compute it separately with a timeout.
+
+    If partial_match=True, Jaccard metrics (ret_leaf_jaccard, ret_sisters_jaccard)
+    normalize by matched pairs only, with no penalty for unmatched reticulations.
+    This is used for methods that can only infer a limited number of reticulations.
     '''
     if df is not None:
         row1, row2 = df.loc[obj1], df.loc[obj2]
         precomputed = run_hungarian_on_groups(row1['reticulation_leaves'].values(),
                                                             row2['reticulation_leaves'].values())
+
+        # Get reticulation count comparison (returns dict with 'signed' and 'abs')
+        num_rets_comparison = compare_num_rets(row1['reticulation_count'], row2['reticulation_count'])
+
         return {
-            'edit_distance':        row1['object'] - row2['object'],
-            'num_rets_diff':        compare_num_rets(row1['reticulation_count'], row2['reticulation_count']),
-            'ploidy_diff':          compare_ploidy_diff(row1['leaf_counts'], row2['leaf_counts']),
-            'ret_leaf_jaccard':     match_and_compare(row1['reticulation_leaves'], row2['reticulation_leaves'],
-                                        precomputed_match = precomputed),
-            'ret_sisters_jaccard':  match_and_compare(row1['reticulation_leaves'], row2['reticulation_leaves'],
-                                        row1['reticulation_sisters'], row2['reticulation_sisters'], precomputed),
+            **({'edit_distance': row1['object'] - row2['object']} if edit_distance else {}),
+            # Superseded by mu_distance below. The mu-representation is a metric on
+            # semi-binary stack-free orchard networks, is exact rather than an
+            # approximation, and cannot depend on Newick child order. Kept here,
+            # and in ReticulateTree, so it can be switched back on for comparison.
+            # 'edit_distance_multree':    row1['object'].get_edit_distance_multree(row2['object']),  # on MUL-trees
+            'num_rets_diff':            num_rets_comparison['abs'],  # Absolute difference (backward compatible)
+            'num_rets_bias':            num_rets_comparison['signed'],  # NEW: Signed difference (bias)
+            'ploidy_diff':              compare_ploidy_diff(row1['leaf_counts'], row2['leaf_counts']),
+            'polyploid_species_jaccard': compare_polyploid_species(row1['leaf_counts'], row2['leaf_counts']),
+            'ret_leaf_jaccard':         match_and_compare(row1['reticulation_leaves'], row2['reticulation_leaves'],
+                                        precomputed_match = precomputed, partial_match=partial_match),
+            'ret_sisters_jaccard':      match_and_compare(row1['reticulation_leaves'], row2['reticulation_leaves'],
+                                        row1['reticulation_sisters'], row2['reticulation_sisters'], precomputed,
+                                        partial_match=partial_match),
+            # *_matched normalise over matched pairs only, so a reticulation the
+            # method never found costs nothing. They answer "were the ones it found
+            # right", where the penalised columns answer "did it find them". These
+            # use partial_match=True for every method, so unlike the columns above
+            # they mean the same thing in every row and compare across methods.
+            'ret_leaf_jaccard_matched': match_and_compare(row1['reticulation_leaves'], row2['reticulation_leaves'],
+                                        precomputed_match=precomputed, partial_match=True),
+            'ret_sisters_jaccard_matched': match_and_compare(row1['reticulation_leaves'], row2['reticulation_leaves'],
+                                        row1['reticulation_sisters'], row2['reticulation_sisters'], precomputed,
+                                        partial_match=True),
+            **compare_mu(row1['object'], row2['object']),
         }
     # object-based comparison
     precomputed = run_hungarian_on_groups(obj1.get_reticulation_leaves().values(), obj2.get_reticulation_leaves().values())
+
+    # Get reticulation count comparison (returns dict with 'signed' and 'abs')
+    num_rets_comparison = compare_num_rets(obj1.get_reticulation_count(), obj2.get_reticulation_count())
+
     return {
-        'edit_distance':            obj1 - obj2,
-        'num_rets_diff':            compare_num_rets(obj1.get_reticulation_count(), obj2.get_reticulation_count()),
+        **({'edit_distance': obj1 - obj2} if edit_distance else {}),
+        # (edit_distance: NP-hard, can hang on large trees; see edit_distance above)
+        # Superseded by mu_distance below. The mu-representation is a metric on
+        # semi-binary stack-free orchard networks, is exact rather than an
+        # approximation, and cannot depend on Newick child order. Kept here,
+        # and in ReticulateTree, so it can be switched back on for comparison.
+        # 'edit_distance_multree':    obj1.get_edit_distance_multree(obj2),  # edit distance on MUL-trees
+        'num_rets_diff':            num_rets_comparison['abs'],  # Absolute difference (backward compatible)
+        'num_rets_bias':            num_rets_comparison['signed'],  # NEW: Signed difference (bias)
         'ploidy_diff':              compare_ploidy_diff(obj1.get_leaf_counts(), obj2.get_leaf_counts()),
+        'polyploid_species_jaccard': compare_polyploid_species(obj1.get_leaf_counts(), obj2.get_leaf_counts()),
         'ret_leaf_jaccard':         match_and_compare(obj1.get_reticulation_leaves(), obj2.get_reticulation_leaves(),
-                                        precomputed_match = precomputed),
+                                        precomputed_match = precomputed, partial_match=partial_match),
         'ret_sisters_jaccard':      match_and_compare(obj1.get_reticulation_leaves(), obj2.get_reticulation_leaves(),
-                                        obj1.get_reticulation_sisters(), obj2.get_reticulation_sisters(), precomputed),
+                                        obj1.get_reticulation_sisters(), obj2.get_reticulation_sisters(), precomputed,
+                                        partial_match=partial_match),
+        # *_matched normalise over matched pairs only, so a reticulation the
+        # method never found costs nothing. They answer "were the ones it found
+        # right", where the penalised columns answer "did it find them". These
+        # use partial_match=True for every method, so unlike the columns above
+        # they mean the same thing in every row and compare across methods.
+        'ret_leaf_jaccard_matched': match_and_compare(obj1.get_reticulation_leaves(), obj2.get_reticulation_leaves(),
+                                        precomputed_match=precomputed, partial_match=True),
+        'ret_sisters_jaccard_matched': match_and_compare(obj1.get_reticulation_leaves(), obj2.get_reticulation_leaves(),
+                                        obj1.get_reticulation_sisters(), obj2.get_reticulation_sisters(), precomputed,
+                                        partial_match=True),
+        **compare_mu(obj1, obj2),
     }
 
 def are_identical(obj1, obj2):
     '''
     Check if two ReticulateTree objects are identical by comparing the measurements.
     '''
-    # Compare all 6 measurements
+    # Compare all measurements
     comp = pairwise_compare(obj1, obj2)
     print(f'Comparison vector: {comp.values()}')
     # Edit distancd is bugged probably due to internal nodes being unmatched...
+    # num_rets_diff now returns absolute difference, num_rets_bias returns signed difference
     return (#comp['edit_distance'] == 0 and
             comp['num_rets_diff'] == 0 and
+            comp['num_rets_bias'] == 0 and
             comp['ploidy_diff']['dist'] == 0.0 and
             comp['ret_leaf_jaccard']['dist'] == 0.0 and
             comp['ret_sisters_jaccard']['dist'] == 0.0)

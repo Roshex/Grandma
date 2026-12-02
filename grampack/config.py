@@ -32,7 +32,7 @@ class GranMetadata:
     github: str = "https://github.com/Roshex/Grandma"
     http: str = "TBD"
     release: str = "TBD 2026"
-    version: str = "2.5.1"
+    version: str = "2.6.0"
 
     # GRAMPA Source Metadata
     source_authors: str = "Gregg Thomas, S. Hussain Ather, Matthew Hahn"
@@ -178,7 +178,6 @@ class TaskConfig:
     predefined_rets: Dict[int, List[Tuple[str, str]]] = field(default_factory=dict)
     # For tracking multiple MT selection searches (i.e., not a simple greedy selection)
     search_state_id: str = "S0"
-    prev_score: Optional[float] = None
 
     def __post_init__(self):
         """Validate the optim bitmask right after dataclass initialization."""
@@ -236,18 +235,6 @@ class TaskConfig:
         return replace(self, **changes)
 
 # --- Utility Functions ---
-
-def decode_optim(optim: int) -> Tuple[bool, bool, bool, bool]:
-    """
-      bit 0 (+1)  dedup_gts    one representative per class of isomorphic gene trees
-      bit 1 (+2)  use_gray     Gray-code enumeration of ambiguous groups / units
-      bit 2 (+4)  use_sweep    target sweep for single-target candidates
-      bit 3 (+8)  use_exact    exact unit states (see core.unit_states); without it
-                               both engines reproduce GRAMPA's collapsing exactly.
-    """
-    if not isinstance(optim, int) or not (0 <= optim <= 15):
-        raise ValueError(f"Invalid optimization level: {optim}. Must be 0-15.")
-    return bool(optim & 1), bool(optim & 2), bool(optim & 4), bool(optim & 8)
 
 def load_history_ng(history_file: Path) -> Dict[Tuple[Any, int], Any]:
     """Loads and deserializes the iteration history."""
@@ -634,7 +621,9 @@ class InitParser:
                  "incompatibility with full/mixed modes.")
         
         g_algo.add_argument('--optim', dest='optim', type=int, default=0,
-            help="Developer option for optimization level. 0 = default, 1 = deduplication only, 2 = backbone only, 3 = combined optimizations.")
+            help="Developer option for optimization level. Bitmask: 0 = none, 1 = dedup GTs, 2 = gray-code enumeration, 4 = target sweep, 8 = exact unit states. "
+                 "Default = 0. For example, --optim 3 enables dedup and gray-code, but not target sweep or exact unit states. "
+                 "Exact unit states (bit 8) is required for exact reproduction of GRAMPA's collapsing behavior. Note: --unit-rule maximal without exact grouping is NOT sound.")
         g_algo.add_argument('--disable-dedup-below', dest='disable_dedup_below', type=float, default=0.05, metavar='FRAC',
             help="Duplicate fraction below which gene-tree de-duplication is disabled for "
                 "SUBSEQUENT iterations of a serial chain. The map is always used in the task "
@@ -656,9 +645,9 @@ class InitParser:
         g_flow.add_argument("-m", "--mode", type=str, default="single",
             help="Execution mode. Supported options: "
                  "single: Simple run with a single iteration, equivalent to running Grampa [default]. "
-                 "full: Fully sequential search allowing for nested hybridization event inference [computationally expensive]. "
+                 "serial (alias: full): Fully sequential search allowing for nested hybridization event inference [computationally expensive]. "
                  "split: Binary split search reducing each depth into outer/inner subproblems [cheap; supports subproblem parallelism]. "
-                 "mixed-<int>: Start with full mode, then switch to split mode after <int> iterations [default w/o int: mixed-3]. "
+                 "mixed-<int>: Start with serial mode, then switch to split mode after <int> iterations [default w/o int: mixed-3]. "
                  "label-sp: Only label input species tree internal nodes. "
                  "repair: Load and repair input trees (defaults to '-r best'), export them, and exit. "
                  "count-mts: Count possible MUL-trees only. "
@@ -831,6 +820,11 @@ class InitParser:
         # Priority 1: Direct --mode selection (if not single)
         if mode != "single" and num_set_legacy:
             self.logger.log("Flag --mode overrides legacy flags!", 'w')
+
+        # 'serial' is the name used for the fully sequential regime (split vs serial);
+        # 'full' remains the internal name and a valid alias.
+        if mode == "serial":
+            mode = "full"
 
         # Parse Complex / Modern Modes
         if mode.startswith("mixed"):
@@ -1298,7 +1292,10 @@ class InitParser:
                 except NotImplementedError:
                     n_procs = 1
 
-        _, _, use_sweep, use_exact = decode_optim(args.optim)
+        optim = args.optim
+        if not isinstance(optim, int) or not (0 <= optim <= 15):
+            raise ValueError(f"Invalid optimization level: {optim}. Must be 0-15.")
+        _use_dedup, _use_gray, use_sweep, use_exact = bool(optim & 1), bool(optim & 2), bool(optim & 4), bool(optim & 8)
 
         # --- Build Global Context ---
         ctx = GlobalContext(

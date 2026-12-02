@@ -1823,22 +1823,41 @@ class GeneTreeManager:
         return False
 
     def _check_registry_safety(self, registry_path: Path, registry: NameRegistry) -> bool:
-        """Registry Persistence Logic"""
-        registry_loaded = False
-        
-        # Try to load the registry snapshot from the previous run
-        if registry_path.exists() and not self.tcf.overwrite:
-            try:
-                with open(registry_path, 'rb') as f:
-                    saved_state = pickle.load(f)
-                    registry.set_state(saved_state)
-                registry_loaded = True
-            except Exception as e:
-                self.logger.log(f"Could not load registry pickle ({e}). Regenerating all groups.", 'w')
-        
-        # If we couldn't load the registry, we cannot trust the group pickles 
-        # (they contain IDs that map to the old registry) -> overwrite them.
-        return not registry_loaded
+        """
+        Registry persistence. Returns True when the group pickles on disk must be
+        regenerated (their name IDs cannot be trusted against the live registry).
+
+        A registry only ever GROWS, so IDs stay valid exactly when one registry is a
+        prefix of the other:
+          * live is a prefix of the snapshot (a resumed run re-registering the same
+            inputs): adopt the snapshot - it extends the live registry, so every flat tree
+            already built stays valid - and reuse the pickles;
+          * the snapshot is a prefix of live (an earlier collapse in THIS task wrote it,
+            e.g. the sweep's eager multi-target MTs before its winners): keep the live
+            registry and reuse the pickles. Loading the snapshot here would roll the
+            registry back and orphan every ID registered since - the flat trees built in
+            between would then point at missing or different names;
+          * otherwise the snapshot belongs to some other registry: keep live, regenerate.
+        """
+        if not registry_path.exists() or self.tcf.overwrite:
+            return True
+        try:
+            with open(registry_path, 'rb') as f:
+                saved_state = pickle.load(f)
+            _saved_s2i, saved_i2s = saved_state
+        except Exception as e:
+            self.logger.log(f"Could not load registry pickle ({e}). Regenerating all groups.", 'w')
+            return True
+
+        live_i2s = registry.get_state()[1]
+        n = min(len(saved_i2s), len(live_i2s))
+        if list(saved_i2s[:n]) != list(live_i2s[:n]):
+            self.logger.log("Registry snapshot on disk does not match this run's name registry. "
+                            "Regenerating all groups.", 'w')
+            return True
+        if len(saved_i2s) > len(live_i2s):
+            registry.set_state(saved_state)
+        return False
 
     def handle_pickles(self) -> None:
         """Handles post-iteration pickle cleanup or compression."""

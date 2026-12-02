@@ -88,6 +88,12 @@ def task_worker(
     task = Task(iter_ctx, logger=iter_logger)
     res, updates = task.execute(iter_tcf)
 
+    # Only the selected MUL-trees are read downstream (events, maps, the best tree); on
+    # the pairwise path the result otherwise carries every candidate, which is pickled
+    # back whenever the task ran in a pool worker.
+    if res is not None:
+        res = res.trimmed()
+
     return task_id, res, updates, iter_logger.inheritance, search_state_id
 
 # --- Core Classes --- #
@@ -114,11 +120,18 @@ class Task:
         self.gene_mgr = None
              
     def reconciler_uses_sweep(self, tcf: TaskConfig) -> bool:
-        """The sweep only models a single graft into a singly labelled species tree, so it
-        is available at depth 0 only. Iterative modes fall back to the standard path."""
+        """
+        The sweep models ONE graft of a donor clade above ONE target, on a species tree
+        that is singly labelled in name space. Every task the iterative modes create
+        satisfies that: serial relabelling renames each copy (A -> A|i.k) and split
+        partitioning trims copies, so no task's input carries two leaves of one name.
+        Candidates that do need several simultaneous grafts (multi-target MTs, nesting
+        'model') are never swept: run_sweep routes them to PairwiseRecon in the same index
+        space. A raw multi-labelled input is rejected inside run_sweep, and predefined
+        reticulations (MUL-tree input) take the standard path here.
+        """
         return tcf.use_sweep and tcf.mode not in ("st-only", "check-nums", "repair") \
-            and not getattr(tcf, 'predefined_rets', None) \
-            and getattr(tcf, 'depth', 0) == 0
+            and not getattr(tcf, 'predefined_rets', None)
     
     def execute(self, tcf: TaskConfig) -> Tuple[Optional[TaskResult], Dict[str, Any]]:
 
@@ -188,8 +201,10 @@ class Task:
                 step_result = self.reconciler.run_sweep(
                     mt_space, self.spec_tree, self.gene_trees,
                     self.registry, self.gene_mgr, self.mul_mgr)
-                """if step_result is None:
-                    return self.logger.end_report(), {}"""
+                if step_result is None:
+                    # Nothing to score: no candidate placement survived the constraints
+                    # (e.g. ploidy priors), or no gene tree survived the cap.
+                    return self.logger.end_report(), {}
             else:
                 # Collapse & Filter Groups
                 # Note: In iterative modes, we are filtering the *memory* gene trees, 
@@ -281,7 +296,7 @@ class Engine:
         if run_mode == "mixed":
             final_smtree = self.run_mixed()
         elif run_mode == "full":
-            final_smtree, _ = self.run_full()
+            final_smtree = self.run_full()
         elif run_mode == "split":
             final_smtree = self.run_split()
         else:
@@ -314,404 +329,364 @@ class Engine:
             return min_mult.mt
         return None
 
-    def run_mixed(self) -> SmrtTree:
-        """
-        Executes Full mode until iteration N, then switches to Split mode.
-        """
-        self.flow_logger.log(f"Starting Mixed Mode: Full until iter {self.ctx.mixed_switch}, then Split.", 'i')
-        
-        full_limit = self.ctx.mixed_switch
-        
-        # Run Full Mode up to switch point
-        self.flow_mgr.mode = "full"
-        last_st, last_gts = self.run_full(limit_override=full_limit)
-        
-        if not last_gts:
-            self.flow_logger.log("Full Mode terminated before reaching switch point. Split Mode will not be executed.", 'i')
-            return last_st
-        self.flow_logger.log(f"Switching to Split Mode at iteration {full_limit}.", 'i')
-        
-        # Prepare the root task for split mode. 
-        # The ID is simply the iteration number (e.g., "5"), representing depth 5, index 0 effectively.
-        # Split logic expects "Depth.Index": since we ran linear 0..4, the next depth is 5 (and index 0).
-        root_id = (full_limit, 0)
+    # ------------------------------------------------------------------------------
+    # Shared machinery for the iterative runners (serial / split / mixed)
+    # ------------------------------------------------------------------------------
+    #
+    # All three regimes advance a FRONTIER of independent tasks, one depth at a time:
+    #     payload = (species tree, gene trees, task id (depth, idx), search-state id)
+    # A depth is dispatched as one batch, its events are saved and the beam filters
+    # (lookahead / breadth) applied once over the whole batch, and only then is the next
+    # frontier produced - by relabelling in the serial regime, by partitioning in the
+    # split regime. The final tree is selected once, over every universe searched.
 
-        self.flow_mgr.mode = "split"
-        return self.run_split(initial_payload=(last_st, last_gts, root_id))
-
-    def _run_nested_subproblem(self, mem_st: SmrtTree, mem_gts: Dict[int, SmrtTree], h1_str: str, h2_str: str, fix_dir: Path) -> TaskResult:
-        """Helper to run a constrained nested fix run."""
-        # Use self.tcf as base, explicitly overriding params
-        # Note: verbosity is passed in a quiet context to the Task.
-        
-        fix_tcf = self.tcf.update(
-                        st = mem_st,
-                        gts = mem_gts,
-                        output_dir=fix_dir,
-                        h1_nodes=h1_str, 
-                        h2_nodes=h2_str,
-                        mode="no-st")
-        
-        # Create a quiet context
-        fix_ctx = self.ctx.update(verbosity=0)
-        
-        return Task(fix_ctx, logger=None).execute(fix_tcf)
-        
-    def autocorrect(self, targets: List[str], multree: MulTree, genetrees: Dict[int, SmrtTree], i: int) -> Tuple[MulTree, Dict[int, SmrtTree]]:
+    def _dispatch_batch(self, tasks: List[ConcurrTask], depth: int, perm_tcf: TaskConfig,
+                        label_fn, task_tcfs: Optional[List[TaskConfig]] = None) -> list:
         """
-        Detects nested hybridization by finding 'orphaned' copies of the H-lineage
-        directly in the tree structure using the .match() capability.
-        Returns the corrected MulTree and Gene Trees after iteratively fixing each detected nested copy.
-        """    
-        curr_mt = multree
-        curr_gts = genetrees 
+        Run every task of one batch and return the task_worker tuples.
 
-        self.flow_logger.log(f"Nested Fix: Detected {len(targets)} missing copies to fix: {targets}", 'i')
-        
-        for t_id in range(len(targets)):
-            # Start looking for Copy 2 (but index starts at 0, so start = 1)
+        Cores are shared out as before: with fewer tasks than cores each task gets several
+        (its own WorkPool uses them); with more tasks than cores each task gets one. When
+        only one task can run at a time the batch runs in THIS process - no pool to stand
+        up and nothing pickled back - which is also how the serial regime always ran.
+        Larger species trees are dispatched first, so they receive the remainder cores.
+        """
+        num_tasks = len(tasks)
+        total_procs = self.ctx.num_processes
+        outer_pool_size = min(num_tasks, total_procs)
+        inner_pool_size = max(1, total_procs // outer_pool_size)
+        remainder = total_procs % outer_pool_size
+
+        remainder_str = f" (+1 for {remainder} tasks)" if remainder > 0 else ""
+        self.flow_logger.log(f"Dispatching {num_tasks} task(s) at depth {depth}. Resource strategy: "
+                             f"{outer_pool_size} parallel task(s) x {inner_pool_size}{remainder_str} "
+                             f"core(s) per task", 'i')
+
+        ctx_standard = self.ctx.update(num_processes=inner_pool_size)
+        ctx_remainder = self.ctx.update(num_processes=inner_pool_size + 1)
+
+        def _size(payload: ConcurrTask) -> int:
+            st = payload[0]
+            return len(st.ete_tree) if isinstance(st, SmrtTree) else 0
+
+        order = sorted(range(num_tasks), key=lambda k: _size(tasks[k]), reverse=True)
+        batch_args = []
+        for rank, k in enumerate(order):
+            payload = tasks[k]
+            tcf_k = task_tcfs[k] if task_tcfs is not None else perm_tcf
+            ctx_k = ctx_remainder if rank < remainder else ctx_standard
+            batch_args.append((payload, ctx_k, tcf_k, self.ctx.verbosity, label_fn(payload[2])))
+
+        try:
+            if outer_pool_size == 1:
+                batch_results = []
+                for args in batch_args:
+                    # A task's logger installs itself as sys.excepthook; restore ours.
+                    prev_hook = sys.excepthook
+                    try:
+                        batch_results.append(task_worker(*args))
+                    finally:
+                        sys.excepthook = prev_hook
+            else:
+                # NoDaemonPool lets each worker stand up its own inner pool.
+                with NoDaemonPool(processes=outer_pool_size) as pool:
+                    batch_results = pool.starmap(task_worker, batch_args)
+        except Exception:
+            # Bring every task log of this batch into the main log so the traceback is kept.
+            self.flow_logger.log("A task crashed: assimilating batch logs to retrieve the traceback...",
+                                 'e', kill_on_error=False)
+            for payload, _ctx, tcf_k, _v, _l in batch_args:
+                task_dir = self.ctx.get_task_dir(payload[2], payload[3], is_beam=tcf_k.n_best != 1)
+                self.flow_logger.assimilate(task_dir / f"{tcf_k.run_prefix}.log")
+            raise
+        return batch_results
+
+    @staticmethod
+    def _absorb_updates(perm_tcf: TaskConfig, batch_results: list, serial: bool) -> TaskConfig:
+        """
+        Carry the parsed, run-wide inputs (ploidies, repair='none') from the first task
+        that reports them into the config of the next depth.
+
+        De-duplication latch: relabelling only REFINES the leaf labelling, so along a
+        serial chain the duplicate fraction cannot recover - once a task finds it below
+        threshold, descendants skip even the signature pass. Split partitioning creates
+        duplicates, so the split regime always re-assesses. Speed only, never the result.
+        """
+        latches, absorbed = [], False
+        for _task_id, _res, updates, _inh, _state in batch_results:
+            if not updates:
+                continue
+            updates = dict(updates)
+            latches.append(updates.pop('dedup_latch_next', True))
+            if not absorbed:
+                perm_tcf = perm_tcf.update(**updates)
+                absorbed = True
+        if serial:
+            if latches and any(latches):
+                perm_tcf = perm_tcf.update(dedup_latch=True)
+        else:
+            perm_tcf = perm_tcf.update(dedup_latch=False)
+        return perm_tcf
+
+    def _final_tree(self, split_root: Optional[Tuple[int, int]]) -> SmrtTree:
+        """The tree of the best universe over everything searched (see
+        FlowManager.select_final_tree); the input species tree when no event was accepted
+        and the root task's result was not kept in this run (e.g. a split resume)."""
+        tree = self.flow_mgr.select_final_tree(split_root)
+        if tree is None:
+            self.flow_logger.log("No accepted event in the best universe: returning the input species tree.", 'i')
+            tree = TreeLoader.spec_tree(self.tcf, GranLogger.dummy(), root_str=self.ctx.root_spec)
+        if self.ctx.plot:
+            self.flow_mgr.plot_metrics()
+        return tree
+
+    # ------------------------------------------------------------------------------
+    # Serial (Full) regime
+    # ------------------------------------------------------------------------------
+
+    def autocorrect(self, targets: List[str], multree: MulTree, genetrees: Dict[int, SmrtTree],
+                    i: int, state_id: str, perm_tcf: TaskConfig
+                    ) -> Tuple[MulTree, Dict[int, SmrtTree], str, TaskConfig]:
+        """
+        Rectify / strict_rectify: place the copies of H1 that a nested event leaves
+        missing, one target at a time.
+
+        Each fix j is an ordinary task (i, j) restricted to the single candidate
+        H1 -> target, chained under the state it corrects, and recorded in the history like
+        any event (always accepted). Recording it is what keeps the universe score exact:
+        with the fix's own delta in the chain, the deltas telescope to the final score
+        (Prop. 15a), and the next depth's input score is the fix's output.
+
+        Returns the corrected MulTree, its relabelled gene trees, the state id at the end
+        of the chain, and the (possibly updated) run config.
+        """
+        fm = self.flow_mgr
+        curr_mt, curr_gts, curr_state = multree, genetrees, state_id
+
+        self.flow_logger.log(f"Nested Fix: {len(targets)} missing copies to place for state "
+                             f"{state_id}: {targets}", 'i')
+
+        placed = 0
+        for t_id, target in enumerate(targets):
             j = t_id + 1
 
-            target = targets[t_id]
             h2_loc = curr_mt.mt.get_node(target)
             if h2_loc is None:
                 self.flow_logger.log(f"Nested Fix: Target node '{target}' not found in current MT. Skipping.", 'w')
                 continue
 
-            # If nest_internal_only is True, skip if the target is the most external node in the event that produced it.
-            '''if self.ctx.nesting == "strict_rectify" and self.flow_mgr._check_internality(curr_mt.mt, h2_loc):
-                self.flow_logger.log(f"Nested Fix: Target node '{h2_loc.name}' is root in the smallest event containing it. Skipping due to strict_rectify mode.", 'd')
-                continue'''
+            h1_str = ",".join(curr_mt.h1_node.iter_leaf_names())   # H1 is the reference
+            h2_str = ",".join(h2_loc.iter_leaf_names())             # the missing copy's location
+            self.flow_logger.log(f"Nested Fix {i}.{j}: locating the missing copy at the branch "
+                                 f"leading to {h2_loc.name}", 'i')
 
-            # Trigger Nested Fix
-            self.flow_logger.log(f"Nested Fix: Nested Event Detected! Locating missing copy at the branch leading to {h2_loc.name}", 'i')
-            h1_node = curr_mt.h1_node
-            
-            fix_dir = self.ctx.root_dir / f'{i}.{j}' / 'output'
-            
-            # Run Task to infer reconciliation for this missing copy
-            # We treat the 'Missing Candidate' as the H2 (Target) 
-            # and the current H1 as the source.
-            step = f"Nested Fix Iteration {i}.{j}"
-            self.flow_logger.report_step(step, "In progress...")
+            # mode 'single' (not 'no-st') so the input tree is scored as well: the fix's
+            # delta needs its input score, and that score is a free check of relabelling.
+            fix_tcf = perm_tcf.update(h1_nodes=h1_str, h2_nodes=h2_str, mode="single")
+            batch = self._dispatch_batch([(curr_mt.mt, curr_gts, (i, j), curr_state)], i, fix_tcf,
+                                         lambda t: f"Nested fix {t[0]}.{t[1]}")
+            perm_tcf = self._absorb_updates(perm_tcf, batch, serial=True)
 
-            res, _ = self._run_nested_subproblem(
-                curr_mt.mt, curr_gts,
-                ",".join(h1_node.iter_leaf_names()), # H1 is the reference
-                ",".join(h2_loc.iter_leaf_names()), # H2 is the new found copy
-                fix_dir
-            )
+            rec = fm.assimilate_batch(batch, i, self.tcf.n_best, force_pass=True,
+                                      apply_filters=False, check_serial=perm_tcf)[0]
+            if not rec.events:
+                self.flow_logger.log(f"Nested Fix {i}.{j}: no MUL-tree could be built for H1 -> "
+                                     f"'{target}' (ploidy or redundancy constraints). Copy not placed.", 'w')
+                if rec.res is not None:
+                    rec.iter_logger.end_report(*rec.min_repr)
+                continue
 
-            self.flow_logger.report_step(step, "Success")
+            event = rec.events[0]
+            curr_mt, curr_gts, _ = fm.relabel_problem(
+                i, rec.res, event, iter_out=rec.iter_out, iter_logger=rec.iter_logger,
+                j=j, targets=targets)
+            curr_state = event[2]
+            placed += 1
+            rec.iter_logger.end_report(*rec.min_repr)
 
-            curr_mt, curr_gts, targets = self.flow_mgr.relabel_problem(
-                i, res, fix_dir, self.flow_logger, j=j, targets=targets
-            )
+        self.flow_logger.log(f"Nested check complete for state {state_id}: placed {placed} extra "
+                             f"copies (chain ends at {curr_state}).", 'i')
+        return curr_mt, curr_gts, curr_state, perm_tcf
 
-        self.flow_logger.log(f"Nested check complete. Found {j-1} extra copies.", 'i')
-        return curr_mt, curr_gts
-
-    def run_full(self, limit_override: int = None) -> Tuple[SmrtTree, Optional[Dict[int, SmrtTree]]]:
+    def _run_serial(self, frontier: List[ConcurrTask], stop_depth: Union[int, float],
+                    perm_tcf: TaskConfig) -> Tuple[List[ConcurrTask], TaskConfig]:
         """
-        Iterative mode. Returns final (st, gts) if limit reached, or (None, None) if finished naturally.
+        Serial regime with beam: advance every surviving universe one event per depth.
+
+        Per depth:
+          1. run the frontier (one task per universe state);
+          2. save every selected event as a child state; apply lookahead / breadth once,
+             over the whole depth;
+          3. for each UNBLOCKED passed event: relabel the species tree and gene trees
+             (locking the event), place any missing nested copies (rectify), and queue the
+             relabelled problem as a task of the next depth under that state.
+        Blocked events get their species tree relabelled only, so every universe that
+        survives as a candidate has a final tree.
+
+        Returns the frontier left at stop_depth (empty when the search ended naturally)
+        and the run config with the parsed inputs absorbed.
         """
-        self.flow_logger.title_banner("Starting Fully Sequential Mode")
+        fm = self.flow_mgr
+        n_best = self.tcf.n_best
+        iter_msg = '(inf mode)' if stop_depth == float('inf') else f'of {int(stop_depth)}'
+        labeller = lambda t: f"Iteration {t[0]} {iter_msg}"
 
-        # Setup: initial parameters must have been parsed already in io.py
-        depth = self.ctx.start_pt
-        max_iter = limit_override if limit_override is not None else self.ctx.max_iter
-        if max_iter > self.ctx.max_iter:
-            self.flow_logger.log(f"Provided Mixed Mode switch ({max_iter}) exceeds global max_iter ({self.ctx.max_iter}). Using override.", 'w')
-        iter_msg = '(inf mode)' if max_iter == float('inf') else f'of {int(max_iter)}' # ∞
-        iter_labeller = lambda it: f"Iteration {it} {iter_msg}"
-        
-        perm_tcf = self.tcf
-        current_st = perm_tcf.st
-        current_gts = perm_tcf.gts
-
-        current_tasks = [(perm_tcf.st, perm_tcf.gts, (depth, None), "S0")]
-
-        while current_tasks:
-                
-            if depth >= max_iter:
-                if limit_override is not None:
-                    self.flow_logger.log(f"Reached Mixed Mode switch point. Terminating with handoff.", 'i')
-                    return current_tasks
-                self.flow_logger.log(f"Reached maximum valid events set by user ({max_iter}). Terminating.", 'i')
-                break
+        depth = frontier[0][2][0] if frontier else 0
+        while frontier:
+            if depth >= stop_depth:
+                self.flow_logger.log(f"Serial regime stops at depth {depth} with {len(frontier)} "
+                                     f"active universe(s).", 'i')
+                return frontier, perm_tcf
 
             self.flow_logger.title_banner("")
+            batch = self._dispatch_batch(frontier, depth, perm_tcf, labeller)
+            perm_tcf = self._absorb_updates(perm_tcf, batch, serial=True)
 
-            for st, gts, task_id, state_id in current_tasks:
+            records = fm.assimilate_batch(batch, depth, n_best, check_serial=perm_tcf)
 
-                i, j = task_id
-
-                prev_score = self.flow_mgr._get_prev_score__(i, j, state_id)
-
-                perm_tcf = perm_tcf.update(st=st, gts=gts, prev_score=prev_score)
-
-                # Run worker
-                # We pass the persistent config (which might have parsed ploidies from iter 1)
-                # worker will apply transient updates (output_dir, st, gts) internally
-                _, res, updates, log_inheritance, _ = task_worker(
-                    payload       = (st, gts, (i, None), state_id),
-                    context       = self.ctx,      # Pass Global Context
-                    config        = perm_tcf,      # Pass updated Task Config 
-                    verbosity     = self.ctx.verbosity,
-                    label         = iter_labeller(i),
-                    parent_logger = self.flow_logger
-                )
-
-                perm_tcf = perm_tcf.update(**updates)
-                # `dedup_latch_next` is a report from the task, not a config field.
-                latch = any(u.pop('dedup_latch_next', True)
-                            for u in (updates,) if u) if updates else True
-                if latch:
-                    # Relabelling only REFINES the leaf labelling, so the duplicate
-                    # fraction cannot recover along a serial chain: latch once, and skip
-                    # even the signature pass from here on.
-                    perm_tcf = perm_tcf.update(dedup_latch=True)
-
-                min_mt_repr = res.repr_min_mt
-
-                iter_out = self.ctx.get_task_dir(task_id, state_id, is_beam= self.perm_tcf.n_best != 1)
-
-                iter_logger = GranLogger(None, self.ctx.verbosity, self.ctx.debug, parent_logger=self.flow_logger, inheritance=log_inheritance)
-
-                passed_events = self.flow_mgr.save_events(i, j, res, state_id)
-
-                last_mt_idx = passed_events[-1][0] if passed_events else None # Get the MT index of the last passed event for GT copying optimization
-                current_active_states = []
-                next_tasts = []
-
-                for event in passed_events:
-
-                    # Process result and handle potential nesting
-                    # This returns the trees prepared for the NEXT iteration
-                    next_mt, next_gts, targets = self.flow_mgr.relabel_problem(
-                        i, res, event,
-                        iter_out = iter_out, iter_logger = iter_logger, copy_gts = (event[0] != last_mt_idx)
-                    )
-
-                    iter_logger.end_report(*min_mt_repr)
-
-                    # Save for return even if breaking (e.g. if no events found, get ST)
-                    if not next_gts:
-                        self.flow_logger.log(f"No further events found. Terminating at iteration {i}.", 'i')
-                        #current_st = next_mt.mt
-                        #break
-
+            next_frontier: List[ConcurrTask] = []
+            for rec in records:
+                if rec.res is None:
+                    continue
+                unblocked = [ev for ev in rec.events if not fm.is_blocked(ev[2])]
+                for ev in rec.events:
+                    if fm.is_blocked(ev[2]):
+                        fm.relabel_blocked(depth, ev)
+                # The last unblocked event relabels the task's gene trees in place; the
+                # others work on copies taken before that happens.
+                last_idx = unblocked[-1][0] if unblocked else None
+                for ev in unblocked:
+                    next_mt, next_gts, targets = fm.relabel_problem(
+                        depth, rec.res, ev, iter_out=rec.iter_out, iter_logger=rec.iter_logger,
+                        copy_gts=(ev[0] != last_idx))
+                    state = ev[2]
                     if targets:
-                        next_mt, next_gts = self.autocorrect(targets, next_mt, next_gts, i)
-            
-                    current_active_states.append(event[2])
-                    next_tasts.append((next_mt, next_gts, (i+1, None), event[2]))
+                        next_mt, next_gts, state, perm_tcf = self.autocorrect(
+                            targets, next_mt, next_gts, depth, state, perm_tcf)
+                    fm.serial_trees[state] = next_mt.mt
+                    next_frontier.append((next_mt.mt, next_gts, (depth + 1, 0), state))
+                rec.iter_logger.end_report(*rec.min_repr)
 
-                self.flow_mgr.apply_universe_filters(depth=i, active_states=current_active_states)
+            if not next_frontier:
+                self.flow_logger.log(f"No valid events passed the cutoff at depth {depth}. "
+                                     f"Serial search finished.", 'i')
+            frontier = next_frontier
+            depth += 1
 
-                if not next_tasts:
-                    self.flow_logger.log(f"No valid events passed cutoff. Terminating at iteration {i}.", 'i')
-                    break
-                current_tasks = next_tasts
+        return [], perm_tcf
 
-        if self.ctx.plot: self.flow_mgr.plot_metrics()
-        
+    def run_full(self) -> SmrtTree:
+        """Serial ('full') mode: the serial regime to completion, then the best universe."""
+        self.flow_logger.title_banner("Starting Fully Sequential Mode")
+        if self.ctx.start_pt:
+            self.flow_logger.log("Resuming serial mode from an intermediate iteration is not supported; "
+                                 "run with --start 0 (or remove the output directory).", 'e')
+        root = (self.tcf.st, self.tcf.gts, (0, 0), "S0")
+        self._run_serial([root], self.ctx.max_iter, self.tcf)
+        final_tree = self._final_tree(split_root=None)
         self.flow_logger.title_banner("Fully Sequential Mode Finished")
-        return current_tasks # how do we make sure that natural finish has None for GTS?
-        #return current_st, None # Natural finish
-    
-    def run_split(self, initial_payload: Optional[ConcurrTask] = None) -> SmrtTree:
-        """
-        Binary Split Mode:
-        Executes sub-problems in parallel where possible.
-        Can accept an initial_payload (st, gts, id) to resume/mixed-start.
-        Each depth of the recursion tree is dispatched to the process pool.
-        Tracking should be Process-Safe and Unified.
-        Matches the recursive sub-problem architecture: folder 'Depth.Index' (as tracked in 'history').
-        Logic:
-        1. Few Tasks (< num_procs): Run tasks in parallel, give each task MULTIPLE cores (Low-level).
-        2. Many Tasks (> num_procs): Run many tasks in parallel, give each task ONE core (High-level).
-        Even though both small and large tasks get about the same resources, in practice, for some
-        reason this is faster than:
-        1. running each sequentially with all cores, or
-        2. scheduling batches based on task weights (e.g., number of species leaves).
-        Possibly due to overhead of scheduling and load balancing.
-        """
-        self.flow_logger.title_banner("Starting Binary Split Mode")
+        return final_tree
 
-        perm_tcf = self.tcf
-        current_tasks = []
-        
-        # Initialize Tasks
-        if initial_payload:
-            # Mixed Mode Handoff
-            current_tasks = [initial_payload]
-            events_found = initial_payload[2][0] # Depth is index 0 of the tuple
-            root_task_id = initial_payload[2]
-        else:
-            # Standard Start: initialize Task Queue to the root problem
-            root_task_id = (0, 0)
-            root_task = (perm_tcf.st, perm_tcf.gts, root_task_id, "S0")
-            current_tasks = [root_task]
-            # Fast-Forward (Resume) Logic
-            # If we have history, we might have completed the root or others.
-            # We need to reconstruct the frontier.
-            events_found = 0
-            if self.ctx.history:
-                self.flow_logger.log(f"History found ({len(self.ctx.history)} entries). Checking for resume...", 'i')
-                current_tasks = self.flow_mgr.fast_forward_split(current_tasks)
-                events_found = 0 # to be implemented !!!
+    # ------------------------------------------------------------------------------
+    # Split regime
+    # ------------------------------------------------------------------------------
 
-        # Adjust depth display if resuming deep
+    def _run_split_loop(self, current_tasks: List[ConcurrTask], root_task_id: Tuple[int, int],
+                        perm_tcf: TaskConfig) -> TaskConfig:
+        """
+        Binary split regime: every accepted event spawns an outer and an inner subproblem
+        at the next depth (FlowManager.extract_subproblems); all tasks of a depth run as
+        one batch. With ploidy priors each task first gets the glued global tree of its
+        own universe, so constraints are checked against the whole network.
+        """
+        fm = self.flow_mgr
+        labeller = lambda it: f"Branch {it[0]}.{it[1]}"
         depth = current_tasks[0][2][0] if current_tasks else 0
 
-        # Hydrate Global State on Resume
-        '''if depth > 0 and perm_tcf.ploidies:
-            self.flow_logger.log(f"Resume detected at depth {depth}. Reconstructing global state...", 'i')
-            current_global_tree = self.flow_mgr.glue_split_results(root_task_id, is_silent=True)
-            perm_tcf = perm_tcf.update(
-                global_tree_cache=TreeCache(current_global_tree)
-            )'''
-
-        max_iter = self.ctx.max_iter
-        iter_labeller = lambda it: f"Branch {it[0]}.{it[1]}"
-
         while current_tasks:
-    
-            if events_found >= max_iter:
-                self.flow_logger.log(f"Reached maximum valid events set by user ({events_found} actual >= {max_iter}). Terminating.", 'i')
-                break
-
-            num_tasks = len(current_tasks)
-            if num_tasks == 0:
+            if depth >= self.ctx.max_iter:
+                self.flow_logger.log(f"Reached the maximum depth set by user ({self.ctx.max_iter}). Terminating.", 'i')
                 break
 
             self.flow_logger.title_banner("")
-            self.flow_logger.log(f"Dispatching {num_tasks} tasks at Depth {depth}", 'i')
 
-            # --- DYNAMIC CALCULATION ---
-            total_procs = self.ctx.num_processes
-            # Don't exceed available cores for outer pool
-            outer_pool_size = min(num_tasks, total_procs)
-            # How many cores does each task get? (Distribute remainders)
-            # e.g., 8 cores, 2 tasks -> inner = 4. 
-            # e.g., 8 cores, 20 tasks -> inner = 1.
-            inner_pool_size = max(1, total_procs // outer_pool_size)
-            reminder = total_procs % outer_pool_size
-
-            reminder_str = f" (+1 for {reminder} tasks)" if reminder > 0 else ""
-            self.flow_logger.log(f"Resource Strategy: {outer_pool_size} Parallel Tasks x {inner_pool_size}{reminder_str} Cores-per-Task", 'i')
-
-            # Configure the TaskConfig for the workers
-            # Each worker sees 'num_processes' = inner_pool_size
-            ctx_standard = self.ctx.update(num_processes=inner_pool_size)
-            ctx_remainder = self.ctx.update(num_processes=inner_pool_size + 1)
-
-
-            # --- NEW: Per-Universe Global Tree Recombination ---
-            state_caches = {}
-            if current_tasks and perm_tcf.ploidies and depth > 0:
+            # Per-universe global tree for exact ploidy tracking
+            task_tcfs = None
+            if perm_tcf.ploidies and depth > 0:
                 self.flow_logger.log(f"Reconstructing global trees at depth {depth} for exact ploidy tracking", 'd')
-                
-                unique_states = set(t[3] for t in current_tasks)
-                glued_trees = self.flow_mgr.get_bulk_state_caches(root_task_id, unique_states)
+                glued = fm.get_bulk_state_caches(root_task_id, {t[3] for t in current_tasks})
+                for s_id, tree in glued.items():
+                    self.flow_logger.log(f"Global Tree for State {s_id}:\n"
+                                         f"{tree.ete_tree.get_ascii(show_internal=True, attributes=['name', 'pure'])}", 'd')
+                task_tcfs = [perm_tcf.update(global_tree_cache=TreeCache(glued[t[3]])) if t[3] in glued
+                             else perm_tcf for t in current_tasks]
 
-                for s_id, current_global_tree in glued_trees.items():
-                    state_caches[s_id] = TreeCache(current_global_tree)
-                    self.flow_logger.log(f"Global Tree for State {s_id}:\n{current_global_tree.ete_tree.get_ascii(show_internal=True, attributes=['name', 'pure'])}", 'd')
-            # --------------------------------------------------
+            batch = self._dispatch_batch(current_tasks, depth, perm_tcf, labeller, task_tcfs)
+            perm_tcf = self._absorb_updates(perm_tcf, batch, serial=False)
 
-
-            # Prepare Batch
-            batch_args = []
-            for i, payload in enumerate(current_tasks):
-
-                # --- NEW: Bind the specific global tree cache to this task ---
-                state_id = payload[3]
-                task_tcf = perm_tcf
-                if perm_tcf.ploidies and state_id in state_caches:
-                    task_tcf = perm_tcf.update(global_tree_cache=state_caches[state_id])
-                # -------------------------------------------------------------
-
-                # Distribute remainder cores to the first 'reminder' tasks
-                if i < reminder:
-                    ctx_to_use = ctx_remainder
-                else:
-                    ctx_to_use = ctx_standard
-                batch_args.append((
-                    payload,  
-                    ctx_to_use,
-                    task_tcf, # perm_tcf,
-                    self.ctx.verbosity,
-                    iter_labeller(payload[2])
-                ))
-
-            # EXECUTE BATCH
-            # Dispatch workers (Workers do not have access to flow_mgr)
-            # Use NoDaemonPool to allow the workers to spawn their own internal pools
-            # if inner_pool_size > 1.
-            try:
-                with NoDaemonPool(processes=outer_pool_size) as pool:
-                    # starmap blocks until all tasks in this batch are done
-                    batch_results = pool.starmap(task_worker, batch_args)
-            # Assimilate all worker logs from this batch to ensure the worker's traceback makes it into the main log
-            except Exception:
-                self.flow_logger.log("A worker process crashed: assimilating batch logs to retrieve traceback...", 'e', kill_on_error=False)
-                for args in batch_args:
-                    task_id = args[0][2]
-                    task_str = f"{task_id[0]}.{task_id[1]}"
-                    worker_log_path = self.ctx.root_dir / task_str / "output" / f"{perm_tcf.run_prefix}.log"
-                    self.flow_logger.assimilate(worker_log_path)
-                raise # Re-raise to trigger main process exit
-
-            # Optimizing the Config (The "Split" Trick)
-            # If this is the first run, the workers just parsed the ploidies/h-nodes.
-            # We grab the updates from the *first valid result* and update perm_tcf.
-            # The next depth's workers will receive the PARSED dicts, not file paths.
-            for _, _, updates, _, _ in batch_results:
-                if updates:
-                    updates.pop('dedup_latch_next', None)
-                    perm_tcf = perm_tcf.update(**updates, dedup_latch=False)
-                    break # Only need to do once
-
-            # --- Process Results, Apply Trimming & Generate Next Tasks ---
-            next_tasks = self.flow_mgr.process_depth_batch(batch_results, depth, self.tcf.n_best)
+            next_tasks = fm.process_depth_batch(batch, depth, self.tcf.n_best)
             self.flow_logger.log(f"Generated {len(next_tasks)} tasks at Depth {depth}", 'd')
-
-            if next_tasks:
-                events_found += 1
-                # Sort new tasks by num of species tree leaves [largest first - more cores to bigger problems]
-                # Done after the loop guarantees a SmrtTree object for sorting!
-                next_tasks.sort(key=lambda x: len(x[0].ete_tree), reverse=True)
-                # Debug: print task IDs and sizes
-                for t in next_tasks:
-                    self.flow_logger.log(f"  Task ID: {t[2]}, Number of Species Leaves: {len(t[0].ete_tree)}", 'd')
-
-            # Intermediate Gluing for Exact Ploidy & Debugging
-            """if next_tasks and perm_tcf.ploidies:
-                self.flow_logger.log(f"Reconstructing global tree at depth {depth} for exact ploidy tracking", 'd')
-                
-                current_global_tree = self.flow_mgr.glue_split_results(root_task_id, is_silent=True)
-                
-                # Save intermediate glued tree for debugging
-                '''debug_path = self.ctx.root_dir / f"depth_{depth}_glued_debug.tre"
-                with open(debug_path, 'w') as f:
-                    f.write(current_global_tree.to_str(internals=True) + "\n")'''
-                self.flow_logger.log(current_global_tree.ete_tree.get_ascii(show_internal=True, attributes=['name', 'pure']), 'd')
-                
-                # Update perm_tcf so the next depth workers get the global tree
-                perm_tcf = perm_tcf.update(
-                    global_tree_cache=TreeCache(current_global_tree)
-                )"""
+            for t in next_tasks:
+                self.flow_logger.log(f"  Task ID: {t[2]}, Number of Species Leaves: {len(t[0].ete_tree)}", 'd')
 
             current_tasks = next_tasks
             depth += 1
 
-        final_tree = self.flow_mgr.glue_split_results(root_id=root_task_id)
+        return perm_tcf
 
-        if self.ctx.plot: self.flow_mgr.plot_metrics()
+    def run_split(self) -> SmrtTree:
+        """
+        Binary Split Mode. Folders are 'Depth.Index' (as tracked in 'history').
+        Few tasks (< procs): each task gets several cores (low-level parallelism);
+        many tasks (> procs): each task gets one core (high-level parallelism).
+        """
+        self.flow_logger.title_banner("Starting Binary Split Mode")
+
+        root_task_id = (0, 0)
+        current_tasks = [(self.tcf.st, self.tcf.gts, root_task_id, "S0")]
+        if self.ctx.history:
+            # Fast-Forward (Resume): reconstruct the frontier from history and disk.
+            self.flow_logger.log(f"History found ({len(self.ctx.history)} entries). Checking for resume...", 'i')
+            current_tasks = self.flow_mgr.fast_forward_split(current_tasks)
+
+        self._run_split_loop(current_tasks, root_task_id, self.tcf)
+        final_tree = self._final_tree(split_root=root_task_id)
 
         self.flow_logger.title_banner("Binary Split Mode Finished")
+        return final_tree
+
+    # ------------------------------------------------------------------------------
+    # Mixed regime
+    # ------------------------------------------------------------------------------
+
+    def run_mixed(self) -> SmrtTree:
+        """
+        Serial regime for depths < switch, then the split regime from every universe that
+        is still active at the switch. One task id, (switch, 0), roots the split regime of
+        every such universe - they differ by state id, exactly like beam split tasks.
+        The global --iter limit applies to the whole run, serial part included.
+        """
+        switch = self.ctx.mixed_switch
+        self.flow_logger.log(f"Starting Mixed Mode: serial until depth {switch}, then split.", 'i')
+        self.flow_logger.title_banner("Starting Fully Sequential Mode")
+        if self.ctx.start_pt:
+            self.flow_logger.log("Resuming mixed mode from an intermediate iteration is not supported; "
+                                 "run with --start 0 (or remove the output directory).", 'e')
+
+        root = (self.tcf.st, self.tcf.gts, (0, 0), "S0")
+        stop = min(switch, self.ctx.max_iter)
+        frontier, perm_tcf = self._run_serial([root], stop, self.tcf)
+
+        if frontier and switch < self.ctx.max_iter:
+            self.flow_logger.log(f"Switching to Split Mode at depth {switch} with {len(frontier)} "
+                                 f"active universe(s).", 'i')
+            self.flow_logger.title_banner("Starting Binary Split Mode")
+            self._run_split_loop(frontier, (switch, 0), perm_tcf)
+        else:
+            self.flow_logger.log("Serial regime ended before the switch point: split regime not executed.", 'i')
+
+        final_tree = self._final_tree(split_root=(switch, 0))
+        self.flow_logger.title_banner("Mixed Mode Finished")
         return final_tree
 
 def main(args_list: Optional[List[str]] = None, return_results: bool = False) -> Optional[dict]:

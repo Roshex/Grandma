@@ -1637,15 +1637,21 @@ class TargetSweep:
 # One SpeciesIndex/TargetSweep per worker process: both are derived from st_flat alone,
 # so rebuilding them locally is cheaper than shipping them with every task (and keeps
 # TargetSweep's per-donor scalar cache process-local).
-_SWEEP_ENGINE = {}   # single-slot cache: one species tree per worker per run
+#
+# The slot is keyed on the species-tree OBJECT, and holds a reference to it. A process
+# can run several tasks in sequence (split / serial beam, mixed), and two different
+# species trees may have the same node count - keying on the count reused the previous
+# tree's index, which either crashed (inf / absent species) or scored against the wrong
+# tree. Holding the reference is what makes the identity test safe: the object cannot be
+# freed and its address reused while it is cached (the id() pitfall).
+_SWEEP_ENGINE = {}   # single-slot cache: {'eng': TargetSweep, 'st': FlatTree}
 
 def sweep_engine(st_flat: FlatTree, dup_cost: int, loss_cost: int) -> TargetSweep:
     eng = _SWEEP_ENGINE.get('eng')
-    if (eng is None or _SWEEP_ENGINE['nodes'] != st_flat.num_nodes
+    if (eng is None or _SWEEP_ENGINE.get('st') is not st_flat
             or eng.dup_cost != dup_cost or eng.loss_cost != loss_cost):
-        from .core import SpeciesIndex, TargetSweep
         eng = TargetSweep(SpeciesIndex(st_flat), dup_cost, loss_cost)
-        _SWEEP_ENGINE.update(eng=eng, nodes=st_flat.num_nodes)
+        _SWEEP_ENGINE.update(eng=eng, st=st_flat)
     return eng
 
 # --------------------------------------------------------------------------

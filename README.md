@@ -59,7 +59,7 @@ grandma -s species_tree.tre -g gene_trees.tre --mode full
 * `-s, --spec-tree`: Path to the Rooted, bifurcating species tree.
 * `-g, --gene-trees`: Path to the file containing one or more Rooted gene trees.
 * `-c, --cap`: Combinatorial cap for ambiguous groups (new default: 15).
-* `-m, --mode`: Execution mode (commonly: `single`, `full`, `split`, `mixed`).
+* `-m, --mode`: Execution mode (commonly: `single`, `serial` (alias: `full`), `split`, `mixed`).
 * `-h1, --h1` / `-h2, --h2`: Comma-separated list of taxa defining allowed parental lineages to limit the search (used primarily for targeted hypotheses).
 * `-x, --ploidy`: Counter-style ploidy constraints input. Limits the maximum number of duplication events allowed for specific clades.
 * `-w, --weights`: Penalty weights for duplication and loss events, formatted as 'dup_cost loss_cost' (default: 1 1).

@@ -1,20 +1,31 @@
 import json
 import random
 import shutil
-from typing import Tuple, List, Optional, Dict, Set, Callable, Any
+from typing import Tuple, List, Optional, Dict, Set, Callable, Any, NamedTuple
 from collections import defaultdict
 from pathlib import Path
 from functools import partial
 from dataclasses import dataclass, field
 
-from .config import GlobalContext
+from .config import GlobalContext, TaskConfig
 from .models import Tree, TreeNode, SmrtTree, TaskResult, MulTree, Map, ConcurrTask, GraftRecord, ProtectedDict, HistoryType
 from .ops import CommonOps
 from .logger import GranLogger
 
+
+class BatchRecord(NamedTuple):
+    """One assimilated task result of a batch (see FlowManager.assimilate_batch)."""
+    task_id: Tuple[int, int]
+    state_id: str                   # the search state this task ran under
+    res: Optional[TaskResult]
+    iter_out: Path
+    iter_logger: GranLogger
+    events: List[Tuple]             # every SELECTED event: (mt_idx, MulTree, new_state_id, _, score)
+    min_repr: Optional[Tuple]       # (score, idx, marked tree string) of the task's best tree
+
 class BeamTracker:
     """Manages the Beam Search Tree as a JSON-backed Adjacency List for O(1) tracking."""
-    def __init__(self, filepath: Path):
+    def __init__(self, filepath: Path, fresh: bool = False):
         self.filepath = filepath
         # node_id -> {"mt_idx": int, "task": "i.j", "parent": parent_id, "children": [child_ids]}
         initial_state = {"S0": {"mt_idx": 0, "task": "0.0", "parent": None, "children": []}}
@@ -24,7 +35,11 @@ class BeamTracker:
         }
         self.fake_to_real = {}
         self.symlink_anchors = set()
-        self.load()
+        # A tracker is only meaningful together with the history it indexes: when the run
+        # starts without history, a tracker file left in the output directory by an
+        # earlier run must not be loaded (its states would have no events behind them).
+        if not fresh:
+            self.load()
 
     def load(self):
         if self.filepath.exists():
@@ -175,6 +190,8 @@ class PathNavigator:
         self.switch = switch
         self.logger = logger
         self.max_combs = max_combs
+        # States of the universe chosen by the last get_multiverse_history() call
+        self.best_states: Set[str] = set()
         # Prep happens strictly here
         self.tracker.build_virtual_graph(self.history)
 
@@ -383,8 +400,9 @@ class PathNavigator:
 
         return dict(sorted(flat_hist.items()))
 
-    def get_bulk_histories(self, target_states: Set[str]) -> Dict[str, Tuple[Dict, str]]:
-        """Computes DP math exactly ONCE, then extracts flat histories for multiple target states."""
+    def get_bulk_histories(self, target_states: Set[str]) -> Dict[str, Tuple[Dict, str, Set[str]]]:
+        """Computes DP math exactly ONCE, then extracts, per target state, the flat history,
+        lineage and state set of the best universe containing it."""
         self.tracker.build_virtual_graph(self.history)
         all_universes, _ = self.compute_all_universes(start_node="S0")
         nodes = self.tracker.state['nodes']
@@ -401,7 +419,7 @@ class PathNavigator:
             
             flat_hist = self._flatten_history(best_states, nodes)
                 
-            results[s_id] = (flat_hist, lineage_str)
+            results[s_id] = (flat_hist, lineage_str, set(best_states))
             
         return results
 
@@ -416,10 +434,12 @@ class PathNavigator:
             
         if not valid_universes:
             self.logger.log(f"No valid universes found (Target: {target_state_id})", 'w')
+            self.best_states = set()
             return {}, ""
             
         # Unpack the new 3-tuple
         root_score, best_universe_states, lineage_str = valid_universes[0]
+        self.best_states = set(best_universe_states)
         
         self.logger.log("--- Universe Evaluation ---", 'i')
         self.logger.log(f"Total Universe Score: {root_score}", 'i')
@@ -620,8 +640,8 @@ class PathNavigator:
             
             for rank, (score, combined_nodes, lineage_str) in enumerate(valid_universes):
                 # Truncate string if it gets too long for plotting
-                if len(lineage_str) > 35:
-                    label = lineage_str[:32] + "..."
+                if len(lineage_str) > 14:
+                    label = lineage_str[:14] + "..."
                 else:
                     label = lineage_str
                     
@@ -645,8 +665,8 @@ class PathNavigator:
             
             bars = plt.bar(u_labels, s_vals, color=colors)
             
-            plt.ylabel("Total Score-Loss (Lower is better)")
-            plt.xlabel("Universe Traversal Path (Root -> Leaves)")
+            plt.ylabel("Total Score-Loss [Lower is better]")
+            plt.xlabel("Universe Trajectory")
             plt.title(f"All Complete Universes Ranked by Score Improvement (Top {len(valid_universes)})")
             
             plt.xticks(rotation=45, ha='right', fontsize=8)
@@ -672,9 +692,18 @@ class FlowManager:
         self.mode = mode
         self.sample = self.set_sampling_func(ctx.sample)
         self.logger = logger
-        self.tracker = BeamTracker(self.ctx.beam_file)
+        self.tracker = BeamTracker(self.ctx.beam_file, fresh=not self.ctx.history)
         self.navigator = PathNavigator(self.tracker, self.ctx.history, self.ctx.root_dir, self._infer_switch(), self.logger)
         self.best_history = None
+        # Serial regime: the relabelled species tree at the END of each state's chain
+        # (after its event and any nested fixes). "S0" is the input species tree. These are
+        # the final trees of universes that end in the serial regime.
+        self.serial_trees: Dict[str, SmrtTree] = {}
+        # Blocked serial states whose rectify fixes were never placed (tree incomplete).
+        self.incomplete_states: Set[str] = set()
+        # Serial regime: per-gene-tree weighted cost of the event that created each state,
+        # read by its child task's relabelling check (check_serial_invariant).
+        self.event_costs: Dict[str, Dict[int, float]] = {}
        
     # --- Init Methods ---
 
@@ -701,43 +730,6 @@ class FlowManager:
 
     # --- Overlapping Methods for Full and Split Modes ---
 
-    def _check_if_passed__(self, i: int, j: int, scores: dict, search_state_id: str, valleys: Tuple[float, float, float]) -> bool:
-        """Returns True if the event should be accepted based on the cutoff rules."""
-        ref_type, diff_func, offset = self.ctx.cutoff
-        switch = self._infer_switch()
-
-        if ref_type == 'none': return True
-        if i < switch and j > 0: return True # Nested-fix always passes
-
-        # Determine the Base Reference Score
-        if ref_type == 'input':
-            if i >= switch or i == 0: # Split regime or first iteration of full mode
-                comp_score = scores['input']
-            else: # Full mode after first iteration: look back to parent event's non-input score
-                comp_score = self._get_prev_score(i, j, search_state_id)
-        elif ref_type == 'fvall': comp_score = valleys[0]
-        elif ref_type == 'lvall': comp_score = valleys[1]
-        elif ref_type == 'rvall': comp_score = valleys[2]
-        else:                     self.logger.log(f"Unknown cutoff reference type: {ref_type}.", 'e')
-            
-        # Apply the cutoff
-        if diff_func == 'rel': offset *= comp_score
-        return offset < (comp_score - scores['own'])
-
-    def _get_prev_score__(self, i: int, j: int, search_state_id: str) -> float:
-        """
-        Retrieves the previous event's own score from history.
-        Uses the PathNavigator to safely resolve any symlink paths.
-        """
-        parent_id = self.tracker.state['nodes'][search_state_id]['parent']
-        parent_node = self.tracker.state['nodes'][parent_id]
-        p_task = self.navigator._parse_task(parent_node['task'])
-        
-        # Safely fetch the historical event, correctly resolving virtual/symlinked nodes
-        ev = self.navigator._get_hist_node(p_task, parent_id, search_state_id)
-
-        return ev['score']        
-
     def _get_nonin_rank(self, res: TaskResult) -> int:
         """Returns the index of the best non-input MulTree."""
         # If input is best (idx 0), return idx of the second-best tree (rank 1)
@@ -750,7 +742,14 @@ class FlowManager:
     def save_events(self, i: int, j: int,
                      res: TaskResult,
                      search_state_id: str,
-                     transform: Optional[Callable] = None) -> List[Tuple[int, MulTree, str, Optional[Any], float]]:
+                     transform: Optional[Callable] = None,
+                     force_pass: bool = False) -> List[Tuple[int, MulTree, str, Optional[Any], float]]:
+        """
+        Records the task's input score and every SELECTED non-input MT as a child state
+        of `search_state_id`. Returns the passed ones as
+        (mt_idx, MulTree, new_state_id, transform_result, score).
+        force_pass: nested fixes (rectify) are placed regardless of the cutoff.
+        """
         
         self.ctx.history[(i, j)][search_state_id]["In"] = {
             'num_gts': len(res.gene_trees),
@@ -770,7 +769,7 @@ class FlowManager:
 
         for nonin_idx, nonin_score in kept_scores:
             nonin_mt = res.mul_trees[nonin_idx]
-            passed = res.passed_events[nonin_idx]
+            passed = True if force_pass else res.passed_events[nonin_idx]
 
             h_nodes = [nonin_mt.h1_node] + nonin_mt.hx_nodes
             transform_result = transform(nonin_mt, i, j) if transform else None
@@ -793,97 +792,6 @@ class FlowManager:
         self.ctx.history.save()
         return passed_events
         
-    def judge_events__(self, i: int, j: int,
-                     res: TaskResult,
-                     search_state_id: str,
-                     transform: Optional[Callable] = None) -> List[Tuple[int, MulTree, str, Optional[Any]]]:
-        """
-        Judges whether the current events pass the parsimony cutoff and prepares data for the next iteration.
-        Logs the input and best, or, if input is best, input and second-best MulTree data for history tracking.
-        """
-        step = "Assessing events parsimony"
-        self.logger.report_step(step, "In progress...")
-
-        best_idx = res.mt_idx()
-        best_mt_str = res.mul_trees[best_idx].mt.to_str(internals=True)
-        input_score = res.input_score
-        valleys = res.valleys
-
-        # Safely init nested dictionaries with the first entry refering to common event-level data
-        '''self.ctx.history.setdefault((i, j), {}).setdefault(search_state_id, {
-            "In": {
-                'num_gts': len(res.gene_trees),
-                'sp_tree': res.mul_trees[0].mt.to_str(internals=True),
-                'score': input_score
-            }
-        })'''
-
-        # NEW: Automatically creates (i, j) and search_state_id if they don't exist.
-        # If "In" already exists, this WILL raise a KeyError, protecting your data!
-        self.ctx.history[(i, j)][search_state_id]["In"] = {
-            'num_gts': len(res.gene_trees),
-            'sp_tree': res.mul_trees[0].mt.to_str(internals=True),
-            'score': input_score
-        }
-
-        passed_events = []
-        
-        # Kept maps dictate which MTs were evaluated completely (already bounded by max_select)
-        kept_idxs = [idx for idx in res.kept_mul_maps.keys() if idx != 0]
-        # Scores are already sorted in ascending order to process best trees first
-        kept_scores = [(idx, score) for idx, score in res.sorted_scores if idx in kept_idxs]
-
-        if not kept_scores:
-            self.logger.report_step(step, "Failed: no non-input trees to assess")
-            """self.ctx.history[(i, j)][search_state_id][-1] = {
-                'best_mt': best_mt_str,
-                #'num_gts': len(res.gene_trees),
-                'input_score': input_score,
-                'nonin_score': 'N/A',
-                'passed': False,
-            }"""
-            self.ctx.history.save()
-            return []
-
-        for nonin_idx, nonin_score in kept_scores:
-            nonin_mt = res.mul_trees[nonin_idx]
-            
-            curr_event = {'input': input_score, 'own': nonin_score}
-            passed = self._check_if_passed(i, j, curr_event, search_state_id, valleys)
-
-            h_nodes = [nonin_mt.h1_node] + nonin_mt.hx_nodes
-
-            # Apply operations which must take place BEFORE saving history!
-            transform_result = transform(nonin_mt, i, j) if transform else None
-
-            sister_nodes = [nonin_mt.mt.get_sis(n) for n in h_nodes]
-
-            new_state_id = self.tracker.spawn_child(search_state_id, f"{i}.{j}", nonin_idx)
-
-            self.ctx.history[(i, j)][search_state_id][new_state_id] = {
-                'mt_idx': nonin_idx,
-                'mt_tree': nonin_mt.mt.to_str(internals=True),
-                'h_name': nonin_mt.h1_node.name,
-                'h_locs': [n.name if n is not None else 'None' for n in sister_nodes],
-                'h_leaves': nonin_mt.h1_node.get_leaf_names(),
-                #'num_gts': len(res.gene_trees),
-                #'input_score': input_score,
-                'score': nonin_score,
-                'passed': passed,
-            }
-
-            if passed:
-                passed_events.append((nonin_idx, nonin_mt, new_state_id, transform_result))
-
-        self.ctx.history.save()
-
-        if passed_events:
-            self.logger.report_step(step, f"Success: {len(passed_events)} events accepted")
-        else:
-            self.logger.report_step(step, "Failed: parsimony cutoff not met")
-
-        return passed_events
-
     # --- Handlers for the Full mode ---
 
     def _relabel_species_tree(self, best_mt: MulTree, i: int, j: int) -> Dict[str, Set[str]]:
@@ -938,55 +846,60 @@ class FlowManager:
         return gts
 
     def find_missing_targets(self, multree: MulTree) -> Set[str]:
-        if self.ctx.nesting in {"ignore", "model"}: return set() # Extra safety
+        """
+        Rectify / strict_rectify: the copies of H1 that a single-target event leaves
+        missing, returned as the names of the nodes they must be grafted above.
 
-        h1_node = multree.h1_node
-        matches = multree.mt.match(h1_node.pure)
-        get_sis = multree.mt.get_sis
+        The reference is nesting 'model', which builds the same event as ONE MUL-tree:
+        H1 grafted above EVERY copy of the target lineage, i.e. every node sharing the
+        target's pure name (MulTreeManager._compile_h2_targets -> SmrtTree.get_targets).
+        A rectify event grafts H1 above one of those copies, t (the sister of the new H1
+        copy), so the missing targets are exactly the other copies of t's lineage:
 
-        self.logger.log(f"Nested Fix: Found {[l.name for l in matches]} matches for H1 node in the MT.", 'd')
-        all_h2_locs_names = set()
-        already_populated = set()
-            
-        for h_node in matches:
+            { v : pure(v) == pure(t), v != t, and v's sister is not already an H1 copy }
 
-            h_sis = get_sis(h_node)
+        (a copy whose sister already carries H1's pure name has H1 beside it; grafting
+        there again is the redundant MT the builder filters out). Nothing else is implied
+        by this event: other copies of H1's species, and the copies of H1's ORIGINAL
+        sister, belong to other lineages (earlier, independent events).
 
-            h2_locs = multree.mt.get_targets(h_sis)
+        strict_rectify additionally requires t's lineage to be internal to a duplicated
+        clade (its parent lineage has as many copies as it does). When t is the root of a
+        duplicated lineage, its MUL-tree branch is that lineage's parental edge, and strict
+        mode reads the event as attaching to that one parent only: no fixes.
+        """
+        if self.ctx.nesting not in {"rectify", "strict_rectify"} or not multree.hx_nodes:
+            return set()
 
-            # New internality check logic
-            skip_match = False
-            if self.ctx.nesting == "strict_rectify":
-                # Select one other sister as checking candidate for internality
-                # We check the other sister, because h_node's P node may be sister's .up...
-                other_sis = None
-                for sis in h2_locs:
-                    if get_sis(sis).pure != h_node.pure:
-                        other_sis = sis
-                        break
-                if other_sis:
-                    internal_count = len(h2_locs)
-                    # If the parent of one of the other sisters has a count that's different from the sister's copy count,
-                    # Then, the sister's lineage is rooted at the sister. Meaning, it is "external" and we should skip it.
-                    parental_count = len(multree.mt.match(other_sis.up.pure))
-                    if parental_count != internal_count:
-                        # Not internal, so skip [strict_rectify only corrects internal nested cases]
-                        skip_match = True
+        mt = multree.mt
+        get_sis = mt.get_sis
+        h1_pure = multree.h1_node.pure
+        t = get_sis(multree.hx_nodes[0])            # the copy of the target lineage the event used
+        if t is None:
+            return set()
+        copies = mt.get_targets(t)
 
-            if skip_match:
-                h2_locs_names = set()
-            else:
-                h2_locs_names = set(n.name for n in h2_locs)
+        missing = []
+        for v in copies:
+            if v is t:
+                continue
+            sis = get_sis(v)
+            if sis is not None and sis.pure == h1_pure:
+                continue                             # already has H1 beside it
+            missing.append(v)
 
-            self.logger.log(f"Nested Fix: For sister '{h_sis.name}', found H2 locations {h2_locs_names} after filtering.", 'd')
-            all_h2_locs_names.update(h2_locs_names)
-            
-            already_populated.add(h_sis.name)
+        if missing and self.ctx.nesting == "strict_rectify":
+            # t's own parent is the new <P> node, so test the lineage on another copy
+            up = missing[0].up
+            parental_count = len(mt.match(up.pure)) if up is not None else 0
+            if parental_count != len(copies):
+                self.logger.log(f"Nested Fix: target lineage '{t.pure}' is the root of a duplicated lineage "
+                                f"(external); strict_rectify places no extra copies.", 'd')
+                missing = []
 
-        # Targets must appear once, and exclude already populated ones
-        # It is not safe to remove within the loop - the next match might find another copy of the same lineage.
-        # We must track separately and remove at the end.
-        return all_h2_locs_names - already_populated
+        self.logger.log(f"Nested Fix: event target '{t.name}' has {len(copies)} copies; missing H1 copies at "
+                        f"{[v.name for v in missing]}.", 'd')
+        return {v.name for v in missing}
 
     ### Old logic:
     # Works, but I found an easier way to check this, and earlier - during target search.
@@ -1043,72 +956,198 @@ class FlowManager:
             j: int = 0,
             targets: Optional[List[str]] = None,
             copy_gts: bool = False
-        ) -> Tuple[Optional[MulTree], Optional[Dict[int, SmrtTree]], Dict[str, Set[str]]]:
+        ) -> Tuple[MulTree, Dict[int, SmrtTree], List[str]]:
         """
-        Handles the end of a 'Full' mode iteration using tip renaming for both the best MT and GTs.
-        Returns: (next_st, next_gts) or None if stopping.
+        Ends one serial event (j = 0) or nested fix (j > 0) by renaming the event's MT and
+        the gene trees, which locks the event's allele map for the next depth.
+        Returns (relabelled MulTree, relabelled gene trees, missing-copy targets).
+
+        Targets (rectify / strict_rectify) are detected only after the event itself
+        (j == 0). A fix renames nothing but the copy it grafts and that copy's new <P>
+        node, so the names of the remaining targets - existing nodes - stay valid across
+        the whole chain of fixes and are returned unchanged for j > 0.
         """
+        backup_logger = self.logger
         self.logger = iter_logger
+        try:
+            mt_idx, select_mt, _, _, _ = event
 
-        mt_idx, select_mt, _, _, _ = event
+            suffix_name_map = self._relabel_species_tree(select_mt, i, j)
 
-        suffix_name_map = self._relabel_species_tree(select_mt, i, j)
+            # Rename Trees for Next Iteration
+            next_gts = self._relabel_gene_trees(res, mt_idx, suffix_name_map, copy_gts)
 
-        # Rename Trees for Next Iteration
-        next_gts = self._relabel_gene_trees(res, mt_idx, suffix_name_map, copy_gts)
-
-        if self.ctx.nesting in {"rectify", "strict_rectify"}:
-            step = "Checking for nested events"
-            self.logger.report_step(step, "In progress...")
-            if j == 0:
-                # Check for Nested Hybridization
-                # This encapsulates the while-loop for recursive sub-fixes
-                targets = self.find_missing_targets(select_mt)
-                # Sort targets to ensure deterministic order (important for testing/debugging)
-                # We could sort by clade size to avoid needing to update future targets as we rename,
-                # But this is less intuitive and not always correct.
-                targets = sorted(list(targets))
-            else:
-                # Update targets
-                # Update future targets in the list if they were renamed
-                suffix = f"{iter}.{j}"
-                for k in range(j, len(targets)):
-                    future_target = targets[k]
-                    # In the rectify case, there's only one Hx node
-                    if future_target in suffix_name_map[suffix]:
-
-                        if future_target.startswith("<P*"):
-                            new_name = f"{future_target}{iter}|{suffix}"
-                        else:
-                            new_name = f"{future_target}|{suffix}"
-
-                        targets[k] = new_name
-                        self.flow_logger.log(f"Nested Fix: Updated pending target '{future_target}' to '{new_name}'", 'd')
-            if targets:
+            if self.ctx.nesting in {"rectify", "strict_rectify"}:
+                step = "Checking for nested events"
                 if j == 0:
-                    self.logger.report_step(step, f"Success: found {len(targets)} targets to fix")
+                    self.logger.report_step(step, "In progress...")
+                    # Sorted for a deterministic order (testing/debugging)
+                    targets = sorted(self.find_missing_targets(select_mt))
+                    self.logger.report_step(step, f"Success: found {len(targets)} targets to fix"
+                                            if targets else "Success: no targets detected")
                 else:
-                    self.logger.report_step(step, f"Success: updated targets, {len(targets)-j} left")
+                    targets = list(targets or [])
             else:
-                self.logger.report_step(step, f"Success: no targets detected")
-        else:
-            targets = []
+                targets = []
 
-        step = "Writing handoff files"
-        self.logger.report_step(step, "In progress...")
+            step = "Writing handoff files"
+            self.logger.report_step(step, "In progress...")
 
-        # Write handoff files for resume support
-        CommonOps.export_tree_files(iter_out.parent, select_mt.mt.ete_tree, [gt.ete_tree for gt in next_gts.values()])
+            # Write handoff files for resume support
+            CommonOps.export_tree_files(iter_out.parent, select_mt.mt.ete_tree, [gt.ete_tree for gt in next_gts.values()])
 
-        if self.ctx.nesting in {"rectify", "strict_rectify"} and targets:
-            success_msg = f"ready for task {i}.{j+1}"
-        else:
-            success_msg = f"ready for task {i+1}"
+            if self.ctx.nesting in {"rectify", "strict_rectify"} and j < len(targets):
+                success_msg = f"ready for task {i}.{j+1}"
+            else:
+                success_msg = f"ready for task {i+1}"
+            self.logger.report_step(step, f"Success: {success_msg}")
+        finally:
+            self.logger = backup_logger
 
-        self.logger.report_step(step, f"Success: {success_msg}")
-        
         return select_mt, next_gts, targets
-    
+
+    def relabel_blocked(self, i: int, event: Any) -> None:
+        """
+        A passed event whose state the beam filters blocked is never expanded, but its
+        universe still competes in the final selection, so it needs a final tree. Renaming
+        the species tree costs nothing (no gene-tree copy). Under rectify the nested fixes
+        such an event would need are not placed: the state is marked incomplete.
+        """
+        mt_idx, select_mt, state_id, _, _ = event
+        if self.ctx.nesting in {"rectify", "strict_rectify"} and self.find_missing_targets(select_mt):
+            self.incomplete_states.add(state_id)
+        with self.logger.silenced(True):
+            self._relabel_species_tree(select_mt, i, 0)
+        self.serial_trees[state_id] = select_mt.mt
+
+    # --- Shared batch assimilation (serial and split regimes) ---
+
+    def is_blocked(self, state_id: str) -> bool:
+        nodes = self.tracker.state['nodes']
+        return state_id in nodes and bool(nodes[state_id].get('blocked', False))
+
+    # Scores are stored rounded to 3 decimals (reconcile): fractional weights (harmonic
+    # quota) differ from the exact sum of map costs by up to 5e-4.
+    _SCORE_TOL = 1e-3
+
+    @staticmethod
+    def gt_costs(res: TaskResult, mt_idx: int, tcf: TaskConfig) -> Dict[int, float]:
+        """Weighted cost of each gene tree under the locked map of MUL-tree mt_idx."""
+        dup_cost, loss_cost = tcf.weights
+        harmonic = tcf.quota_gts == 'harmonic'
+        return {g: (dup_cost * m.n_dups + loss_cost * m.n_losses) * (res.gene_trees[g].Q if harmonic else 1.0)
+                for g, m in res.kept_mul_maps[mt_idx].items()}
+
+    def _check_map_scores(self, task_id, res: TaskResult, tcf: TaskConfig) -> Dict[int, Dict[int, float]]:
+        """Each selected MT's score must equal the sum of its locked maps' costs."""
+        costs = {}
+        scores = dict(res.sorted_scores)
+        for idx in res.passed_events:
+            if idx not in res.kept_mul_maps or idx not in scores:
+                continue
+            c = costs[idx] = self.gt_costs(res, idx, tcf)
+            total = sum(c.values())
+            if set(c) != set(res.gene_trees) or abs(total - scores[idx]) > self._SCORE_TOL * max(1.0, abs(total)):
+                self.logger.log(f"Task {task_id[0]}.{task_id[1]}: MT {idx} scores {scores[idx]}, but its locked maps "
+                                f"cost {total} over {len(c)} of {len(res.gene_trees)} gene trees.", 'w')
+        return costs
+
+    def check_serial_invariant(self, rec: BatchRecord) -> None:
+        """
+        Prop. 9(a), checked on every serial task. Relabelling is score-preserving gene tree
+        by gene tree: each relabelled gene tree costs, on the relabelled species tree, exactly
+        what it cost under the event's locked map. So a task's input score must equal the
+        producing event's per-gene-tree costs summed over the gene trees THIS task kept.
+        Any gap between the event's score and this input is then fully attributed to the
+        gene trees filtered out in between (the unit cap re-applied on more specific labels).
+        """
+        state_id, res = rec.state_id, rec.res
+        if res is None or state_id == "S0":
+            return
+        costs = self.event_costs.pop(state_id, None)
+        if costs is None:
+            return
+        tid = f"{rec.task_id[0]}.{rec.task_id[1]}"
+        kept = set(res.gene_trees)
+        unknown = kept - set(costs)
+        if unknown:
+            self.logger.log(f"Relabelling check for task {tid} under {state_id}: {len(unknown)} gene trees "
+                            f"have no cost under the producing event (ids changed?).", 'w')
+            return
+        expected = sum(costs[g] for g in kept)
+        dropped = set(costs) - kept
+        tol = self._SCORE_TOL * max(1.0, abs(expected))
+        if abs(expected - float(res.input_score)) > tol:
+            self.logger.log(f"Relabelling was not score-preserving: task {tid} under {state_id} scores its "
+                            f"input {res.input_score}, but the producing event costs {expected} on the "
+                            f"same {len(kept)} gene trees.", 'w')
+        elif dropped:
+            self.logger.log(f"Input of task {tid} under {state_id}: {res.input_score} = event score "
+                            f"{sum(costs.values()):g} - {sum(costs[g] for g in dropped):g} from {len(dropped)} "
+                            f"gene tree(s) no longer kept; relabelling check passed.", 'i')
+        else:
+            self.logger.log(f"Relabelling check passed for task {tid} under {state_id} "
+                            f"(input score {res.input_score}).", 'd')
+
+    def assimilate_batch(self, batch_results: list, depth: int, max_select: int,
+                         force_pass: bool = False, apply_filters: bool = True,
+                         check_serial: Optional[TaskConfig] = None) -> List[BatchRecord]:
+        """
+        Assimilates a complete batch of worker results: saves every task's events, applies
+        the Lookahead and Breadth filters ONCE over the whole batch, and brings each task's
+        log into the main log. Returns one BatchRecord per task, in a deterministic order
+        (search state, then task id). Events are returned whether or not they were blocked;
+        callers test is_blocked().
+        check_serial: the run config (serial regime only). Checks every selected MT's score
+        against its locked maps, records each passed event's per-gene-tree costs, and checks
+        each task's input against the costs of the event that produced it.
+        """
+        def sort_key(item):
+            task_id, _, _, _, search_state_id = item
+            # Primary: parse "S42" to 42 so S2 sorts before S10; secondary: the task id
+            return (int(search_state_id.replace('S', '')), task_id)
+
+        batch_results = sorted(batch_results, key=sort_key)
+        saved = []
+        current_active_states = []
+        created: Dict[str, Dict[int, float]] = {}
+
+        # Save Events
+        for task_id, res, _, log_inheritance, state_id in batch_results:
+            iter_out = self.ctx.get_task_dir(task_id, state_id, is_beam=max_select != 1)
+            if not res:
+                saved.append((task_id, state_id, None, iter_out, log_inheritance, [], None))
+                continue
+            if state_id == "S0" and 0 in res.mul_trees:
+                self.serial_trees.setdefault("S0", res.mul_trees[0].mt)
+            min_mt_repr = res.repr_min_mt          # before any relabelling touches the MTs
+            passed_events = self.save_events(task_id[0], task_id[1], res, state_id, force_pass=force_pass)
+            current_active_states.extend(ev[2] for ev in passed_events)
+            if check_serial is not None:
+                costs = self._check_map_scores(task_id, res, check_serial)
+                created.update({ev[2]: costs[ev[0]] for ev in passed_events if ev[0] in costs})
+            saved.append((task_id, state_id, res, iter_out, log_inheritance, passed_events, min_mt_repr))
+
+        # Global Filtration (Lookahead & Breadth)
+        if apply_filters:
+            self.apply_universe_filters(depth, current_active_states)
+
+        records = []
+        for task_id, state_id, res, iter_out, log_inheritance, events, min_mt_repr in saved:
+            # Assimilate the worker's log into the main logger
+            self.logger.assimilate(log_inheritance.log_file, warnings=log_inheritance.warnings)
+            iter_logger = GranLogger(None, self.ctx.verbosity, self.ctx.debug, parent_logger=self.logger,
+                                     inheritance=log_inheritance)
+            rec = BatchRecord(task_id, state_id, res, iter_out, iter_logger, events, min_mt_repr)
+            if check_serial is not None:
+                self.check_serial_invariant(rec)
+            records.append(rec)
+        if check_serial is not None:
+            # A main batch consumes every cost recorded at the previous depth (fixes included);
+            # what it did not consume belongs to states that never got a task (blocked).
+            self.event_costs = created if apply_filters else {**self.event_costs, **created}
+        return records
+
     # --- Handlers for the Split mode ---
     
     def _partition_gene_trees(self,
@@ -1326,58 +1365,19 @@ class FlowManager:
 
     def process_depth_batch(self, batch_results: list, depth: int, max_select: int) -> List[ConcurrTask]:
         """
-        Assimilates a complete batch of worker results, extracts subproblems, 
-        and applies Lookahead and Breadth filters highly efficiently.
+        Split regime: assimilates a complete batch (events, Lookahead and Breadth filters,
+        logs), then extracts the outer/inner subproblems of every unblocked passed event.
         """
         next_tasks = []
-
-        def sort_key(item):
-            task_id, _, _, _, search_state_id = item
-            # Primary Sort (External): Parse "S42" to 42 so S2 sorts before S10
-            s_num = int(search_state_id.replace('S', ''))
-            # Secondary Sort (Internal): task_id tuple (which naturally sorts the 'j' index)
-            return (s_num, task_id)
-            
-        batch_results.sort(key=sort_key)
-        all_results = []
-        current_active_states = []
-        
-        # Save Events
-        for task_id, res, _, log_inheritance, state_id in batch_results:
-            if not res: continue
-            
-            min_mt_repr = res.repr_min_mt
-
-            iter_out = self.ctx.get_task_dir(task_id, state_id, is_beam= max_select != 1)
-            
-            passed_events = self.save_events(task_id[0], task_id[1], res, state_id)
-            
-            if passed_events:
-                for ev in passed_events:
-                    current_active_states.append(ev[2]) # new_state_id
-            
-            all_results.append((task_id, res, iter_out, log_inheritance, passed_events, min_mt_repr))
-
-        # Global Filtration (Lookahead & Breadth)
-        self.apply_universe_filters(depth, current_active_states)
-
-        # Log Assimilation and Preparation of Next Tasks
-        tracker_nodes = self.tracker.state['nodes']
-        for task_id, res, iter_out, log_inheritance, passed_events, min_mt_repr in all_results:
-
-            # Assimilate the worker's log into the main logger
-            self.logger.assimilate(log_inheritance.log_file, warnings=log_inheritance.warnings)
-            iter_logger = GranLogger(None, self.ctx.verbosity, self.ctx.debug, parent_logger=self.logger, inheritance=log_inheritance)
-
-            if passed_events:
-                unblocked_events = [ev for ev in passed_events if not tracker_nodes[ev[2]].get('blocked', False)]
-                if unblocked_events:
-                    extracts = self.extract_subproblems(task_id, res, unblocked_events, iter_out, iter_logger)
-                    if extracts:
-                        next_tasks.extend(extracts)
-
-            iter_logger.end_report(*min_mt_repr)
-
+        for rec in self.assimilate_batch(batch_results, depth, max_select):
+            if rec.res is None:
+                continue
+            unblocked_events = [ev for ev in rec.events if not self.is_blocked(ev[2])]
+            if unblocked_events:
+                extracts = self.extract_subproblems(rec.task_id, rec.res, unblocked_events, rec.iter_out, rec.iter_logger)
+                if extracts:
+                    next_tasks.extend(extracts)
+            rec.iter_logger.end_report(*rec.min_repr)
         return next_tasks
 
     def apply_universe_filters(self, depth: int, current_active_states: List[str]) -> None:
@@ -1462,32 +1462,84 @@ class FlowManager:
 
     # -- Recombination Logic for the Split mode ---
 
+    def _serial_leaf(self, states: Set[str]) -> str:
+        """
+        The state that ends the serial part of a universe. Serial states form a chain
+        (event, then its nested fixes, then the next depth's event...), so the leaf is the
+        deepest of the universe's states that has a serial tree; "S0" when there is none.
+        States without a tree are events that did not pass (they change nothing).
+        """
+        nodes = self.tracker.state['nodes']
+
+        def chain_depth(sid: str) -> int:
+            d = 0
+            while sid in nodes and nodes[sid].get('parent'):
+                sid = nodes[sid]['parent']
+                d += 1
+            return d
+
+        candidates = [sid for sid in states if sid in self.serial_trees]
+        if not candidates:
+            return "S0"
+        return max(candidates, key=lambda sid: (chain_depth(sid), int(sid.replace('S', ''))))
+
+    def universe_tree(self, states: Set[str], flat_hist: Dict, split_root: Optional[Tuple[int, int]]) -> Optional[SmrtTree]:
+        """
+        The final tree of ONE universe, given its states and flat history:
+          * if its split root event passed, the glue of its split results - which already
+            contains the universe's serial part, because the split root's input was the
+            serial tree;
+          * otherwise the serial tree at the end of its serial chain (the input species
+            tree for a universe without any accepted event).
+        Returns None only when that tree is not in memory (e.g. a resumed split run).
+        """
+        if split_root is not None:
+            root_ev = flat_hist.get(split_root)
+            if root_ev is not None and root_ev.get('passed', False):
+                return self._iterative_glue(split_root, flat_hist)
+        leaf = self._serial_leaf(states)
+        if leaf in self.incomplete_states:
+            self.logger.log(f"The selected universe ends in state {leaf}, which the beam blocked before its "
+                            f"nested (rectify) copies were placed: its tree lacks those copies.", 'w')
+        return self.serial_trees.get(leaf)
+
     def get_bulk_state_caches(self, root_task_id: Tuple[int, int], unique_states: Set[str]) -> Dict[str, SmrtTree]:
-        """Silently glues state caches in bulk using pre-computed math."""
+        """Silently builds the current global tree of each state's best universe, in bulk
+        (one DP pass), for the ploidy constraints of the next depth."""
         histories = self.navigator.get_bulk_histories(unique_states)
         trees = {}
         
         # Suspend logger output for the entire batch to keep the console clean
         with self.logger.silenced(True):
-            for s_id, (univ_hist, desc) in histories.items():
-                trees[s_id] = self._iterative_glue(root_task_id, univ_hist)
+            for s_id, (univ_hist, _desc, states) in histories.items():
+                tree = self.universe_tree(states, univ_hist, root_task_id)
+                if tree is not None:
+                    trees[s_id] = tree
                 
         return trees
 
-    def glue_split_results(self, root_id: Tuple[int, int] = (0, 0), is_silent: bool = False) -> SmrtTree:
+    def select_final_tree(self, split_root: Optional[Tuple[int, int]] = None) -> Optional[SmrtTree]:
         """
-        Recombines results by recursively diving to the innermost subproblems.
+        Selects the best universe over everything searched (Δ-sum DP; exact in the serial
+        regime by Prop. 15a, a heuristic once split events are involved) and returns its
+        final tree. split_root is (0, 0) for split mode, (switch, 0) for mixed mode, and
+        None for serial mode.
         """
-        with self.logger.silenced(is_silent):
+        if split_root is not None:
             self.logger.title_banner("Recombining Split Results")
             self.logger.log("Merging subproblem trees...", 'i')
 
-            self.best_history, _ = self.navigator.get_multiverse_history()
+        self.best_history, _ = self.navigator.get_multiverse_history()
+        tree = self.universe_tree(self.navigator.best_states, self.best_history, split_root)
 
-            ft_wrapper = self._iterative_glue(root_id)
-            
+        if split_root is not None:
             self.logger.log("Success: All subproblems merged successfully.", 's')
-            return ft_wrapper
+        return tree
+
+    def glue_split_results(self, root_id: Tuple[int, int] = (0, 0), is_silent: bool = False) -> Optional[SmrtTree]:
+        """Backwards-compatible wrapper: the final tree of the best universe."""
+        with self.logger.silenced(is_silent):
+            return self.select_final_tree(root_id)
 
     def _iterative_glue(self, root_task_id: Tuple[int, int], history: Dict = None) -> SmrtTree:
         """

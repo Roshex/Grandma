@@ -7,7 +7,7 @@ from functools import partial
 from ete3 import Tree, TreeNode
 from collections import defaultdict
 from typing import List, Dict, Optional, Tuple, Any, Set, Union, Literal
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from Reticulate_Tree.reticulate_tree import ReticulateTree
 
@@ -1604,6 +1604,20 @@ class TaskResult:
         # Bypass frozen constraint
         object.__setattr__(self, '_input_rank', rank)
 
+    def trimmed(self) -> 'TaskResult':
+        """
+        The same result, keeping only the MUL-trees anything downstream reads: the input
+        tree, the selected candidates (passed or not) and the best one. Scores of every
+        candidate are kept in sorted_scores; outputs were already written by the task.
+        """
+        keep = set(self.passed_events) | {0}
+        if self.sorted_scores:
+            keep.add(self.mt_idx())
+        mts = {k: v for k, v in self.mul_trees.items() if k in keep}
+        if len(mts) == len(self.mul_trees):
+            return self
+        return replace(self, mul_trees=mts)
+
     def mt_idx(self, rank=0) -> int:
         """Returns the ID of the best performing mt."""
         return self.sorted_scores[rank][0] # Tuple is (Index, Score)
@@ -1675,7 +1689,9 @@ class ProtectedDict(dict):
 # --- IN: Type aliases (Bottom of file) ---
 #HistoryType = ProtectedDict[Tuple[int, int], Dict[str, Any]] # <--- UPDATED: Relaxed to allow nested dictionary branching
 #ConcurrTask = Tuple[SmrtTree, Dict[int, SmrtTree], Tuple[int, Optional[int]], str] # <--- UPDATED: Added `str` for search_state_id
-ConcurrTask = Tuple[SmrtTree, Dict[int, SmrtTree], Tuple[int, Optional[int]], str, Optional[float]]
+# (species tree, gene trees, task id (depth, idx), search-state id); the species tree and
+# gene trees may also be input paths/strings for a run's root task.
+ConcurrTask = Tuple[SmrtTree, Dict[int, SmrtTree], Tuple[int, int], str]
                     
 class HistoryType(ProtectedDict):
     """Manages the history of evaluated states, strictly enforcing (depth, idx) tuple keys in memory."""

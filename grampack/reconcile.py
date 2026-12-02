@@ -353,7 +353,9 @@ class Reconciler:
             if window_len % 2 == 0: window_len += 1 # Ensure odd length
             
             w = np.hanning(window_len)
-            smoothed = np.convolve(counts, w / w.sum(), mode='same')
+            # Zero-padded 'valid' == 'same' whenever the window fits, and keeps one value
+            # per bin when it does not (few distinct scores; 'same' returned extra values).
+            smoothed = np.convolve(np.pad(counts, window_len // 2), w / w.sum(), mode='valid')
             
             peak_pos = float(bin_edges[int(np.argmax(smoothed)) + 1])
             
@@ -386,13 +388,19 @@ class Reconciler:
         
         return scores, input_score, (first_valley, left_valley, right_valley), method
 
-    def _check_if_passed(self, mt_score: float, in_score: float, valleys: Tuple[float, float, float], prev_score: Optional[float] = None) -> bool:
+    def _check_if_passed(self, mt_score: float, in_score: float, valleys: Tuple[float, float, float]) -> bool:
+        """
+        Cutoff test for one candidate. 'input' compares against THIS task's input score.
+        In the serial regime that is exactly the score accepted at the previous depth
+        (relabelling is score-preserving, Prop. 9a) - after any nested fixes, and on the
+        gene trees this task actually kept - so each accepted event's delta is the
+        marginal improvement it adds, and the deltas telescope (Prop. 15a).
+        """
         ref_type, diff_func, offset = self.tcf.cutoff
 
         if ref_type == 'none': return True
 
-        if ref_type == 'input':
-            comp_score = prev_score if prev_score is not None else in_score
+        if ref_type == 'input':   comp_score = in_score
         elif ref_type == 'fvall': comp_score = valleys[0]
         elif ref_type == 'lvall': comp_score = valleys[1]
         elif ref_type == 'rvall': comp_score = valleys[2]
@@ -438,7 +446,7 @@ class Reconciler:
                 if local_n_best > 0 and count >= local_n_best: break # Enforce n_best limit if it's a positive integer
                 
                 target_idxs.append(idx)
-                passed_events[idx] = self._check_if_passed(score, input_score, valleys, self.tcf.prev_score)
+                passed_events[idx] = self._check_if_passed(score, input_score, valleys)
                 count += 1
                     
             # Ensure at least 1 non-input MT is present in output even if passed=False
@@ -447,7 +455,7 @@ class Reconciler:
                 if best_tuple is not None:
                     mt_idx, mt_score = best_tuple
                     target_idxs.append(mt_idx)
-                    passed_events[mt_idx] = self._check_if_passed(mt_score, input_score, valleys, self.tcf.prev_score)
+                    passed_events[mt_idx] = self._check_if_passed(mt_score, input_score, valleys)
 
         if not target_idxs or (len(target_idxs) == 1 and target_idxs[0] == 0):
             self.logger.report_step(step, "Success: no new events to assess")
@@ -467,6 +475,18 @@ class Reconciler:
                   input_score: Optional[float],
                   valleys: Tuple[float, float, float], method: str,
                   meta: Optional[Dict[int, Tuple[str, List]]] = None) -> TaskResult:
+
+        # Canonical order of co-optimal allele maps. Which tied map comes first depends on
+        # the enumeration order (Gray code vs product, unit order after de-duplication),
+        # and maps[0] is the one that LOCKS the event: it relabels the gene trees in the
+        # serial regime and partitions them in the split regime. Ordering the ties by
+        # (gene node, species node) names makes that choice independent of every speed
+        # dial, so the dials cannot change an iterative run (only the set of ties
+        # matters, and every enumeration visits all of them).
+        for res_dict in detailed_res.values():
+            for res in res_dict.values():
+                if len(res.maps) > 1:
+                    res.maps.sort(key=lambda m: tuple(sorted((g, v[0]) for g, v in m.cor.items())))
 
         # Write outputs
         self.write_detailed(detailed_res, gene_trees)
@@ -693,8 +713,9 @@ class Reconciler:
         # group pickles and the output files.
         meta, single, multi = mt_space
         if not meta:
+            # Same outcome as the standard path, which still scores the input tree: the
+            # task then reports its input score and no event (identical history).
             self.logger.log("No candidate placements to evaluate.", 'w')
-            return None
 
         # ---------------- 1. species tree ---------------------------------
         st_wrapper.make_lca(registry)            # sweep needs depths; reconcile_sl needs RMQ
