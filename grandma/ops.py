@@ -732,7 +732,7 @@ class TreeLoader:
         means some species labels more than one leaf.
         """
         if '#' in line:
-            from Reticulate_Tree.reticulate_tree import ReticulateTree
+            from multree.reticulate_tree import ReticulateTree
             try:
                 t = Tree(ReticulateTree(line).tree.write(format=9), format=1)
             except Exception as e:

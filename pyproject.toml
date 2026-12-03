@@ -8,6 +8,7 @@ dynamic = ["version"]                      # from grandma/__init__.py (__version
 description = "Gene Reconciliation Algorithms for Nested Detection of Multiple Allopolyploidizations"
 readme = "README.md"
 requires-python = ">=3.10"
+license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
 authors = [
   { name = "Ronen Shtein" },
@@ -25,6 +26,7 @@ classifiers = [
   "Operating System :: OS Independent",
 ]
 dependencies = [
+  "multree>=1.0.0",                     # reticulate trees and their comparison measures
   "ete3>=3.1.2",
   "six",                                   # ete3 imports six and cgi without declaring them;
   "legacy-cgi; python_version >= '3.13'",  # cgi left the standard library in Python 3.13
@@ -35,13 +37,11 @@ dependencies = [
   "tqdm>=4.64",
   "matplotlib>=3.5",
   "pandas>=1.4",
-  "seaborn>=0.12",                         # Reticulate_Tree.compare_reticulations
-  "pyvis>=0.3.1",
 ]
 
 [project.optional-dependencies]
-# mu-distance between networks (scripts/runner.py report); phylonetwork 2.2.2 does not build on Python >= 3.12
-mu = ["phylonetwork==2.2.2; python_version < '3.12'"]
+# mu-distance between networks (scripts/runner.py report); phylonetwork does not build on Python >= 3.12
+mu = ["multree[mu]>=1.0.0"]
 test = ["pytest>=7"]
 
 [project.scripts]
@@ -56,7 +56,7 @@ Issues = "https://github.com/Roshex/Grandma/issues"
 version = { attr = "grandma.__version__" }
 
 [tool.setuptools.packages.find]
-include = ["grandma*", "Reticulate_Tree*"]
+include = ["grandma*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

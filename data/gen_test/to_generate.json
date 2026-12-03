@@ -1,0 +1,88 @@
+{
+    "task": "g+e",
+    "executions": [
+        "--nolog",
+        "--norun",
+        "-m split",
+        "-m full --nesting r",
+        "-m full --nesting m",
+        "-m full --nesting s",
+        "-m full --nesting i -x ploidies.txt",
+        "-m single",
+        "-m label-sp",
+        "-m count-mts",
+        "-m build-mts",
+        "-m check-nums",
+        "-m no-recon",
+        "-m no-st",
+        "-m st-only",
+        "-m mixed-2 --nesting r",
+        "-m mixed-2 --nesting m",
+        "-m split -n 3 -l 2 -b 5",
+        "-m split -n 3 -l 2 -b 5 --rescore 5",
+        "-m serial -n 3 -l 2 -b 5"
+    ],
+    "n": 50,
+    "rates": {
+        "h_err": 0.2,
+        "dup_err": 0.005,
+        "loss_err": 0.01
+    },
+    "datasets": {
+        "none": [],
+        "notw": [
+            ["<2>", "b"]
+        ],
+        "inpd": [
+            ["<2>", "b"],
+            ["w", "d"]
+        ],
+        "semi": [
+            ["<2>", "b"],
+            ["w", "<1>"]
+        ],
+        "full": [
+            ["<2>", "b"],
+            ["y", "x"]
+        ],
+        "ils_w": [
+            ["<2>", "b"],
+            ["w", "c"]
+        ],
+        "auto_w": [
+            ["<2>", "b"],
+            ["w", "w"]
+        ],
+        "d_auto_w": [
+            ["<2>", "b"],
+            ["w", "w"],
+            ["w", "w"]
+        ],
+        "atal_w": [
+            ["<2>", "b"],
+            ["w", "d"],
+            ["w", "w"]
+        ],
+        "ils_r": [
+            ["<2>", "b"],
+            ["w", "d"],
+            ["<6>", "<7>"]
+        ],
+        "auto_r": [
+            ["<2>", "b"],
+            ["w", "d"],
+            ["<7>", "<7>"]
+        ],
+        "cmplx": [
+            ["<2>", "b"],
+            ["w", "d"],
+            ["y", "w"]
+        ],
+        "cmplx2": [
+            ["<2>", "b"],
+            ["w", "d"],
+            ["w", "<1>"],
+            ["y", "z"]
+        ]
+    }
+}

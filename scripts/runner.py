@@ -23,7 +23,7 @@ are still running) and writes every row to results/<name>.csv.
 The report has, per run: status, run time, peak memory, warnings, GRANDMA's universe score and the
 number of reticulations of the final MUL-tree; when the
 dataset has a true tree (true_mul_tree.tre by default), the distance of the inferred MUL-tree to it
-from the ReticulateTree measures - mu (normalized mu-distance; needs phylonetwork), inner
+from multree's measures - mu (normalized mu-distance; needs phylonetwork), inner
 (reticulation-leaf Jaccard) and sister (reticulation-sister Jaccard) - and their weighted mean.
 
 Status: ok; crash (non-zero exit or a fatal error in the log); timeout (--timeout); killed (by a
@@ -757,13 +757,13 @@ def cmd_sbatch(args):
 
 def generator_failures(root: Path) -> dict:
     """(dataset, folder name) -> exit code, from a generator batch's own log(s)."""
+    sys.path.insert(0, str(REPO))
+    from grandma.generator import exec_dir_name           # the generator's own folder names
     out = {}
     pat = re.compile(r"Failed to run on (\S+) with args '([^']*)'\. Error code: (-?\d+)")
     for log in root.glob("*.log"):
         for m in pat.finditer(log.read_text(errors="replace")):
-            parts = shlex.split(m.group(2)) if m.group(2) else []
-            name = f"{GENERATOR_PREFIX}{'_'.join(p.strip('-') for p in parts)}" if parts else f"{GENERATOR_PREFIX}default"
-            out[(m.group(1), name)] = int(m.group(3))
+            out[(m.group(1), exec_dir_name(m.group(2), GENERATOR_PREFIX))] = int(m.group(3))
     return out
 
 
@@ -806,12 +806,11 @@ def load_runs(target: Path) -> dict:
 
 
 class Measures:
-    """The ReticulateTree measures (as in Reticulate_Tree.compare_reticulations.pairwise_compare)."""
+    """multree's measures (as in multree.compare_reticulations.pairwise_compare)."""
 
     def __init__(self, weights):
-        sys.path.insert(0, str(REPO))
-        from Reticulate_Tree.reticulate_tree import ReticulateTree
-        from Reticulate_Tree import compare_reticulations
+        from multree.reticulate_tree import ReticulateTree
+        from multree import compare_reticulations
         self.RT, self.cmp, self.weights = ReticulateTree, compare_reticulations, weights
         self._cache = {}
         self.mu_missing = False                      # phylonetwork not installed (said once, in the report)

@@ -243,8 +243,10 @@ class GranLogger:
             tb_lines = traceback.format_exception(exc_type, exc_value, exc_traceback)
             tb_string = "".join(tb_lines)
 
-            # Log the crash using your custom file-flushing 'e' state
-            self.log(f"FATAL EXCEPTION:\n{tb_string}", 'e')
+            # Log the crash using your custom file-flushing 'e' state. Not raised again: a raise
+            # inside the hook made Python print the traceback twice more ("Error in sys.excepthook");
+            # the interpreter exits with status 1 after the hook returns.
+            self.log(f"FATAL EXCEPTION:\n{tb_string}", 'e', kill_on_error=False)
 
         self.flush_step_buffer()  # Flush any buffered warnings before setting the hook
 

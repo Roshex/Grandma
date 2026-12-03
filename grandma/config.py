@@ -866,8 +866,9 @@ class InitParser:
             elif mode in {"no-st", "no_st"}:
                 lgflags['no-st'] = True
             elif mode not in {"single", "split", "full", "repair"}:
-                self.logger.log(f"Unknown mode '{mode}': using fallback to 'single' or a set legacy flag.", 'w')
-                mode = "single"
+                self.logger.log(f"Unknown mode '{mode}'. Valid modes: single, serial (or full), split, "
+                                f"mixed or mixed-<int>, repair, label-sp, count-mts, build-mts, check-nums, "
+                                f"st-only, no-st.", 'e')
 
         # Standardize the final output string based on precedence
         if mode in {"mixed", "split", "full", "repair"}:

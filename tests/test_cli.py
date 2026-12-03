@@ -76,3 +76,24 @@ def test_generator(tmp_path):
         assert (ds / f).is_file(), f
     assert len((ds / "gene_trees.tre").read_text().split()) == 5
     assert (ds / "out3_m_single" / "final_multree.tre").is_file()
+
+
+def test_unknown_mode_is_an_error(tmp_path):
+    """An unknown -m stops the run with the valid modes listed, and one traceback (not three)."""
+    import subprocess
+    from conftest import env
+    ds = EXAMPLE / "notw"
+    res = subprocess.run([sys.executable, "-m", "grandma", "-s", str(ds / "species_tree.tre"), "-g",
+                          str(ds / "gene_trees.tre"), "-o", str(tmp_path), "-m", "no-such-mode"],
+                         env=env(), capture_output=True, text=True, timeout=300)
+    out = res.stdout + res.stderr
+    assert res.returncode != 0
+    assert "Unknown mode 'no-such-mode'. Valid modes:" in out
+    assert out.count("Traceback (most recent call last)") == 1 and "Error in sys.excepthook" not in out
+
+
+def test_generator_folder_names():
+    from grandma.generator import exec_dir_name
+    assert exec_dir_name("-m full --nesting r") == "out3_m_full_nesting_r"
+    assert exec_dir_name("") == "out3_default"
+    assert exec_dir_name("-m full -x data/gen_test/ploidies.txt") == "out3_m_full_x_data-gen_test-ploidies.txt"

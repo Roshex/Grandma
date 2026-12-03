@@ -6,7 +6,7 @@
 
 GRANDMA is a highly optimized, modern Python reimplementation and iterative expansion of the classic GRAMPA algorithm (https://github.com/gwct/grampa). It reconciles large sets of gene trees against a species tree to infer polyploidization events (allopolyploid hybridizations and whole-genome duplications) under maximum parsimony, using multi-labelled trees (MUL-trees).
 
-By using flattened array-based tree structures and $O(1)$ lowest-common-ancestor lookups, GRANDMA reduces storage and runs much faster than the original implementation. This efficiency moves it from a single-event inference tool to an engine for iterative searches across complex histories with several, possibly nested, events.
+By using flattened array-based tree structures and O(1) lowest-common-ancestor lookups, GRANDMA reduces storage and runs much faster than the original implementation. This efficiency moves it from a single-event inference tool to an engine for iterative searches across complex histories with several, possibly nested, events.
 
 ## ✨ Key features
 
@@ -48,6 +48,8 @@ The package is distributed as **grandma-phylo** (`pip install grandma-phylo`, on
 Optional: the mu-distance between networks in the experiment reports needs `phylonetwork` (`pip install ".[mu]"`; available for Python < 3.12 only).
 
 ## 🚀 Quick start
+
+From a clone of the repository (the example data and `scripts/` are not part of the pip package):
 
 ```bash
 grandma -s data/example/notw/species_tree.tre -g data/example/notw/gene_trees.tre -o runs/quick -m serial
@@ -112,7 +114,7 @@ results = main(["-s", "species_tree.tre", "-g", "gene_trees.tre", "-o", "out", "
 final_tree = results["final_tree"]                 # SmrtTree
 print(final_tree.to_mult_str(internals=False))     # the MUL-tree, species labels only
 print(final_tree.ete_tree.write(format=9))         # with copy labels (ETE3 tree)
-network = final_tree.to_rt()                       # ReticulateTree
+network = final_tree.to_rt()                       # multree ReticulateTree
 print(network.get_reticulation_count())
 for task, record in results["history"].items():    # as history.json, by (depth, index)
     print(task, list(record))
@@ -120,9 +122,9 @@ for task, record in results["history"].items():    # as history.json, by (depth,
 
 ## 🧪 Experiments: several configurations, many datasets
 
-`scripts/runner.py` runs any number of GRANDMA configurations over any number of datasets, on this machine or as a SLURM array, and compares the results in one table: status, run time, peak memory, warnings, number of reticulations and, when the dataset has a true tree, the distance of the inferred MUL-tree to it (ReticulateTree measures: mu, reticulation leaves, reticulation sisters, and their weighted mean).
+`scripts/runner.py` runs any number of GRANDMA configurations over any number of datasets, on this machine or as a SLURM array, and compares the results in one table: status, run time, peak memory, warnings, number of reticulations and, when the dataset has a true tree, the distance of the inferred MUL-tree to it ([multree](https://github.com/Roshex/multree)'s measures: mu, reticulation leaves, reticulation sisters, and their weighted mean).
 
-An experiment is a small TOML (or JSON) file, e.g. [scripts/examples/demo.toml](scripts/examples/demo.toml):
+An experiment is a small TOML (or JSON) file, e.g. [scripts/examples/demo.toml](https://github.com/Roshex/Grandma/blob/HEAD/scripts/examples/demo.toml):
 
 ```toml
 name = "demo"
@@ -152,7 +154,7 @@ python scripts/runner.py run --name quick --data "data/example/*" --config seria
 * Each job writes to `runs/<name>/<dataset>/<config>/` (GRANDMA's outputs, plus `runner.json` and `runner.out`); the report prints per-configuration summaries and per-dataset tables, and writes every row to `results/<name>.csv`.
 * Finished jobs are skipped on the next run unless their configuration changed (or with `--force`); failed or unfinished ones run again from scratch. `--only PATTERN` selects jobs, `--dry-run` prints the commands, `--timeout` limits each job.
 * A `[grid]` table crosses configurations with every combination of option values, and `[tools]` compares commands, e.g. another checkout of GRANDMA. See the comments in `demo.toml`.
-* Datasets can have other file names, and arguments can point at files beside them (`{dataset}`, `{basename}`); an `out` template writes the results into another layout, e.g. a benchmark's own tree. See [scripts/examples/slurm.toml](scripts/examples/slurm.toml).
+* Datasets can have other file names, and arguments can point at files beside them (`{dataset}`, `{basename}`); an `out` template writes the results into another layout, e.g. a benchmark's own tree. See [scripts/examples/slurm.toml](https://github.com/Roshex/Grandma/blob/HEAD/scripts/examples/slurm.toml).
 * `report` also reads the output folder of a `--generate` batch.
 
 **On SLURM**, the same experiment becomes one array job, one task per job not yet done:
@@ -169,7 +171,6 @@ The resources can also live in the file's `[slurm]` table (`partition`, `account
 
 ```
 grandma/           the package (command line: grandma.main:main)
-Reticulate_Tree/   MUL-tree / network representation and comparison measures
 data/example/      five small simulated datasets (data/example/generate.json)
 scripts/           runner.py (experiments, SLURM), exe_compare.py (diff two output folders), scaling benchmark
 tests/             pytest suite and the proof-check scripts (tests/README.md)
@@ -187,4 +188,4 @@ If you use GRANDMA in your research, please cite:
 
 ## License
 
-GNU General Public License v3 (see [LICENSE](LICENSE)).
+GNU General Public License v3 or later (see [LICENSE](https://github.com/Roshex/Grandma/blob/HEAD/LICENSE)).

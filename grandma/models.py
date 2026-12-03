@@ -9,7 +9,7 @@ from collections import defaultdict
 from typing import List, Dict, Optional, Tuple, Any, Set, Union, Literal
 from dataclasses import dataclass, field, replace
 
-from Reticulate_Tree.reticulate_tree import ReticulateTree
+from multree.reticulate_tree import ReticulateTree
 
 # Grampa does:                  raw.rsplit("_", 1)[-1]  // split by last underscore
 # Grandma will eventually do:   raw.split("_", 1)[-1]   // split by first underscore, to preserve species names with underscores

@@ -6,7 +6,27 @@ from ete3 import Tree, TreeNode
 
 from .models import SmrtTree
 from .ops import TreeLoader
-from Reticulate_Tree.reticulate_tree import ReticulateTree
+from multree.reticulate_tree import ReticulateTree
+
+
+def split_exec_args(exec_args: str) -> List[str]:
+    """One execution's arguments, split as a shell would. On Windows a backslash is a path
+    separator there, not an escape character (shlex would drop it)."""
+    import os
+    import shlex
+    if not exec_args:
+        return []
+    return shlex.split(exec_args.replace("\\", "/") if os.name == "nt" else exec_args)
+
+
+def exec_dir_name(exec_args: str, prefix: str = "out3_") -> str:
+    """The folder of one execution of a dataset: its arguments joined by '_', dashes stripped, e.g.
+    "-m full --nesting r" -> "out3_m_full_nesting_r". Characters that cannot be in a folder name
+    (path separators, ':' and the like) become '-': "-x data/p.txt" -> "out3_x_data-p.txt"."""
+    import re
+    parts = split_exec_args(exec_args)
+    clean = [re.sub(r'[\\/:*?"<>|]+', '-', p.strip('-')).strip('-') for p in parts]
+    return f"{prefix}{'_'.join(clean)}" if parts else f"{prefix}default"
 
 class DatasetGenerator:
     def __init__(self, 
@@ -110,14 +130,10 @@ class DatasetGenerator:
                     cmd = base_cmd.copy()
                     
                     # Parse the string into safe CLI arguments
-                    exec_args = shlex.split(exec_args_str) if exec_args_str else []
+                    exec_args = split_exec_args(exec_args_str)
                     
-                    # Build a clean directory name from the arguments (e.g. "-m full --nesting r" -> "out_m_full_nesting_r")
-                    if exec_args:
-                        clean_parts = [p.strip("-") for p in exec_args]
-                        mode_str = f"out3_{'_'.join(clean_parts)}"
-                    else:
-                        mode_str = "out3_default"
+                    # Build a clean directory name from the arguments (e.g. "-m full --nesting r" -> "out3_m_full_nesting_r")
+                    mode_str = exec_dir_name(exec_args_str)
                     
                     # Inject paths and execution args
                     cmd.extend(['-s', str(ds_dir / "species_tree.tre")])
