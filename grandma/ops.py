@@ -760,7 +760,7 @@ class TreeLoader:
     def _mul_input(tcf: TaskConfig, t: Tree, logger: GranLogger) -> Tree:
         """
         A MUL-tree species tree M. In the search modes, M's events are recovered first
-        (grampack.recover): the plan of every decomposition of M into single grafts is put
+        (grandma.recover): the plan of every decomposition of M into single grafts is put
         on the config, and the run starts from the first backbone (a singly-labelled tree
         from which M is reached by grafts). Returns the tree the run starts from.
         In the other modes, M's events are not used and the backbone stands in for M
@@ -1325,7 +1325,7 @@ class MulTreeManager:
     def _recovery_candidates(self, plan, mul_trees: Dict[int, MulTree]) -> Dict[int, MulTree]:
         """
         The candidates of a guided depth: the single grafts that keep the tree on a path to
-        the input MUL-tree (grampack.recover). On a backbone - the first depth - they are
+        the input MUL-tree (grandma.recover). On a backbone - the first depth - they are
         collected on EVERY backbone, each candidate built on its own: which copies of the
         input are the originals is part of the decomposition being chosen. Index 0 stays
         the depth's input tree (the first backbone at the first depth).

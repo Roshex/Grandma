@@ -73,8 +73,16 @@ class DatasetGenerator:
             # 1. Construct Base Command
             # We filter out the --generate flag and any existing input/output flags
             # to avoid conflicts when we append the new ones.
-            base_cmd = [sys.executable, sys.argv[0]]
-            
+            # `python -m grandma` works however this run was started (the `grandma` command,
+            # python -m grandma, gran.py); sys.argv[0] does not (a console-script .exe on
+            # Windows, a relative-import module with -m). The package's parent folder goes on
+            # PYTHONPATH so that an uninstalled checkout runs the same code.
+            import os
+            base_cmd = [sys.executable, "-m", "grandma"]
+            env = dict(os.environ)
+            pkg_parent = str(Path(__file__).resolve().parent.parent)
+            env["PYTHONPATH"] = os.pathsep.join(p for p in (pkg_parent, env.get("PYTHONPATH", "")) if p)
+
             skip_next = False
             # Flags we must remove so we can override them
             override_flags = {'-s', '--species-tree', '-g', '--gene-trees', '-o', '--output-dir', '--generate', '-m', '--mode', '--nesting'}
@@ -121,7 +129,7 @@ class DatasetGenerator:
                     
                     try:
                         # Run in subprocess to ensure clean memory/state for every run
-                        subprocess.check_call(cmd)
+                        subprocess.check_call(cmd, env=env)
                     except subprocess.CalledProcessError as e:
                         self.logger.log(f"Failed to run on {ds_dir.name} with args '{exec_args_str}'. Error code: {e.returncode}", 'w')
                     except Exception as e:

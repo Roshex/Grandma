@@ -5,7 +5,10 @@ import seaborn as sns
 import matplotlib.pyplot as plt
 from pathlib import Path
 from scipy.optimize import linear_sum_assignment
-from reticulate_tree import ReticulateTree
+try:                                    # as a package (Reticulate_Tree / netcompare)
+    from .reticulate_tree import ReticulateTree
+except ImportError:                     # as a flat folder on sys.path
+    from reticulate_tree import ReticulateTree
 
 # Methods that can only infer a single reticulation by design.
 # Exported so downstream scripts can check method membership.

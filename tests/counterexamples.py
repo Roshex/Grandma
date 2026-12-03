@@ -4,8 +4,8 @@ import os; sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.pat
 import verify_engine as V
 import pin_search as P
 from ete3 import Tree
-from grampack.models import SmrtTree
-from grampack.core import ENGINE_RULE, MAXIMAL_RULE
+from grandma.models import SmrtTree
+from grandma.core import ENGINE_RULE, MAXIMAL_RULE
 
 # (1) three copies, unit costs: depth 0 ((a,b),(c,d)), event (c,d) above b, relabelled; then the
 #     Model candidate grafting (c,d) above both copies of its lineage.

@@ -1620,7 +1620,7 @@ class TaskResult:
     # Map: MulTreeID -> Passed Status (True/False)
     passed_events: Dict[int, bool]
 
-    # True when the candidates were the recovery grafts of a MUL-tree input (grampack.recover)
+    # True when the candidates were the recovery grafts of a MUL-tree input (grandma.recover)
     guided: bool = False
 
     # Internal cache for self_score lookup (Rank of Species Tree ID 0)

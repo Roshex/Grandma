@@ -1,5 +1,11 @@
-test/*
+# GRANDMA outputs: experiments (scripts/runner.py) and their tables - the folders stay
+runs/*
+!runs/.gitkeep
+results/*
+!results/.gitkeep
+grandma_out_*/
 *.png
+test/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

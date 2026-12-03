@@ -1,42 +1,70 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "grandma"
-version = "3.0.1"
+name = "grandma-phylo"                     # "grandma" on PyPI is an unrelated package; import and command stay grandma
+dynamic = ["version"]                      # from grandma/__init__.py (__version__)
 description = "Gene Reconciliation Algorithms for Nested Detection of Multiple Allopolyploidizations"
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
+license-files = ["LICENSE"]
 authors = [
   { name = "Ronen Shtein" },
-#  { name = "Gregg Thomas (Original GRAMPA)" },
-#  { name = "S. Hussain Ather (Original GRAMPA)" },
-#  { name = "Matthew Hahn (Original GRAMPA)" }
 ]
 maintainers = [
-  { name = "Roshex" }
+  { name = "Roshex" },
+]
+keywords = ["phylogenetics", "polyploidy", "allopolyploidy", "gene tree reconciliation", "MUL-tree", "phylogenetic network"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Operating System :: OS Independent",
 ]
 dependencies = [
-    "ete3>=3.1.2",
-    "networkx>=2.8",
-    "psutil>=5.9.0",
-    "tqdm>=4.64.0",
-    "matplotlib>=3.5.0",
-    "pandas>=1.4.0",
-    "pyvis>=0.3.1"
+  "ete3>=3.1.2",
+  "six",                                   # ete3 imports six and cgi without declaring them;
+  "legacy-cgi; python_version >= '3.13'",  # cgi left the standard library in Python 3.13
+  "numpy>=1.22",
+  "scipy>=1.8",                            # KDE score cutoff (without it the cutoff falls back to a histogram)
+  "networkx>=2.8",
+  "psutil>=5.9",
+  "tqdm>=4.64",
+  "matplotlib>=3.5",
+  "pandas>=1.4",
+  "seaborn>=0.12",                         # Reticulate_Tree.compare_reticulations
+  "pyvis>=0.3.1",
 ]
+
+[project.optional-dependencies]
+# mu-distance between networks (scripts/runner.py report); phylonetwork 2.2.2 does not build on Python >= 3.12
+mu = ["phylonetwork==2.2.2; python_version < '3.12'"]
+test = ["pytest>=7"]
+
+[project.scripts]
+grandma = "grandma.main:main"
 
 [project.urls]
 Homepage = "https://github.com/Roshex/Grandma"
 Repository = "https://github.com/Roshex/Grandma"
-# Documentation = "TBD"
+Issues = "https://github.com/Roshex/Grandma/issues"
 
-[project.scripts]
-# `grandma` CLI command
-grandma = "grampack.main:main"
+[tool.setuptools.dynamic]
+version = { attr = "grandma.__version__" }
 
 [tool.setuptools.packages.find]
-# Explicitly tell setuptools where your code lives so it doesn't accidentally package test folders
-include = ["grampack*", "Reticulate_Tree*"]
+include = ["grandma*", "Reticulate_Tree*"]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]                         # the repository's code, installed or not
+addopts = "-ra"
+markers = [
+  "slow: longer runs (deselect with -m 'not slow')",
+]
+filterwarnings = [
+  "ignore:'cgi' is deprecated:DeprecationWarning",   # inside ete3
+]

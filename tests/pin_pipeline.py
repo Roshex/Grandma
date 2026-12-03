@@ -9,16 +9,15 @@ from collections import Counter
 from pathlib import Path
 sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import numpy as np
 import verify_engine as V
 import pin_search as P
 from ete3 import Tree
-from grampack.config import TaskConfig
-from grampack.logger import GranLogger
-from grampack.models import SmrtTree, MulTree, NameRegistry
-from grampack.ops import GeneTreeManager
-from grampack.reconcile import Reconciler, _worker_sweep_single
-from grampack.core import MAXIMAL_RULE, ENGINE_RULE
+from grandma.config import TaskConfig
+from grandma.logger import GranLogger
+from grandma.models import SmrtTree, MulTree, NameRegistry
+from grandma.ops import GeneTreeManager
+from grandma.reconcile import Reconciler, _worker_sweep_single
+from grandma.core import MAXIMAL_RULE, ENGINE_RULE
 
 LOG = GranLogger.dummy()
 

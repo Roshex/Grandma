@@ -14,11 +14,10 @@ Usage: python pin_search.py <seed> <n_trees>
 import sys, random, json
 from collections import Counter
 import os; sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))); sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import numpy as np
 import verify_engine as V
 from ete3 import Tree
-from grampack.models import SmrtTree, NameRegistry
-from grampack.core import sweep_engine, ENGINE_RULE, MAXIMAL_RULE
+from grandma.models import SmrtTree, NameRegistry
+from grandma.core import sweep_engine, ENGINE_RULE, MAXIMAL_RULE
 
 WEIGHTS = [(1, 1), (2, 1), (3, 1), (1, 2)]
 

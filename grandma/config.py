@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Optional, Tuple, Dict, Any, Union, List
 from dataclasses import dataclass, field, replace, fields
 
+from . import __version__
 from .logger import GranLogger
 from .models import SmrtTree, HistoryType, TreeCache, ProtectedDict
 
@@ -32,7 +33,7 @@ class GranMetadata:
     github: str = "https://github.com/Roshex/Grandma"
     http: str = "TBD"
     release: str = "TBD 2026"
-    version: str = "2.6.2"
+    version: str = __version__
 
     # GRAMPA Source Metadata
     source_authors: str = "Gregg Thomas, S. Hussain Ather, Matthew Hahn"
@@ -176,7 +177,7 @@ class TaskConfig:
     # For Split/Mixed mode ploidy constraints
     global_tree_cache: Optional[TreeCache] = None
     # For MUL-tree (or network) inputs: the decompositions of the input into grafts, whose
-    # events are recovered before the search goes on (grampack.recover.RecoveryPlan)
+    # events are recovered before the search goes on (grandma.recover.RecoveryPlan)
     recovery: Optional[Any] = None
     # For tracking multiple MT selection searches (i.e., not a simple greedy selection)
     search_state_id: str = "S0"
@@ -542,10 +543,12 @@ def assess_restart_compatibility(logger, ctx, tcf) -> bool:
 class InitParser:
     def __init__(self):
         self.parser = argparse.ArgumentParser(
+            prog="grandma",
             description="GRANDMA: Gene-tree Reconciliation Algorithm with MUL-trees.", ###### TBD
-            epilog="For full documentation, visit: TBD", ###### TBD
+            epilog=f"For full documentation, visit: {GranMetadata.github}",
             formatter_class=argparse.RawTextHelpFormatter
         )
+        self.parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
         self._add_arguments()
         self.logger = None
 
@@ -610,9 +613,9 @@ class InitParser:
         g_algo.add_argument('--nesting', type=str, choices=['ignore', 'i', 'rectify', 'r', 'model', 'm', 'strict_rectify', 's'], default='model',
             help="Behavior for nested hybridization events treatment during the full and mixed modes. "
                  "(i)gnore: Do nothing, ignore nesting scenarios. "
-                 "(r)ectify: Autocorrect nested events between iterations, including via sister relationships [default]. "
+                 "(r)ectify: Autocorrect nested events between iterations, including via sister relationships. "
                  "(s)trict_rectify: Rectify, but only consider internally nested events when tracing missing subgenomes. "
-                 "(m)odel: Model nested copies during MT creation. Computationally heaviest, but most exact.")
+                 "(m)odel: Model nested copies during MT creation. Computationally heaviest, but most exact [default].")
         g_algo.add_argument('--strict-constraint', dest='strict_constraint', action='store_true',
             help="If set, ploidy constraints will apply strictly to number of copies of a species, rather than to "
                  "number of their monophyletic clades.")

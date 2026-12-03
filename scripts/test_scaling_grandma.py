@@ -1,3 +1,12 @@
+"""
+Scaling benchmark: builds the subsampled datasets (generate) and runs GRANDMA and the original
+GRAMPA on them (dispatch). Plots: scripts/graph_scaling_grandma.py.
+
+Usage: python scripts/test_scaling_grandma.py [scale_test_dir]      (default data/scale_test)
+The original GRAMPA's grampa.py is taken from the GRAMPA_PY environment variable.
+"""
+import os
+import sys
 import random
 from pathlib import Path
 from ete3 import Tree
@@ -22,8 +31,8 @@ def subsample_gts(all_trees: list, combos: list):
 def dispatch(scale_test_dir: Path):
     import shutil
 
-    old_tool = "E:\\Synced\\Studies\\Grampa_RT_etc\\grandma\\grampa.py"
-    new_tool = Path(__file__).parent.parent / "gran.py"
+    old_tool = os.environ.get("GRAMPA_PY", "grampa.py")      # the original GRAMPA
+    new_tool = Path(__file__).resolve().parent.parent / "gran.py"
 
     run_str_new = f"python {new_tool} --debug --bench --plot -v 3 -p 10 -m single -c 8 --sample 0 -o"
     run_str_old = f"python {old_tool} --overwrite -p 10 -o"
@@ -190,7 +199,8 @@ def generate(scale_test_dir: Path):
 
 if __name__ == "__main__":
 
-    scale_test_dir = Path(__file__).parent / "test_data" / "scale_test"
+    scale_test_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else \
+        Path(__file__).resolve().parent.parent / "data" / "scale_test"
 
     random.seed(42)
 

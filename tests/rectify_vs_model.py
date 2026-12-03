@@ -1,5 +1,5 @@
 """
-Usage: python scripts/rectify_vs_model.py <seed> <n_trees>
+Usage: python tests/rectify_vs_model.py <seed> <n_trees>
 
 Structural check of nested-copy placement. For random species trees that already carry
 nested copies (1-3 random events applied with nesting 'model' and relabelled), and for every
@@ -22,11 +22,11 @@ from pathlib import Path
 from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from ete3 import Tree
-from grampack.config import TaskConfig
-from grampack.logger import GranLogger
-from grampack.models import SmrtTree, MulTree
-from grampack.ops import MulTreeManager
-from grampack.flow import FlowManager
+from grandma.config import TaskConfig
+from grandma.logger import GranLogger
+from grandma.models import SmrtTree
+from grandma.ops import MulTreeManager
+from grandma.flow import FlowManager
 
 LOG = GranLogger.dummy()
 TMP = Path(tempfile.gettempdir()) / "rectify_vs_model"

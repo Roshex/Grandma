@@ -52,7 +52,7 @@ another. Compound is used throughout to keep the two apart.
 
 USAGE
 -----
-    python -m grampack.compound_additivity --st st.tre --gts gts.tre --out exp/ \
+    python -m grandma.compound_additivity --st st.tre --gts gts.tre --out exp/ \
         [--top-k 8] [--max-combos 60] [--support-corr 0.5] [--delta-min 0]
 
 Nothing here writes into the normal output pathway; it is a read-only probe that reuses
@@ -62,7 +62,7 @@ SCORES
 ------
 Phase 1 ranks the candidates with the ordinary pipeline. Every score that is COMPARED
 (the input tree, each candidate alone, each compound set, each prefix of the marginal
-chain) is then the exact MP of that MUL-tree, grampack.rescore.exact_gene_costs: all
+chain) is then the exact MP of that MUL-tree, grandma.rescore.exact_gene_costs: all
 copies movable, exact unit states, no pinning. A compound tree has several donors, which
 the pipeline's grouping (one donor clade, its pinning) does not describe, and comparing a
 joint score with single scores is only meaningful on one scale.

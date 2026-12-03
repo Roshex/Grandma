@@ -762,7 +762,7 @@ class FlowManager:
         """
         if search_state_id == "S0" and (i, j) == (0, 0):
             # The gene trees of the whole run (the cap acts at the root): the exact
-            # re-scoring of universes reconciles exactly these (grampack.rescore).
+            # re-scoring of universes reconciles exactly these (grandma.rescore).
             self.root_gene_ids = set(res.gene_trees)
 
         self.ctx.history[(i, j)][search_state_id]["In"] = {

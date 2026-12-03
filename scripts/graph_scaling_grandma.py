@@ -1,6 +1,8 @@
-# python test\graph_scaling_grandma.py
+# Plots of the scaling benchmark (scripts/test_scaling_grandma.py), written to results/.
+# python scripts/graph_scaling_grandma.py [scale_test_dir]      (default data/scale_test)
 
 import re
+import sys
 import csv
 import numpy as np
 from pathlib import Path
@@ -575,7 +577,10 @@ def plot_scaling_distribution(data, tool_mapping, output_file="scaling_distribut
 
 if __name__ == "__main__":
 
-    scale_test_dir = Path(__file__).parent / "test_data" / "scale_test"
+    repo = Path(__file__).resolve().parent.parent
+    scale_test_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else repo / "data" / "scale_test"
+    out_dir = repo / "results"
+    out_dir.mkdir(exist_ok=True)
 
     parsed_data = []
     # Collect benchmark data from the scaling tests
@@ -620,7 +625,7 @@ if __name__ == "__main__":
     plot_scaling_distribution(
             parsed_data, 
             tool_mapping=tools_to_compare, 
-            output_file="scaling_distribution_comparison.png"
+            output_file=out_dir / "scaling_distribution_comparison.png"
         )
 
     exit(0)
@@ -630,19 +635,19 @@ if __name__ == "__main__":
         #tools_to_check = ['grampa', 'optim_0', 'optim_3', 'optim_4', 'optim_7', 'optim_8', 'optim_11', 'optim_12', 'optim_15']
         tools_to_check = ['grampa', 'optim_24', 'optim_27', 'optim_28', 'optim_31', 'optim_8', 'optim_11', 'optim_12', 'optim_15']
 
-        plot_scaling(parsed_data, tool_list=tools_to_check, step_list=[GROUPING_STEP, RECON_STEP], output_file="scaling_benchmarks_bvt.png")
-        plot_scaling(parsed_data, tool_list=tools_to_check, step_list=['Total'], output_file="scaling_benchmarks_total_bvt.png")
+        plot_scaling(parsed_data, tool_list=tools_to_check, step_list=[GROUPING_STEP, RECON_STEP], output_file=out_dir / "scaling_benchmarks_bvt.png")
+        plot_scaling(parsed_data, tool_list=tools_to_check, step_list=['Total'], output_file=out_dir / "scaling_benchmarks_total_bvt.png")
 
         #tools_to_check = ['optim_0', 'optim_1', 'optim_2', 'optim_3', 'optim_8', 'optim_9', 'optim_10', 'optim_11']
 
-        #plot_scaling(parsed_data, tool_list=tools_to_check, step_list=[GROUPING_STEP, RECON_STEP], output_file="scaling_benchmarks_ns.png")
-        #plot_scaling(parsed_data, tool_list=tools_to_check, step_list=['Total'], output_file="scaling_benchmarks_total_ns.png")
+        #plot_scaling(parsed_data, tool_list=tools_to_check, step_list=[GROUPING_STEP, RECON_STEP], output_file=out_dir / "scaling_benchmarks_ns.png")
+        #plot_scaling(parsed_data, tool_list=tools_to_check, step_list=['Total'], output_file=out_dir / "scaling_benchmarks_total_ns.png")
 
         #tools_to_check = ['optim_4', 'optim_5', 'optim_6', 'optim_7', 'optim_12', 'optim_13', 'optim_14', 'optim_15']
         tools_to_check = ['optim_28', 'optim_29', 'optim_30', 'optim_31', 'optim_12', 'optim_13', 'optim_14', 'optim_15']
 
-        plot_scaling(parsed_data, tool_list=tools_to_check, step_list=[GROUPING_STEP, RECON_STEP], output_file="scaling_benchmarks_sw.png")
-        plot_scaling(parsed_data, tool_list=tools_to_check, step_list=['Total'], output_file="scaling_benchmarks_total_sw.png")
+        plot_scaling(parsed_data, tool_list=tools_to_check, step_list=[GROUPING_STEP, RECON_STEP], output_file=out_dir / "scaling_benchmarks_sw.png")
+        plot_scaling(parsed_data, tool_list=tools_to_check, step_list=['Total'], output_file=out_dir / "scaling_benchmarks_total_sw.png")
 
     else:
         print("No valid benchmark data found. Check directory structure and naming conventions.")

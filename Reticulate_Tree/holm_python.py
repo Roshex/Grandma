@@ -1,7 +1,10 @@
 from ete3 import Tree
 import networkx as nx
 from collections import Counter
-from reticulate_tree import ReticulateTree  # was: event_compare (old module name)
+try:                                    # as a package (Reticulate_Tree / netcompare)
+    from .reticulate_tree import ReticulateTree
+except ImportError:                     # as a flat folder on sys.path
+    from reticulate_tree import ReticulateTree
 
 
 class Multiset:

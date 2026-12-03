@@ -1,0 +1,36 @@
+# A SLURM experiment over an external benchmark layout (one dataset per network and replicate):
+#   python scripts/runner.py sbatch scripts/examples/slurm.toml            # submit what is not done
+#   python scripts/runner.py report runs/bench_conf1                       # progress and results
+# Environment variables ($BENCH) and ~ are expanded in paths.
+
+name = "bench_conf1"
+procs = 8                                   # GRANDMA -p (= --cpus-per-task, unless [slurm] cpus)
+timeout = "5d"
+
+# Output folders: by default runs/<name>/<dataset>/<config>. A template can put them in the
+# benchmark's own tree instead ({dataset}, {name}, {basename}, {config}, {tool}, {run}):
+out = "{dataset}/../../../../results/conf1/grandma_{config}/{basename}"
+
+[[datasets]]
+# "net*" and "replicate_*" become the dataset names, e.g. net3/replicate_2
+paths = ["$BENCH/simulations/*/processed/conf1/grampa_input/replicate_*"]
+species_tree = "species.tre"
+gene_trees = "grampa_trees.tre"
+truth = "../../../../true_mul_tree.tre"     # relative to the dataset folder; optional
+
+[configs]
+full = "-m full -c 15 -i 50"
+split = "-m split -x {dataset}/split_ploidies.txt --strict-constraint"
+split_pin = "-m split -x {dataset}/../../polyphest_input/{basename}/ploidies.txt"
+
+[slurm]
+partition = "my-partition"
+account = "my-account"
+qos = "my-qos"
+time = "5-00:00:00"
+mem = "32G"
+conda_env = "grandma"
+max_parallel = 100                          # array tasks at once
+scratch = "/localscratch"                   # TMPDIR root on the nodes (if present)
+# setup = ["module load something"]
+# extra = ["--exclude=node01"]

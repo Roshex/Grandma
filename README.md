@@ -2,119 +2,189 @@
 
 **G**ene-tree **R**econciliation **A**lgorithms for **N**ested **D**etection of **M**ultiple **A**llopolyploidizations
 
-GRANDMA is a highly optimized, modern Python reimplementation and massive iterative expansion of the classic GRAMPA algorithm (see https://github.com/gwct/grampa). It reconciles large sets of gene trees against species trees infer polyploid events (e.g., allopolyploid hybridization and WGD) under Maximum Parsimony.
+[![tests](https://github.com/Roshex/Grandma/actions/workflows/tests.yml/badge.svg)](https://github.com/Roshex/Grandma/actions/workflows/tests.yml)
 
-By utilizing flattened array-based tree structures and $O(1)$ Lowest Common Ancestor (LCA) lookups, GRANDMA achieves storage reductions and massive speedups over the original implementation. This efficiency enables the algorithm to move from the realrm of a single-event inference tool into an engine capable of iterative searches across complex evolutionary histories.
+GRANDMA is a highly optimized, modern Python reimplementation and iterative expansion of the classic GRAMPA algorithm (https://github.com/gwct/grampa). It reconciles large sets of gene trees against a species tree to infer polyploidization events (allopolyploid hybridizations and whole-genome duplications) under maximum parsimony, using multi-labelled trees (MUL-trees).
 
-## ✨ Key Features (Innovations)
+By using flattened array-based tree structures and $O(1)$ lowest-common-ancestor lookups, GRANDMA reduces storage and runs much faster than the original implementation. This efficiency moves it from a single-event inference tool to an engine for iterative searches across complex histories with several, possibly nested, events.
 
-* **Blazing Fast Reconciliation:** A re-engineered core using Range Minimum Query, Euler tours, and integer sparse tables avoids the massive overhead of regex, string parsing, and naive tree traversals. For topological operations, ETE3 is utilized with dedicated wrappers to bypass standard object traversal bottlenecks.
-* **Iterative Discovery Modes:** Unlike GRAMPA, which is limited to inferring a single event, GRANDMA iteratively discovers multiple nested or independent reticulations using its built-in full, split, or mixed search algorithms.
-* **Branching Search with Lookahead Support:** [UNDER DEVELOPMENT] Optionally explore several MTs at each depth instead of greedily selecting the best one. Number of MTs to explore at each depth may be user defined or automatically inferred. Lookahead is used to constrain the exponential explosion of the search branches to a predefined length of depths.
-* **Advanced MUL-Tree Generation:** Go beyond simple diploid hybridization. GRANDMA supports generating MUL-trees with multiple additional clade copies (not just one) and can recursively build them from existing, already-reticulated MUL-trees. Furthermore, generation of redundant, topologically identical MTs is now prevented (by default), reducing the search space.
-* **Tunable Parsimony Scoring:** [UNDER DEVELOPMENT] Offers finer control over the reconciliation engine by allowing adjustments to the specific penalty weights used for calculating the parsimony scores, and by providing several options by which to "weigh" ('q'/'quota', to prevent confusion with 'w') the effect of each gene-tree or node in it, based on support values (e.g., bootstrap).
-* **Biologically Constrained:** Support for a ploidy constraint file. By explicitly defining the maximum allowable genomic copies per species, GRANDMA dynamically prunes the combinatorial search space and prevents biologically impossible reticulations.
-* **High Scalability & Minimal Filtration:** Thanks to its massive performance improvements and memory efficiency, GRANDMA can handle massive genomic datasets natively, and requires little-to-no gene tree culling or filtration ('cap' step).
-* **Network & eNewick Support:** [UNDER DEVELOPMENT] Pass predefined reticulations via eNewick strings (e.g., `((A,(B)#H1),((C,#H1),D));`) to perform Guided Iterative Searches, directly rank and score hybridization history hypotheses, initiate from a partial netwrok or MUL-tree, and more.
-* **Preprocessing & Repair Support:** [UNDER DEVELOPMENT] Unlike GRAMPA, which is highly sensitive to input formatting, GRANDMA can optionally repair inputs or preprocess them into a valid format (e.g., enforce species in gene-trees, prepand gene-IDs, resolve polytomies, and enforce or select rooting).
-* **Robust History Tracking & Resumption:** GRANDMA continuously logs its iterative history and tree states, allowing you to seamlessly pause, resume, or branch analyses directly from intermediate checkpoints without starting over.
-* **HPC-Optimized I/O & Checkpointing:** Built for strict cluster environments. By default, GRANDMA compresses its intermediate state files (pickles) into a single `.tar.gz` archive. When resuming an analysis, it automatically detects and unpacks these on the fly. Is also supports running "clean", automatically erasing intermediate files.
-* **Dual Interface:** Run seamlessly from the command line or import it as a Python package for direct integration into Jupyter Notebooks and custom pipelines.
+## ✨ Key features
+
+* **Fast reconciliation:** a re-engineered core using range-minimum queries, Euler tours and integer sparse tables avoids the overhead of regex, string parsing and naive tree traversals. ETE3 is used for topological operations, through dedicated wrappers that bypass its traversal bottlenecks.
+* **Iterative discovery modes:** where GRAMPA infers a single event, GRANDMA iteratively discovers several nested or independent events with its serial, split or mixed search.
+* **Branching search with lookahead:** [UNDER DEVELOPMENT] optionally explore several MUL-trees at each depth instead of greedily keeping the best one (`-n`, `-l`, `-b`), with lookahead to keep the number of search branches bounded.
+* **Advanced MUL-tree generation:** MUL-trees with several additional clade copies (not just one), built recursively from MUL-trees that already carry events. Redundant, topologically identical MUL-trees are not generated (by default), which reduces the search space.
+* **Exact re-scoring:** split and mixed searches can re-rank their best universes by the exact parsimony score of the final MUL-tree (`--rescore K`).
+* **Tunable parsimony scoring:** [UNDER DEVELOPMENT] duplication and loss weights (`-w`), and options to weigh ('q'/'quota') the effect of each gene tree, or node in it, by its support values.
+* **Biologically constrained:** a ploidy file (`-x`) bounds the number of genome copies per species, pruning the search space and preventing impossible reticulations.
+* **Scalability:** GRANDMA handles large genomic datasets natively and needs little to no gene-tree culling ('cap' step).
+* **MUL-tree and network input:** a species tree given as a MUL-tree, or as a network in extended Newick (e.g. `((A,(B)#H1),((C,#H1),D));`), has its events recovered first (the best-scoring order of grafts is kept); the search can then go on from it in any mode, or `-m st-only` just scores it.
+* **Input repair:** GRANDMA can repair inputs into a valid format (`-r`, or `-m repair` to only export the repaired trees): bifurcating trees, rooting, valid tip names, polytomy resolution.
+* **Simulation:** `--generate` simulates datasets (species tree with events, gene trees with error rates) and runs GRANDMA configurations on them.
+* **History tracking and resumption:** GRANDMA logs its iterative history and tree states, so analyses can be paused, resumed or branched from intermediate checkpoints.
+* **HPC-friendly I/O:** intermediate state files (pickles) are compressed into a single `.tar.gz` archive by default and unpacked on the fly when resuming; runs can also be "clean", erasing intermediate files.
+* **Command line and Python:** run from the command line, or import it into notebooks and pipelines.
 
 ## 📥 Installation
 
-### Option 1: Conda (Recommended) [UNDER DEVELOPMENT]
-
-The easiest way to install GRANDMA and its dependencies will be via the Bioconda channel:
+GRANDMA needs Python 3.10 or newer.
 
 ```bash
-conda install -c bioconda grandma
-
+pip install "git+https://github.com/Roshex/Grandma.git"
 ```
 
-### Option 2: Pip / From Source
-
-To install the latest development version directly from the repository:
+or, from a clone (editable, with the test dependencies):
 
 ```bash
-git clone https://github.com/Roshex/grandma.git
-cd grandma
-pip install .
-
+git clone https://github.com/Roshex/Grandma.git
+cd Grandma
+pip install -e ".[test]"
 ```
 
-## 🚀 Quick Start (Command Line)
+With conda, create an environment first: `conda create -n grandma python=3.12 && conda activate grandma`, then install as above. (A Bioconda package is planned.)
 
-Once installed, GRANDMA is available as a global command.
+The package is distributed as **grandma-phylo** (`pip install grandma-phylo`, once released on PyPI); it is imported as `grandma` and installs the `grandma` command. `pip install grandma` installs an unrelated package of that name.
 
-**Basic Run:**
+Optional: the mu-distance between networks in the experiment reports needs `phylonetwork` (`pip install ".[mu]"`; available for Python < 3.12 only).
+
+## 🚀 Quick start
 
 ```bash
-grandma -s species_tree.tre -g gene_trees.tre --mode full
-
+grandma -s data/example/notw/species_tree.tre -g data/example/notw/gene_trees.tre -o runs/quick -m serial
 ```
 
-**Common Arguments:**
+`grandma --help` lists every option; `python -m grandma` and `python gran.py` (from a clone, without installing) are equivalent to `grandma`.
 
-* `-s, --spec-tree`: Path to the Rooted, bifurcating species tree.
-* `-g, --gene-trees`: Path to the file containing one or more Rooted gene trees.
-* `-c, --cap`: Combinatorial cap for ambiguous groups (new default: 15).
-* `-m, --mode`: Execution mode (commonly: `single`, `serial` (alias: `full`), `split`, `mixed`).
-* `-h1, --h1` / `-h2, --h2`: Comma-separated list of taxa defining allowed parental lineages to limit the search (used primarily for targeted hypotheses).
-* `-x, --ploidy`: Counter-style ploidy constraints input. Limits the maximum number of duplication events allowed for specific clades.
-* `-w, --weights`: Penalty weights for duplication and loss events, formatted as 'dup_cost loss_cost' (default: 1 1).
-* `-p, --procs`: Number of CPU cores to allocate for parallel multiprocessing.
-* `--nestedness`: Strategy for handling nested hybridization events across iterations. Choices: ignore (or i), rectify (or r) - between iterations, model (or m) - during MT generation. Ignore is not advised, and while Model is most accurate, it is also the heaviest mode.
-* `--maps`: Outputs the detailed node-to-node orthology mappings for the lowest-scoring MUL-tree to a dedicated file.
-* `--plot`: Automatically generates and saves a visualization of the iterative scoring metrics and execution history.
+**Inputs**
 
-IMPORTANT:
-To run with a behaviour identical to the original GRAMPA, run with `-c 8 --pickles keep --allow_redunant_mts`. This sets the cap lower, keeps pickle files as they are, and does not automcatically filter redunant MTs at generation.
+* `-s` species tree: rooted, bifurcating Newick. A MUL-tree (a species labelling several leaves, species labels only - e.g. a previous run's `final_multree.tre`) or an extended-Newick network is recovered first (see above).
+* `-g` gene trees: one rooted Newick tree per line, leaves named `geneID_speciesID` (split at the first underscore).
 
-## 🐍 Python API Usage
+**Modes** (`-m`)
 
-GRANDMA is designed to be fully accessible from within Python. You can pass the exact same arguments as the CLI and receive the internal data structures (like ETE3 trees and history dictionaries) back for immediate downstream analysis.
+| Mode | What it does |
+|---|---|
+| `single` (default) | One event, as GRAMPA |
+| `serial` (alias `full`) | Events one after another, nested events included; the most thorough and most expensive search |
+| `split` | Splits each depth into outer and inner subproblems; cheap, and subproblems run in parallel |
+| `mixed-<k>` | Serial for `k` depths, then split (`mixed` = `mixed-3`) |
+| `st-only`, `no-st` | Only / skip the reconciliation to the input species tree |
+| `repair` | Repair the inputs (`-r best`), export them and exit |
+| `label-sp`, `count-mts`, `build-mts`, `check-nums` | Label the species tree, count or build the MUL-trees, count groups only |
 
-Return object is a Python dictionary, with contents that depend on the run parameters. These may include:
+**Common options**
 
-1. `final tree`: with 'silt' for the single-labeled, and 'mult' for the multi-labeled representation;
-2. `history`: a detailed account of the results of each iterative step (requires iterative option in --mode);
-3. `maps`: structure including the reconciliation maps for each iterative step (requires --maps > 0).
+| Option | Meaning |
+|---|---|
+| `-o DIR` | Output folder (default `grandma_out_<timestamp>`) |
+| `-p N` | Processes (non-positive: all cores) |
+| `-w DUP LOSS` | Duplication and loss weights (default `1 1`) |
+| `-c N` | Gene-tree group cap (default 15) |
+| `-x FILE` | Ploidy constraints: one `species n` per line, n diploid subgenomes at most (`A 1`: A is at most diploid) |
+| `-h1`, `-h2` | Restrict the parental lineages searched |
+| `--nesting {model,rectify,strict_rectify,ignore}` | Nested events in serial and mixed modes (default `model`) |
+| `-i N` | Maximum number of iterations (depth) |
+| `-n`, `-l`, `-b` | MUL-trees kept per depth, lookahead, maximum active paths |
+| `--rescore K` | Re-rank the best K universes by exact score (split, mixed) |
+| `--cutoff ...` | Which MUL-trees pass at each depth (default: better than the input) |
+| `-r [fast,best]` | Repair the inputs |
+| `--plot`, `--maps`, `--orthologies`, `--bench`, `--debug` | Extra outputs |
+
+**Outputs** (in `-o`)
+
+* `final_multree.tre`: the inferred MUL-tree; `final_single_label_form.tre`: the same with each copy labelled (`y|0.1`; `y*` in single mode) and named internal nodes;
+* `grandma.log`: options, every step, the scores and the final tree;
+* iterative modes: `history.json` and `best_history.json` (the accepted events), one folder per depth or subproblem (`0.0`, `1.0`, `1.1`, ...), `beam_tracker.json`;
+* single mode: `grandma-scores.txt`, `grandma-detailed.txt`, `grandma-dup-counts.txt`, `grandma-trees-filtered.txt`.
+
+To run as GRAMPA does: `-m single -c 8 --pickles keep --allow-redundant-mts` (lower cap, pickle files kept as they are, redundant MUL-trees not filtered).
+
+## 🐍 Python API
+
+The same arguments as on the command line (as strings); with `return_results=True` the results are returned instead of exiting:
 
 ```python
-from grampack.main import main
+from grandma import main
 
-# Define your run parameters
-args = [
-    "-s", "species_tree.tre",
-    "-g", "gene_trees.tre",
-    "-m", "full",
-    "-w", 1, 50,
-    "--plot"
-]
+results = main(["-s", "species_tree.tre", "-g", "gene_trees.tre", "-o", "out", "-m", "serial",
+                "-w", "1", "1"], return_results=True)
 
-# Run the pipeline and return objects
-results = main(args_list=args, return_objects=True)
+final_tree = results["final_tree"]                 # SmrtTree
+print(final_tree.to_mult_str(internals=False))     # the MUL-tree, species labels only
+print(final_tree.ete_tree.write(format=9))         # with copy labels (ETE3 tree)
+network = final_tree.to_rt()                       # ReticulateTree
+print(network.get_reticulation_count())
+for task, record in results["history"].items():    # as history.json, by (depth, index)
+    print(task, list(record))
+```
 
-# Interact with the results
-final_tree = results["final_tree"]
-history = results["history"]
+## 🧪 Experiments: several configurations, many datasets
 
-print(f"Final Merged Tree: {final_tree.to_mult_str(internals=False)}")
-print(f"Singly-labelled: {final_tree.ete_tree}")
+`scripts/runner.py` runs any number of GRANDMA configurations over any number of datasets, on this machine or as a SLURM array, and compares the results in one table: status, run time, peak memory, warnings, number of reticulations and, when the dataset has a true tree, the distance of the inferred MUL-tree to it (ReticulateTree measures: mu, reticulation leaves, reticulation sisters, and their weighted mean).
 
-# Inspect reticulations in the network
-final_tree.to_rt().visualize()
+An experiment is a small TOML (or JSON) file, e.g. [scripts/examples/demo.toml](scripts/examples/demo.toml):
 
-# Inspect the iterative history
-for task_id, event in history.items():
-    print(f"Task {task_id} best score: {event['score']}")
+```toml
+name = "demo"
+procs = 1
+
+[[datasets]]
+paths = ["data/example/*"]        # species_tree.tre, gene_trees.tre (+ true_mul_tree.tre) in each
+
+[configs]
+single = "-m single"
+serial = "-m serial --nesting r"
+split = "-m split"
+mixed = "-m mixed-2 --nesting r"
+```
+
+```bash
+python scripts/runner.py run scripts/examples/demo.toml -j 4          # 4 jobs at a time, then the report
+python scripts/runner.py report runs/demo --pair serial split         # any time; also compares two configs
+```
+
+or without a file:
+
+```bash
+python scripts/runner.py run --name quick --data "data/example/*" --config serial="-m serial" --config split="-m split"
+```
+
+* Each job writes to `runs/<name>/<dataset>/<config>/` (GRANDMA's outputs, plus `runner.json` and `runner.out`); the report prints per-configuration summaries and per-dataset tables, and writes every row to `results/<name>.csv`.
+* Finished jobs are skipped on the next run unless their configuration changed (or with `--force`); failed or unfinished ones run again from scratch. `--only PATTERN` selects jobs, `--dry-run` prints the commands, `--timeout` limits each job.
+* A `[grid]` table crosses configurations with every combination of option values, and `[tools]` compares commands, e.g. another checkout of GRANDMA. See the comments in `demo.toml`.
+* Datasets can have other file names, and arguments can point at files beside them (`{dataset}`, `{basename}`); an `out` template writes the results into another layout, e.g. a benchmark's own tree. See [scripts/examples/slurm.toml](scripts/examples/slurm.toml).
+* `report` also reads the output folder of a `--generate` batch.
+
+**On SLURM**, the same experiment becomes one array job, one task per job not yet done:
+
+```bash
+python scripts/runner.py sbatch experiment.toml --partition P --account A --qos Q \
+    --time 5-00:00:00 --mem 32G --cpus 8 --conda-env grandma --max-parallel 50
+python scripts/runner.py report runs/<name>                           # progress and results
+```
+
+The resources can also live in the file's `[slurm]` table (`partition`, `account`, `qos`, `time`, `mem`, `cpus`, `gres`, `conda_env`, `setup` lines, `scratch`, `max_parallel`, `extra` `#SBATCH` lines). Temporary files go to node-local scratch (`/localscratch` when present) and are removed at the end. `--dry-run` writes the script to `runs/<name>/slurm/` without submitting it; resubmitting only sends the jobs that are neither done nor still queued.
+
+## 🗂️ Repository
 
 ```
+grandma/           the package (command line: grandma.main:main)
+Reticulate_Tree/   MUL-tree / network representation and comparison measures
+data/example/      five small simulated datasets (data/example/generate.json)
+scripts/           runner.py (experiments, SLURM), exe_compare.py (diff two output folders), scaling benchmark
+tests/             pytest suite and the proof-check scripts (tests/README.md)
+runs/, results/    experiment outputs and tables (not tracked)
+```
+
+Tests: `pytest` (about two minutes; `pytest -m "not slow"` skips the proof checks).
 
 ## 📖 Citation
 
 If you use GRANDMA in your research, please cite:
 
 * *Shtein, R., Ulanovski, T., Huchon, D., Pupko, T., Mayrose, I. (202X). GRANDMA [Software]*
-* *Thomas, G.W.C., Ather, S.H., & Hahn, M.W. (2017). Gene-tree reconciliation with MUL-trees to resolve polyploid events. Systematic Biology 66(6): 1007-1018. https://doi.org/10.1093/sysbio/*
+* *Thomas, G.W.C., Ather, S.H., & Hahn, M.W. (2017). Gene-tree reconciliation with MUL-trees to resolve polyploid events. Systematic Biology 66(6): 1007-1018. https://doi.org/10.1093/sysbio/syx044*
+
+## License
+
+GNU General Public License v3 (see [LICENSE](LICENSE)).

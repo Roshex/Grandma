@@ -16,11 +16,11 @@ from pathlib import Path
 from collections import Counter
 import os; sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")))
 from ete3 import Tree
-from grampack.config import TaskConfig
-from grampack.logger import GranLogger
-from grampack.models import SmrtTree, MulTree, NameRegistry
-from grampack.ops import MulTreeManager
-from grampack.core import compute_groups, PairwiseRecon, unit_states, ENGINE_RULE, MAXIMAL_RULE
+from grandma.config import TaskConfig
+from grandma.logger import GranLogger
+from grandma.models import SmrtTree, MulTree, NameRegistry
+from grandma.ops import MulTreeManager
+from grandma.core import compute_groups, PairwiseRecon, unit_states, ENGINE_RULE, MAXIMAL_RULE
 
 LOG = GranLogger.dummy()
 TMP = Path(tempfile.gettempdir()) / "verify_engine"

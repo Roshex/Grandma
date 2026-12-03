@@ -1,5 +1,5 @@
 """
-Usage: python scripts/cap_search.py <seed> <n_trials>
+Usage: python tests/cap_search.py <seed> <n_trials>
 
 Search for gene trees whose cap metric (GRAMPA-rule ambiguous units after pinning, maximised
 over every candidate MUL-tree) INCREASES from depth i to depth i+1 of a serial run.
@@ -10,11 +10,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import tempfile
 from ete3 import Tree
-from grampack.config import TaskConfig
-from grampack.logger import GranLogger
-from grampack.models import SmrtTree, MulTree, NameRegistry
-from grampack.ops import MulTreeManager
-from grampack.core import compute_groups, PairwiseRecon, ENGINE_RULE
+from grandma.config import TaskConfig
+from grandma.logger import GranLogger
+from grandma.models import SmrtTree, MulTree, NameRegistry
+from grandma.ops import MulTreeManager
+from grandma.core import compute_groups, PairwiseRecon, ENGINE_RULE
 
 LOG = GranLogger.dummy()
 

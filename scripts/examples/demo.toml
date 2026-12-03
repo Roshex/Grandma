@@ -1,0 +1,37 @@
+# A small experiment on the example datasets: three search modes, compared with the true trees.
+#   python scripts/runner.py run scripts/examples/demo.toml -j 4
+#   python scripts/runner.py report runs/demo --pair serial split
+# Relative paths are relative to the folder you run from (here: the repository root).
+
+name = "demo"                     # -> runs/demo/<dataset>/<config>, results/demo.csv
+procs = 1                         # GRANDMA -p for every job (unless a configuration sets -p)
+# timeout = "2h"                  # per job
+# common = "--plot"               # added to every configuration
+
+# Dataset folders (wildcards allowed). The file names below are the defaults - the layout the
+# generator writes - so they can be left out; truth is optional and enables the distance columns.
+[[datasets]]
+paths = ["data/example/*"]
+species_tree = "species_tree.tre"
+gene_trees = "gene_trees.tre"
+truth = "true_mul_tree.tre"
+
+# name = GRANDMA arguments ({dataset}, {name} and {basename} are replaced per dataset)
+[configs]
+single = "-m single"
+serial = "-m serial --nesting r"
+split = "-m split"
+mixed = "-m mixed-2 --nesting r"
+
+# Optional: every combination of these values is crossed with each configuration above, e.g.
+# [grid]
+# "-w" = ["1 1", "2 1"]
+# "--rescore" = [0, 5]
+
+# Optional: compare commands, e.g. another checkout of GRANDMA ("grandma" = this repository's)
+# [tools]
+# current = "grandma"
+# previous = "python /path/to/older/Grandma/gran.py"
+
+[report]
+weights = [1, 1, 1]               # mu, inner, sister in the combined distance

@@ -5,9 +5,9 @@ import sys, random, json
 from collections import Counter
 import os; sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))); sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import verify_engine as V
-from grampack.models import SmrtTree
-from grampack.config import TaskConfig
-from grampack.ops import MulTreeManager
+from grandma.models import SmrtTree
+from grandma.config import TaskConfig
+from grandma.ops import MulTreeManager
 
 def canon(t):
     def rec(n):

@@ -3,8 +3,8 @@ import sys, random
 import os; sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))); sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import verify_engine as V
 from ete3 import Tree
-from grampack.models import SmrtTree
-from grampack.core import ENGINE_RULE, MAXIMAL_RULE
+from grandma.models import SmrtTree
+from grandma.core import ENGINE_RULE, MAXIMAL_RULE
 best = None
 for seed in range(400):
     rng = random.Random(seed)

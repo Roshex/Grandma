@@ -1,0 +1,39 @@
+cff-version: 1.2.0
+message: "If you use GRANDMA, please cite it as below, and GRAMPA, which it extends."
+title: "GRANDMA: Gene Reconciliation Algorithms for Nested Detection of Multiple Allopolyploidizations"
+type: software
+authors:
+  - family-names: Shtein
+    given-names: Ronen
+  - family-names: Ulanovski
+    given-names: T.
+  - family-names: Huchon
+    given-names: D.
+  - family-names: Pupko
+    given-names: T.
+  - family-names: Mayrose
+    given-names: I.
+repository-code: "https://github.com/Roshex/Grandma"
+keywords:
+  - phylogenetics
+  - polyploidy
+  - allopolyploidy
+  - gene tree reconciliation
+  - MUL-tree
+references:
+  - type: article
+    title: "Gene-tree reconciliation with MUL-trees to resolve polyploid events"
+    authors:
+      - family-names: Thomas
+        given-names: Gregg W. C.
+      - family-names: Ather
+        given-names: S. Hussain
+      - family-names: Hahn
+        given-names: Matthew W.
+    journal: "Systematic Biology"
+    volume: 66
+    issue: 6
+    start: 1007
+    end: 1018
+    year: 2017
+    doi: 10.1093/sysbio/syx044

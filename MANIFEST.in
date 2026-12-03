@@ -1,0 +1,6 @@
+# sdist extras (the wheel holds the packages only)
+include CITATION.cff
+graft tests
+graft data
+graft scripts
+global-exclude __pycache__ *.py[cod]

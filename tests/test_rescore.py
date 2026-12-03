@@ -1,5 +1,5 @@
 """
-Checks grampack.rescore (exact scores of glued / compound MUL-trees, proofs Thm. 6.3):
+Checks grandma.rescore (exact scores of glued / compound MUL-trees, proofs Thm. 6.3):
 
   1. star tagging: duplicated species and maximum copy number of a compound tree;
   2. the workload arithmetic it relies on (ops.log2_combinations);
@@ -8,7 +8,7 @@ Checks grampack.rescore (exact scores of glued / compound MUL-trees, proofs Thm.
   4. that scoring the glued names directly (each copy its own species) is only an upper
      bound - the reason the copies are star-tagged.
 
-Usage: python scripts/test_rescore.py [seed] [cases]     (run from the repository root)
+Usage: python tests/test_rescore.py [seed] [cases]      (also run by pytest, with fewer cases)
 """
 import itertools
 import os
@@ -20,9 +20,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from ete3 import Tree
 
-from grampack.models import SmrtTree, NameRegistry
-from grampack.ops import log2_combinations
-from grampack.rescore import star_tagged, exact_score
+from grandma.models import SmrtTree, NameRegistry
+from grandma.ops import log2_combinations
+from grandma.rescore import star_tagged, exact_score
 
 
 def check(cond, msg):
@@ -94,9 +94,11 @@ def random_compound(rng, n_species: int, n_events: int) -> Tree:
     return t
 
 
-def main():
-    seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1
-    cases = int(sys.argv[2]) if len(sys.argv) > 2 else 150
+def main(seed=None, cases=None):
+    if seed is None:
+        seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+    if cases is None:
+        cases = int(sys.argv[2]) if len(sys.argv) > 2 else 150
     rng = random.Random(seed)
 
     print("1. star tagging")
@@ -159,6 +161,11 @@ def _fixed_map_cost(mul: Tree, gene: Tree, cd: int, cl: int) -> int:
             losses += depth[image[c]] - depth[m] - (0 if is_dup else 1)
     losses += depth[image[gene]]
     return cd * dups + cl * losses
+
+
+def test_rescore_exact_vs_brute_force():
+    """pytest: the same checks on 30 random compound trees."""
+    main(seed=1, cases=30)
 
 
 if __name__ == "__main__":
