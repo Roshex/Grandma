@@ -64,7 +64,7 @@ DEFAULT_FILES = {"species_tree": "species_tree.tre", "gene_trees": "gene_trees.t
 NAME_OK = re.compile(r"^[A-Za-z0-9._+=,@-]+$")
 GENERATOR_PREFIX = "out3_"
 # modes that end without a final MUL-tree (no distance expected)
-NO_TREE_MODES = ("--norun", "label-sp", "count-mts", "build-mts", "check-nums", "repair",
+NO_TREE_MODES = ("norun", "label-sp", "count-mts", "build-mts", "check-nums", "repair",
                  "labeltree", "numtrees", "buildmultrees", "checknums")
 
 
@@ -435,6 +435,14 @@ def main_log(run_dir: Path) -> Optional[Path]:
     return logs[0] if logs else None
 
 
+def grandma_helper(name: str):
+    """A function of this repository's grandma.generator (the generator's own conventions)."""
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from grandma import generator
+    return getattr(generator, name)
+
+
 def log_status(run_dir: Path) -> dict:
     """What GRANDMA's own log says: status, its run time, warnings, error, universe score."""
     res = {"status": None, "time_s": None, "warnings": None, "error": "", "universe_score": None}
@@ -452,10 +460,10 @@ def log_status(run_dir: Path) -> dict:
         res.update(status="crash", error=(errs[-1].strip() if errs else "fatal exception")[:160])
     elif "--norun SET" in text:
         res.update(status="ok", error="norun")
-    elif times:
+    elif grandma_helper("run_finished")(run_dir):           # not just a task's end report
         res["status"] = "ok"
     else:
-        res.update(status="incomplete", error="log has no end report")
+        res.update(status="incomplete", error="the run did not reach its end")
     return res
 
 
@@ -757,8 +765,7 @@ def cmd_sbatch(args):
 
 def generator_failures(root: Path) -> dict:
     """(dataset, folder name) -> exit code, from a generator batch's own log(s)."""
-    sys.path.insert(0, str(REPO))
-    from grandma.generator import exec_dir_name           # the generator's own folder names
+    exec_dir_name = grandma_helper("exec_dir_name")       # the generator's own folder names
     out = {}
     pat = re.compile(r"Failed to run on (\S+) with args '([^']*)'\. Error code: (-?\d+)")
     for log in root.glob("*.log"):
@@ -904,6 +911,9 @@ def report(target: Path, weights=None, csv=None, pairs=None, only=None) -> None:
 
     df = pd.DataFrame(rows)
     df["note"] = df["note"].fillna("")
+    for col in ("time_s", "wall_s", "max_rss_mb", "warnings", "universe_score", "rets", "true_rets",
+                "mu", "inner", "sister", "distance"):         # all-None columns would stay 'object'
+        df[col] = pd.to_numeric(df[col], errors="coerce")
     multi_tool = df["tool"].nunique() > 1
     df["run"] = (df["tool"] + "." + df["config"]) if multi_tool else df["config"]
     out_csv = Path(csv) if csv else DEFAULT_RESULTS / f"{man['name']}.csv"

@@ -97,3 +97,36 @@ def test_generator_folder_names():
     assert exec_dir_name("-m full --nesting r") == "out3_m_full_nesting_r"
     assert exec_dir_name("") == "out3_default"
     assert exec_dir_name("-m full -x data/gen_test/ploidies.txt") == "out3_m_full_x_data-gen_test-ploidies.txt"
+
+
+def test_run_finished(tmp_path):
+    """A run is finished at its final tree (or, without one, at the end report of a no-tree mode):
+    the per-task "Total execution time" lines of an interrupted iterative run do not count."""
+    from grandma.generator import run_finished
+    head = "# The program was called as:          gran.py -s st.tre -g gt.tre -o out {}\n# Total execution time: 1.0 seconds.\n"
+    cases = {"serial_cut": ("-m full", False), "check": ("-m check-nums", True), "crash": ("-m single", False)}
+    for name, (args, expected) in cases.items():
+        d = tmp_path / name
+        d.mkdir()
+        text = head.format(args) + ("# ERROR: FATAL EXCEPTION:\n" if name == "crash" else "")
+        (d / "grandma.log").write_text(text)
+        assert run_finished(d) is expected, name
+    (tmp_path / "serial_cut" / "final_multree.tre").write_text("((a,b),c);\n")
+    assert run_finished(tmp_path / "serial_cut")
+    assert not run_finished(tmp_path / "missing")
+
+
+def test_generator_continues_a_batch(tmp_path):
+    """task "e" with "skip_finished": finished executions are skipped, missing ones are run."""
+    plan = {"n": 5, "rates": {"h_err": 0.2, "dup_err": 0.005, "loss_err": 0.01},
+            "datasets": {"one": [["<2>", "b"]]}}
+    out = tmp_path / "gen"
+    cfg = tmp_path / "gen.json"
+    cfg.write_text(json.dumps({**plan, "task": "g+e", "executions": ["-m single"]}))
+    grandma("-s", EXAMPLE / "none" / "species_tree.tre", "--generate", cfg, "-o", out, "-v", "0")
+    done = out / "one" / "out3_m_single" / "grandma.log"
+    before = done.stat().st_mtime_ns
+    cfg.write_text(json.dumps({**plan, "task": "e", "skip_finished": True, "executions": ["-m single", "-m st-only"]}))
+    grandma("-s", EXAMPLE / "none" / "species_tree.tre", "--generate", cfg, "-o", out, "-v", "0")
+    assert done.stat().st_mtime_ns == before                     # not run again
+    assert (out / "one" / "out3_m_st-only" / "final_multree.tre").is_file()

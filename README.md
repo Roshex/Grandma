@@ -20,7 +20,7 @@ By using flattened array-based tree structures and O(1) lowest-common-ancestor l
 * **Scalability:** GRANDMA handles large genomic datasets natively and needs little to no gene-tree culling ('cap' step).
 * **MUL-tree and network input:** a species tree given as a MUL-tree, or as a network in extended Newick (e.g. `((A,(B)#H1),((C,#H1),D));`), has its events recovered first (the best-scoring order of grafts is kept); the search can then go on from it in any mode, or `-m st-only` just scores it.
 * **Input repair:** GRANDMA can repair inputs into a valid format (`-r`, or `-m repair` to only export the repaired trees): bifurcating trees, rooting, valid tip names, polytomy resolution.
-* **Simulation:** `--generate` simulates datasets (species tree with events, gene trees with error rates) and runs GRANDMA configurations on them.
+* **Simulation:** `--generate` simulates datasets (species tree with events, gene trees with error rates) and runs GRANDMA configurations on them. To continue an interrupted batch, set `"task": "e"` and `"skip_finished": true` in its JSON and rerun the same command: finished executions are skipped.
 * **History tracking and resumption:** GRANDMA logs its iterative history and tree states, so analyses can be paused, resumed or branched from intermediate checkpoints.
 * **HPC-friendly I/O:** intermediate state files (pickles) are compressed into a single `.tar.gz` archive by default and unpacked on the fly when resuming; runs can also be "clean", erasing intermediate files.
 * **Command line and Python:** run from the command line, or import it into notebooks and pipelines.

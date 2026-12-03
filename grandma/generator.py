@@ -28,6 +28,35 @@ def exec_dir_name(exec_args: str, prefix: str = "out3_") -> str:
     clean = [re.sub(r'[\\/:*?"<>|]+', '-', p.strip('-')).strip('-') for p in parts]
     return f"{prefix}{'_'.join(clean)}" if parts else f"{prefix}default"
 
+
+# Modes that end without a final tree: finished when their log reaches the end report.
+_NO_TREE_MODES = r"(label-sp|label_sp|labeltree|count-mts|count_mts|numtrees|build-mts|build_mts|buildmultrees" \
+                 r"|check-nums|check_nums|checknums|repair)"
+
+
+def run_finished(run_dir: Union[str, Path]) -> bool:
+    """Whether the GRANDMA run in run_dir got to its end: it wrote final_multree.tre (written once,
+    at the very end), or - for --norun and the modes without a final tree - its log reached the end
+    report. A log with a fatal exception is not finished. (The log's "Total execution time" alone
+    is not enough: an iterative run writes one per task.)"""
+    import re
+    run_dir = Path(run_dir)
+    if not run_dir.is_dir():
+        return False
+    log = run_dir / "grandma.log"
+    if not log.exists():
+        logs = sorted(p for p in run_dir.glob("*.log") if "benchmark" not in p.name)
+        log = logs[0] if logs else None
+    text = log.read_text(errors="replace") if log else ""
+    if "FATAL EXCEPTION" in text or "Traceback (most recent call last)" in text:
+        return False
+    if (run_dir / "final_multree.tre").exists() or "--norun SET" in text:
+        return True
+    called = re.search(r"The program was called as:(.*)", text)
+    no_tree = called and re.search(r"(?:-m|--mode)[ =]" + _NO_TREE_MODES + r"(?:\s|$)|--(?:labeltree|numtrees|buildmultrees|checknums)\b",
+                                   called.group(1))
+    return bool(no_tree) and "Total execution time" in text
+
 class DatasetGenerator:
     def __init__(self, 
                  args: Optional[Any],
@@ -68,6 +97,9 @@ class DatasetGenerator:
             self.loss_err = rates.get("loss_err", 0.1)
 
         self.executions = self.config.get("executions", [""])
+        # "skip_finished": true - executions whose folder holds a finished run are not run again
+        # (to continue an interrupted batch); a folder with an unfinished run is run again in place.
+        self.skip_finished = bool(self.config.get("skip_finished", False))
 
     def run(self):
         datasets = self.config.get("datasets", {})
@@ -134,6 +166,11 @@ class DatasetGenerator:
                     
                     # Build a clean directory name from the arguments (e.g. "-m full --nesting r" -> "out3_m_full_nesting_r")
                     mode_str = exec_dir_name(exec_args_str)
+                    if self.skip_finished and run_finished(ds_dir / mode_str):
+                        self.logger.log(f"  Finished already, skipped: {ds_dir.name}/{mode_str}", 'i')
+                        continue
+                    if self.skip_finished and (ds_dir / mode_str).exists():
+                        self.logger.log(f"  Unfinished, run again in its folder: {ds_dir.name}/{mode_str}", 'w')
                     
                     # Inject paths and execution args
                     cmd.extend(['-s', str(ds_dir / "species_tree.tre")])

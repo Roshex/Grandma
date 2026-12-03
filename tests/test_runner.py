@@ -35,3 +35,20 @@ def test_run_report_and_sbatch(tmp_path):
     script = next((tmp_path / "runs" / "t" / "slurm").glob("*.sbatch")).read_text()
     assert "#SBATCH --array=0-1" in script and "#SBATCH --partition=p1" in script
     assert "#SBATCH --cpus-per-task=4" in script and " task " in script
+
+
+def test_report_on_a_generator_batch(tmp_path):
+    """A generator layout (no runner.json: no wall time or memory) - all-empty numeric columns."""
+    import shutil
+    ds = tmp_path / "gen" / "notw"
+    run_dir = ds / "out3_m_single"
+    run_dir.mkdir(parents=True)
+    for f in ("species_tree.tre", "gene_trees.tre", "true_mul_tree.tre"):
+        shutil.copy(EXAMPLE / "notw" / f, ds / f)
+    shutil.copy(EXAMPLE / "notw" / "true_mul_tree.tre", run_dir / "final_multree.tre")
+    (run_dir / "grandma.log").write_text("# The program was called as:          gran.py -m single\n"
+                                         "# Total execution time:            1.5 seconds.\n")
+    out = run([sys.executable, RUNNER, "report", tmp_path / "gen", "--csv", tmp_path / "g.csv"]).stdout
+    assert "Status: ok 1." in out, out
+    row = next(csv.DictReader(open(tmp_path / "g.csv")))
+    assert row["config"] == "m_single" and float(row["time_s"]) == 1.5 and float(row["distance"]) == 0
