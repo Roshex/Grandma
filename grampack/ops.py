@@ -76,8 +76,11 @@ class CommonOps:
                 f.write(SmrtTree._to_str(st, internals=True) + '\n')
         if gts:
             gt_path = dir / f'genetrees{suffix}.txt'
+            # Gene trees are written WITHOUT internal labels: they are read back with format 0
+            # (repair output, resume), where an internal label must be a support value, and
+            # SmrtTree labels the internal nodes again on loading anyway.
             with open(gt_path, 'w') as f:
-                for gt in gts: f.write(SmrtTree._to_str(gt, internals=True) + '\n')
+                for gt in gts: f.write(SmrtTree._to_str(gt, internals=False) + '\n')
 
     @staticmethod
     def _identify_path(p: Union[str, Path]) -> Tuple[str, List[Path]]:
@@ -197,23 +200,15 @@ class TreeLoader:
         line = TreeLoader._sanitize_line(line)
         line = CommonOps._fix_semicolon(line)
 
-        # MUL-Tree processing
-        line = TreeLoader._process_mul_status(tcf, line, logger)
-
-        # Parse
-        try:
-            # Format 1 allows internal node names, which we might need
-            # But it also reads support vals as names!!!
-            t = Tree(line, format=1)
-        except Exception as e:
-            logger.log(f"reading species tree file: {e}", 'e')
+        # Parse (a network in extended Newick is unfolded into its MUL-tree)
+        t, is_mul = TreeLoader._read_species_tree(tcf, line, logger)
 
         if root_str and not TreeLoader.root_on_str(t, root_str):
             logger.log(f"Could not root species tree on provided root: '{root_str}' - skipping.", 'w')
 
         # Fixes & Checks
         # We error on ST issues unless repair is requested, as ST must be robust.
-        is_valid, msg = TreeLoader._check_and_fix_names(t, repair, kind="st")
+        is_valid, msg = TreeLoader._check_and_fix_names(t, repair, kind="st", allow_dup_leaves=is_mul)
         if not is_valid:
             logger.log(f"Species tree invalid: {msg}", 'e')
 
@@ -222,12 +217,20 @@ class TreeLoader:
         if not is_valid:
             logger.log(f"Species tree invalid: {msg}", 'e')
 
+        exported = False
+        if is_mul:
+            if repair or root_str:
+                # The repaired tree is the MUL-tree itself, not the backbone used below.
+                (tcf.output_dir / 'multree_repaired.tre').write_text(t.write(format=9) + '\n')
+                exported = True
+            t = TreeLoader._mul_input(tcf, t, logger)
+
         logger.report_step(step, "Success: species tree read")
         st_wrapper = SmrtTree(tree_obj=t)
 
         st_wrapper.assert_len
 
-        if repair or root_str:
+        if (repair or root_str) and not exported:
             CommonOps.export_tree_files(tcf.output_dir, st=st_wrapper.ete_tree, suffix="_repaired")
 
         if tcf.mode == "label-sp":
@@ -416,7 +419,6 @@ class TreeLoader:
             if clade:
                 t.set_outgroup(clade[0])
                 return True
-        print("clade", clade, root.strip(), t.write(format=1)) ##
         return False
 
     @staticmethod
@@ -436,9 +438,7 @@ class TreeLoader:
         if len(t.children) > 2:
             if repair:
                 if ref is not None:
-                    print(t.write(format=0)) ##
                     TreeLoader.root_by_recon(t, ref, weights, registry)
-                    print(t.write(format=0)) ##
                 else:
                     t.resolve_polytomy(recursive=False)
             else:
@@ -449,13 +449,20 @@ class TreeLoader:
         if has_polytomies:
             if repair:
                 if ref is not None:
-                    print(t.write(format=0)) ##
                     TreeLoader.resolve_polytomies_by_recon(t, ref, weights, registry)
-                    print(t.write(format=0)) #t.get_ascii(show_internal=True)) ##
                 else:
                     t.resolve_polytomy(recursive=True)
             else:
                 return False, "Tree contains non-bifurcating nodes"
+
+        if repair and ref is not None:
+            # The reconciliation-guided resolvers (gene trees only) name the nodes they create
+            # '<L>', '<R>', ...; gene-tree internal names carry nothing, and repeated names
+            # break SmrtTree's name index (its node count), so clear them all.
+            for n in t.traverse():
+                if not n.is_leaf():
+                    n.name = ''
+            TreeLoader.remove_knuckles(t)
 
         return True, ""
 
@@ -470,9 +477,9 @@ class TreeLoader:
         from .core import PairwiseRecon
         from .models import SmrtTree
         
-        # Flatten the species tree once if it hasn't been already
-        if not st_wrapper.flat_tree:
-            st_wrapper.make_flat(registry)
+        # Flatten the species tree once, WITH its LCA tables: reconcile_sl queries them, and
+        # make_flat alone builds the topology only (the LCA query then reads past an empty table).
+        st_wrapper.make_lca(registry)
             
         # 1. Create a sandbox copy to avoid modifying the actual permutation we are testing
         temp_gt = test_gt.copy(method="cpickle")
@@ -561,6 +568,7 @@ class TreeLoader:
             pr = PairwiseRecon(dup_cost, loss_cost, True)
             
             # 1. Map each child to its ST LCA using exact Reconciliation (Flawless MUL-tree handling)
+            st_wrapper.make_lca(registry)
             for c in list(poly_node.children):
                 c_detached = c.detach()
                 
@@ -639,12 +647,15 @@ class TreeLoader:
             if not isinstance(topology, tuple):
                 node.add_child(topology)
                 return
-            left_node = Tree(name="<L>")
-            right_node = Tree(name="<R>")
-            node.add_child(left_node)
-            node.add_child(right_node)
-            apply_topology(left_node, topology[0])
-            apply_topology(right_node, topology[1])
+            # A side that is a single subtree is attached directly: wrapping it in its own
+            # node would leave a unary node (knuckle) in the resolved gene tree.
+            for side, tag in zip(topology, ("<L>", "<R>")):
+                if isinstance(side, tuple):
+                    sub = Tree(name=tag)
+                    node.add_child(sub)
+                    apply_topology(sub, side)
+                else:
+                    node.add_child(side)
 
         dup_cost, loss_cost = weights
         has_poly = True
@@ -672,7 +683,6 @@ class TreeLoader:
                 best_topology = None
                 topologies = get_rooted_topologies(children)
 
-                print(f"Resolving polytomy with {len(children)} children and {len(topologies)} topologies to evaluate...") ##
                 scores = []
                 
                 for topo in topologies:
@@ -681,9 +691,6 @@ class TreeLoader:
                     apply_topology(poly_node, topo)
                     
                     # Score using reconcile.py
-                    #print(gt.write(format=0)) ##
-                    #print(st_wrapper.to_str(internals=True)) ##
-                    #print(poly_node.get_ascii(show_internal=True)) ##
                     score = TreeLoader._score_topology(gt, st_wrapper, dup_cost, loss_cost, registry)
                     scores.append(score)
                     
@@ -695,8 +702,6 @@ class TreeLoader:
                     for c in list(poly_node.children): c.detach()
                     for c in children: poly_node.add_child(c)
 
-                print(f"Best score for this polytomy: {best_score}") ##
-                print(f"Scores for this polytomy: {scores}") ##
                         
                 # Apply optimal topology
                 if best_topology:
@@ -706,206 +711,84 @@ class TreeLoader:
     # --- Specialized MUL-tree processing for iterative search ---
 
     @staticmethod
-    def _shrink_ret_depths(predef_rets: dict) -> dict:
-        """
-        Compresses a depth-keyed dictionary of reticulation pairs into continuous 
-        iteration levels (0, 1, ...).
-        
-        Independent (non-overlapping) reticulations are grouped into the same level 
-        so they can be evaluated concurrently in the same iteration.
-        """
-        def get_taxa(pair):
-            """Extracts a set of clean leaf names from an (h1_str, h2_str) pair."""
-            taxa = set()
-            for group in pair:
-                for t in group.split(','):
-                    t = t.strip()
-                    if t:
-                        taxa.add(t)
-            return taxa
-
-        # 1. Flatten the dict and sort by original depth (ascending)
-        # Items look like: (original_depth, (h1_str, h2_str))
-        flat_items = []
-        for depth, pairs in predef_rets.items():
-            for pair in pairs:
-                flat_items.append((int(depth), pair))
-                
-        # Shallower depths (ancestors) must be processed before deeper depths (descendants)
-        flat_items.sort(key=lambda x: x[0])
-        
-        # 2. Determine the new iteration level for each pair
-        new_levels = []
-        for i, (depth_i, pair_i) in enumerate(flat_items):
-            taxa_i = get_taxa(pair_i)
-            
-            max_parent_level = -1
-            # Check all previously processed (shallower) pairs
-            for j in range(i):
-                depth_j, pair_j = flat_items[j]
-                taxa_j = get_taxa(pair_j)
-                
-                # If they share leaves, the deeper one (pair_i) is nested in the shallower one (pair_j)
-                if taxa_i.intersection(taxa_j):
-                    max_parent_level = max(max_parent_level, new_levels[j])
-                    
-            # Assign to the level immediately following its deepest parent
-            # If it has no parents (no intersection), it defaults to -1 + 1 = 0.
-            new_levels.append(max_parent_level + 1)
-            
-        # 3. Rebuild the dictionary grouped by the new iteration levels
-        shrunk_dict = {}
-        for level, (_, pair) in zip(new_levels, flat_items):
-            if level not in shrunk_dict:
-                shrunk_dict[level] = []
-            shrunk_dict[level].append(pair)
-            
-        return shrunk_dict
+    def peek_is_mul(tcf: TaskConfig) -> bool:
+        """Cheap test, before the run: is the species tree a MUL-tree or a network? Any
+        failure answers False, leaving the error to the ordinary loading."""
+        try:
+            line = CommonOps._load_single_content(tcf.st, "species tree", GranLogger.dummy())
+            line = CommonOps._fix_semicolon(TreeLoader._sanitize_line(line))
+            if '#' in line:
+                return True
+            names = [leaf.name for leaf in Tree(line, format=1).iter_leaves()]
+            return len(names) != len(set(names))
+        except Exception:
+            return False
 
     @staticmethod
-    def _process_mul_status(tcf: TaskConfig, t_line: str, logger: GranLogger) -> str:
+    def _read_species_tree(tcf: TaskConfig, line: str, logger: GranLogger) -> Tuple[Tree, bool]:
+        """
+        Parses the species tree. A network in extended Newick (#H tags) is unfolded into the
+        MUL-tree it displays (every network has one). Returns (tree, is_mul), where is_mul
+        means some species labels more than one leaf.
+        """
+        if '#' in line:
+            from Reticulate_Tree.reticulate_tree import ReticulateTree
+            try:
+                t = Tree(ReticulateTree(line).tree.write(format=9), format=1)
+            except Exception as e:
+                logger.log(f"reading the species network (extended Newick): {e}", 'e')
+            logger.log("The species tree is a network: it is read as the MUL-tree it displays.", 'i')
+        else:
+            try:
+                # Format 1 allows internal node names, which we might need
+                # But it also reads support vals as names!!!
+                t = Tree(line, format=1)
+            except Exception as e:
+                logger.log(f"reading species tree file: {e}", 'e')
 
-        from Reticulate_Tree.reticulate_tree import ReticulateTree
-        from collections import Counter
-        
-        def singlify_tree(t: Tree) -> None:
-            '''Remove duplicate labels.'''
-            leaves_to_keep = set()
-            for l in t.iter_leaves():
-                if not l.name or l.name in leaves_to_keep:
-                    l.name = None
-                else:
-                    leaves_to_keep.add(l.name)
-            t.prune(leaves_to_keep, preserve_branch_length=True)
+        names = [leaf.name for leaf in t.iter_leaves()]
+        is_mul = len(names) != len(set(names))
+        if tcf.is_mul_input and not is_mul:
+            logger.log("--multree was given, but no species labels more than one leaf: "
+                       "the input is read as an ordinary species tree.", 'w')
+        if is_mul and not tcf.is_mul_input and '#' not in line:
+            logger.log("Some species label more than one leaf: the input is read as a MUL-tree "
+                       "(--multree not given).", 'w')
+        return t, is_mul
 
-        def singlify_enewick(t_line: str) -> Tree:
-            t = Tree(t_line, format=1) # ENewick parsing to handle reticulation labels
-            # Identify valid backbone leaves (excluding any node with #H in the name)
-            backbone_leaves = [n for n in t.iter_leaves() if not (n.name and "#H" in n.name)]
-            # Prune strips the hybrid leaves and automatically collapses 
-            # any resulting unbranched internal nodes, preserving branch lengths.
-            t.prune(backbone_leaves, preserve_branch_length=True)
-            # Clean up any remaining internal branching nodes that were part of the reticulation
-            for n in t.traverse():
-                if n.name and "#H" in n.name:
-                    # Safely strip just the #H tag in case it had a real name prefix (e.g. 'NodeA#H1' -> 'NodeA')
-                    clean_name = n.name.split('#H')[0]
-                    n.name = clean_name if clean_name else ''
-                    '''# When wrapping a single leaf
-                    if len(n.children) == 1:
-                        n.delete()'''
+    @staticmethod
+    def _mul_input(tcf: TaskConfig, t: Tree, logger: GranLogger) -> Tree:
+        """
+        A MUL-tree species tree M. In the search modes, M's events are recovered first
+        (grampack.recover): the plan of every decomposition of M into single grafts is put
+        on the config, and the run starts from the first backbone (a singly-labelled tree
+        from which M is reached by grafts). Returns the tree the run starts from.
+        In the other modes, M's events are not used and the backbone stands in for M
+        (in 'repair', only as the reference that the gene trees are checked against).
+        """
+        from .recover import RecoveryPlan, RecoveryError, backbone_tree
+
+        searches = tcf.mode in ("single", "full", "split", "mixed", "st-only", "no-st")
+        try:
+            plan = RecoveryPlan.from_tree(t)
+        except RecoveryError as e:
+            if searches:
+                logger.log(f"The input MUL-tree's events cannot be recovered: {e}.", 'e')
+            # Without a decomposition, keep the first leaf of each species
+            seen = set()
+            keep = [leaf for leaf in t.iter_leaves() if not (leaf.name in seen or seen.add(leaf.name))]
+            t.prune(keep)
             return t
 
-        # --- Autodetect MULTree/eNewick and collapse if needed ---
-        rt = ReticulateTree(t_line, is_multree=True)
-        t = rt.tree
-        G = rt.dag
-
-        # rt.visualize() # For debugging, can be removed later
-        
-        if tcf.is_mul_input and not rt.get_reticulation_count():
-            logger.log("Warning: --multree was given but the input species tree is not a MUL-tree or eNewick.", 'w')
-        if not tcf.is_mul_input and rt.get_reticulation_count():
-            logger.log("You have not entered a tree type (--multree) of multree, but there are labels in your tree that appear more than once.", 'w')
-
-        # No reticulations found, just return original string
-        if not rt.retnodes:
-            return t_line
-        
-        logger.log(f"Tree:\n{t.get_ascii(show_internal=True)}", 'd')
-        
-        g_depths = rt.compute_depths(G)
-        sorted_rets = sorted(rt.retnodes, key=lambda n: g_depths[n])#, reverse=True) # Process deeper reticulations first (descendants before ancestors)
-
-        ret_struct = {}
-        for ret_node in sorted_rets:
-            preds = list(G.predecessors(ret_node))
-            succs = list(G.successors(ret_node))
-            logger.log(f"Reticulation node '{ret_node}' has predecessors {len(preds)} and successors {len(succs)}", 'd')
-            ret_struct[ret_node] = (G.nodes[succs[0]]['ete'], [G.nodes[p]['ete'] for p in preds])
-
-        '''if len(ret_struct) > 1:
-            logger.log("Multiple reticulations detected in the input tree. This is currently not supported as input.", 'e')
-        
-        first_ret = next(iter(ret_struct.values()))
-        if len(first_ret[1]) != 2:
-            counts = Counter(n.name for n in t.traverse() if n.name)
-            violators = [k for k, v in counts.items() if v > 2]
-            logger.log(f"Reticulation node with degree != 2 detected (all violators: {violators}). This is currently not supported as input.", 'e')
-
-        '''
-
-        predefined_rets = {}
-
-        # Process ALL reticulations for Guided Iterative Search
-        for ret_node, (succ, parents) in ret_struct.items():
-            if len(parents) != 2:
-                counts = Counter(n.name for n in t.traverse() if n.name)
-                violators = [k for k, v in counts.items() if v > 2]
-                logger.log(f"Reticulation node with degree != 2 detected (all violators: {violators}). This is currently not supported as input.", 'e')
-                raise NotImplementedError("Reticulations with degree != 2 not supported.")
-
-            n1, n2 = parents
-            succ_leaves = set(succ.iter_leaf_names())
-
-            logger.log(f"Reticulation structure: Succ: {succ_leaves} N1: {n1.get_leaf_names()} N2: {n2.get_leaf_names()}", 'd')
-            logger.log(f"Succ Tree:\n{succ.get_ascii(show_internal=True)}", 'd')
-            logger.log(f"Succ up Tree:\n{succ.up.get_ascii(show_internal=True)}", 'd')
-            logger.log(f"N1 Tree:\n{n1.get_ascii(show_internal=True)}", 'd')
-            logger.log(f"N2 Tree:\n{n2.get_ascii(show_internal=True)}", 'd')
-
-            n1_children = n1.get_children()
-            n2_children = n2.get_children()
-
-            n2c0_leaves = n2_children[0].get_leaf_names()
-            n2_sister_children = n2c0_leaves if set(n2c0_leaves) != succ_leaves else n2_children[1].get_leaf_names()
-
-            n1c0_leaves = n1_children[0].get_leaf_names()
-            n1_sister_children = n1c0_leaves if set(n1c0_leaves) != succ_leaves else n1_children[1].get_leaf_names()
-
-            h_str = ",".join(succ_leaves)
-            p1_str = ",".join(n1_sister_children)
-            p2_str = ",".join(n2_sister_children)
-            
-            logger.log(f"Hybrid clade (h): {h_str}", 'd')
-            logger.log(f"Hybrid clade parent 1 (p1): {p1_str}", 'd')
-            logger.log(f"Hybrid clade parent 2 (p2): {p2_str}", 'd')
-
-            ret_depth = g_depths[ret_node]
-            if ret_depth in predefined_rets:
-                predefined_rets[ret_depth].append((h_str, p1_str, p2_str))
-            else:
-                predefined_rets[ret_depth] = [(h_str, p1_str, p2_str)]
-
-        if '#H' in t_line:
-            t = singlify_enewick(t_line)
-        else:
-            singlify_tree(t) # in-place
-
-        logger.log(f"T after collapsing reticulations to singly-labeled:\n{t.get_ascii(show_internal=True)}", 'd')
-
-        logger.log(f"Predefined reticulations for iterative search: {predefined_rets}", 'd')
-
-        predefined_rets = TreeLoader._shrink_ret_depths(predefined_rets)
-        for level, pairs in predefined_rets.items():
-            fixed_pairs = []
-            for h_str, p1_str, p2_str in pairs:
-                p1 = t.get_common_ancestor(p1_str.split(',')) if ',' in p1_str else t.search_nodes(name=p1_str)[0]
-                p1_sis = p1.get_sisters()[0]
-                if set(p1_sis.iter_leaf_names()) == set(h_str.split(',')):
-                    fixed_pairs.append((h_str, p2_str))
-                else:
-                    fixed_pairs.append((h_str, p1_str))
-            predefined_rets[level] = fixed_pairs
-
-        # Inject the queue into the config: update() won't work here
-        object.__setattr__(tcf, 'predefined_rets', predefined_rets)
-        logger.log(f"Predefined reticulations for iterative search: {tcf.predefined_rets}", 'd')
-        
-        # Pass the collapsed tree string forward
-        t_line = t.write(format=1)
-
-        return t_line
+        logger.log(f"Input MUL-tree: {plan.describe()}.", 'i')
+        if searches:
+            # The config is frozen; the plan is attached once, at loading (as before for
+            # the predefined reticulations), and travels with every derived config.
+            object.__setattr__(tcf, 'recovery', plan)
+        elif tcf.mode != "repair":
+            logger.log(f"Mode '{tcf.mode}' does not use the input's events: it runs on a backbone "
+                       f"of the MUL-tree.", 'w')
+        return backbone_tree(plan.backbones[0])
 
     # --- Name Parsing and Sanitization ---
 
@@ -924,7 +807,8 @@ class TreeLoader:
     
     @staticmethod
     def _check_and_fix_names(t: Tree, repair: bool,
-                             ref: Optional[SmrtTree] = None, kind: str = "gt") -> Tuple[bool, str]:
+                             ref: Optional[SmrtTree] = None, kind: str = "gt",
+                             allow_dup_leaves: bool = False) -> Tuple[bool, str]:
 
         table = str.maketrans('|', '.', '<>')
         illegal_chars = set('|<>')
@@ -941,14 +825,14 @@ class TreeLoader:
                         if any(c in node.name for c in illegal_chars):
                             return False, f"Leaf name '{node.name}' contains illegal characters '|', '<', or '>'"
                         
-                        # Uniqueness strictly enforced
-                        if node.name in seen_st_nodes:
+                        # Uniqueness strictly enforced (a MUL-tree input repeats leaves by design)
+                        if node.name in seen_st_nodes and not allow_dup_leaves:
                             return False, f"Species tree contains duplicate leaf name: '{node.name}'"
                         seen_st_nodes.add(node.name)
                     else:
                         # Translate FIRST, then check uniqueness
                         node.name = node.name.translate(table)
-                        if node.name in seen_st_nodes:
+                        if node.name in seen_st_nodes and not allow_dup_leaves:
                             return False, f"Species tree contains duplicate leaf name (after repair): '{node.name}'"
                         seen_st_nodes.add(node.name)                        
                 else:
@@ -1098,12 +982,13 @@ class TreeLoader:
     
 
 class MulTreeManager:
-    __slots__ = ['tcf', 'st', 'logger', 'ploidies']
+    __slots__ = ['tcf', 'st', 'logger', 'ploidies', 'guided']
 
     def __init__(self, config: TaskConfig, st: SmrtTree, logger: GranLogger) -> None:
         self.tcf = config
         self.st = st
         self.logger = logger
+        self.guided = False      # set by index() when the candidates are recovery grafts
         self.ploidies: Dict[str, int] = self._parse_ploidy_file(self.tcf.ploidies, st, logger)
 
     @staticmethod
@@ -1343,34 +1228,11 @@ class MulTreeManager:
         if self.tcf.mode != "no-st":
             mul_trees[0] = MulTree(mt=self.st)
         
-        # --- GUIDED ITERATIVE INTERCEPT ---
-        if hasattr(self.tcf, 'predefined_rets') and self.tcf.predefined_rets:
-            step = "Building Predefined MUL-trees"
-            self.logger.report_step(step, "In progress...")
-            
-            mul_num = 1
-
-            prerets = [pair for sublist in self.tcf.predefined_rets.values() for pair in sublist]
-            self.logger.log(f"Predefined reticulations for this iteration: {prerets}", 'd')
-            
-            for h1_str, h2_str in prerets:
-                # Resolve the raw strings against the current ST context (which may now contain <P2> tags from previous iters)
-                h1_res = self._resolve_h_inputs(h1_str, "h1")
-                h2_res = self._resolve_h_inputs(h2_str, "h2")
-                
-                if not h1_res or not h2_res: continue
-                
-                h1, h2 = h1_res[0], h2_res[0]
-                h1_st_node = self.st.get_node(h1)
-                h_clade = h1_st_node.get_leaf_names()
-                
-                mt_wrapper, h1_obj, h2_obj = self.st.to_mul_tree(h1, h2)
-                if mt_wrapper:
-                    mul_trees[mul_num] = MulTree(mt_wrapper, h_clade, h1_obj, hx_nodes=[h2_obj])
-                    mul_num += 1
-                    
-            self.logger.report_step(step, f"Success: {mul_num-1} Predefined MUL-trees built")
-            return mul_trees, [], [], self.ploidies
+        # --- GUIDED INTERCEPT: recovering the events of a MUL-tree input ---
+        plan = getattr(self.tcf, 'recovery', None)
+        if plan is not None and plan.pending(self.st):
+            self.guided = True
+            return self._recovery_candidates(plan, mul_trees), [], [], self.ploidies
 
         # --- EARLY RETURN FOR ST-ONLY ---
         if self.tcf.mode == "st-only":
@@ -1459,6 +1321,39 @@ class MulTreeManager:
             self.logger.log("Too few MUL-trees built. Check your H1/H2 and ploidy constraints.", 'w')
             
         return mul_trees, h1_resolved, h2_resolved, self.ploidies
+
+    def _recovery_candidates(self, plan, mul_trees: Dict[int, MulTree]) -> Dict[int, MulTree]:
+        """
+        The candidates of a guided depth: the single grafts that keep the tree on a path to
+        the input MUL-tree (grampack.recover). On a backbone - the first depth - they are
+        collected on EVERY backbone, each candidate built on its own: which copies of the
+        input are the originals is part of the decomposition being chosen. Index 0 stays
+        the depth's input tree (the first backbone at the first depth).
+        """
+        from .recover import backbone_tree, tree_canon
+        step = "Building recovery MUL-trees"
+        self.logger.report_step(step, "In progress...")
+
+        bases = [self.st]
+        if plan.is_backbone(self.st):
+            own = tree_canon(self.st.ete_tree)
+            bases += [SmrtTree(tree_obj=backbone_tree(b)) for b in plan.backbones if b != own]
+
+        idx = 1
+        for base in bases:
+            for h1, h2 in plan.candidates(base.ete_tree):
+                mt_wrapper, h1_obj, hx_objs = base.to_multi_mul_tree(h1, [h2])
+                if mt_wrapper is None or not hx_objs:
+                    continue
+                h_clade = base.get_node(h1).get_leaf_names()
+                mul_trees[idx] = MulTree(mt_wrapper, h_clade, h1_obj, hx_nodes=hx_objs)
+                idx += 1
+
+        if idx == 1:
+            self.logger.log("No graft leads from this tree to the input MUL-tree.", 'e')
+        self.logger.report_step(step, f"Success: {idx - 1} grafts towards the input MUL-tree "
+                                      f"(from {len(bases)} tree(s))")
+        return mul_trees
 
     def build(self,
               mt_meta: Dict[int, Tuple[str, List]],

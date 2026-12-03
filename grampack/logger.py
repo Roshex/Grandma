@@ -520,8 +520,8 @@ class GranLogger:
                 log_(space("Parsimony penalty weights:", pad) + f"Dup: {tcf.weights[0]}, Loss: {tcf.weights[1]}")
             if mode != "st-only":
                 if is_terminal:
-                    if tcf.predefined_rets:
-                        log_(space("Predefined reconciliations from MT input:", pad) + str(tcf.predefined_rets))
+                    if getattr(tcf, 'recovery', None) is not None:
+                        log_(space("MUL-tree input, events to recover:", pad) + tcf.recovery.describe())
                     h1_str = tcf.h1_nodes if tcf.h1_nodes else "All"
                     log_(space("H1 search space:", pad) + str(h1_str))
                     h2_str = tcf.h2_nodes if tcf.h2_nodes else "All"

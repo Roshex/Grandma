@@ -192,6 +192,9 @@ class PathNavigator:
         self.max_combs = max_combs
         # States of the universe chosen by the last get_multiverse_history() call
         self.best_states: Set[str] = set()
+        # States at which a universe ends before reaching the input MUL-tree (recovery cut
+        # short by the beam): such universes are not complete and score +inf.
+        self.dead_states: Set[str] = set()
         # Prep happens strictly here
         self.tracker.build_virtual_graph(self.history)
 
@@ -253,6 +256,8 @@ class PathNavigator:
 
             # --- Base Case: Forced Leaf ---
             if not passed or blocked or (max_depth is not None and current_depth >= max_depth):
+                if node_id in self.dead_states:
+                    local_delta = float('inf')
                 memo[node_id] = local_delta
                 return [(local_delta, {node_id}, node_id)]
 
@@ -704,6 +709,11 @@ class FlowManager:
         # Serial regime: per-gene-tree weighted cost of the event that created each state,
         # read by its child task's relabelling check (check_serial_invariant).
         self.event_costs: Dict[str, Dict[int, float]] = {}
+        # Depth at which the split regime starts when it follows the recovery of a MUL-tree
+        # input (Engine.run_recovered); None: from the mode and --mixed switch as usual.
+        self.switch_override: Optional[int] = None
+        # Gene trees kept by the root task (see save_events)
+        self.root_gene_ids: Optional[Set[int]] = None
        
     # --- Init Methods ---
 
@@ -750,7 +760,11 @@ class FlowManager:
         (mt_idx, MulTree, new_state_id, transform_result, score).
         force_pass: nested fixes (rectify) are placed regardless of the cutoff.
         """
-        
+        if search_state_id == "S0" and (i, j) == (0, 0):
+            # The gene trees of the whole run (the cap acts at the root): the exact
+            # re-scoring of universes reconciles exactly these (grampack.rescore).
+            self.root_gene_ids = set(res.gene_trees)
+
         self.ctx.history[(i, j)][search_state_id]["In"] = {
             'num_gts': len(res.gene_trees),
             'sp_tree': res.mul_trees[0].mt.to_str(internals=True) if 0 in res.mul_trees else "NA",
@@ -977,7 +991,8 @@ class FlowManager:
             # Rename Trees for Next Iteration
             next_gts = self._relabel_gene_trees(res, mt_idx, suffix_name_map, copy_gts)
 
-            if self.ctx.nesting in {"rectify", "strict_rectify"}:
+            # Recovery grafts (a MUL-tree input) place exactly the input's copies: no fixes.
+            if self.ctx.nesting in {"rectify", "strict_rectify"} and not res.guided:
                 step = "Checking for nested events"
                 if j == 0:
                     self.logger.report_step(step, "In progress...")
@@ -1006,7 +1021,7 @@ class FlowManager:
 
         return select_mt, next_gts, targets
 
-    def relabel_blocked(self, i: int, event: Any) -> None:
+    def relabel_blocked(self, i: int, event: Any, guided: bool = False) -> None:
         """
         A passed event whose state the beam filters blocked is never expanded, but its
         universe still competes in the final selection, so it needs a final tree. Renaming
@@ -1014,7 +1029,7 @@ class FlowManager:
         such an event would need are not placed: the state is marked incomplete.
         """
         mt_idx, select_mt, state_id, _, _ = event
-        if self.ctx.nesting in {"rectify", "strict_rectify"} and self.find_missing_targets(select_mt):
+        if self.ctx.nesting in {"rectify", "strict_rectify"} and not guided and self.find_missing_targets(select_mt):
             self.incomplete_states.add(state_id)
         with self.logger.silenced(True):
             self._relabel_species_tree(select_mt, i, 0)
@@ -1923,6 +1938,8 @@ class FlowManager:
     # --- Output methods ---
 
     def _infer_switch(self):
+        if getattr(self, 'switch_override', None) is not None:
+            return self.switch_override
         mixed_switch = self.ctx.mixed_switch
         if mixed_switch == 0:
             if self.mode == 'split':
@@ -1974,11 +1991,13 @@ class FlowManager:
                         p_id = last_task_at_depth.get(depth)
                     else:
                         # First task at depth: Attach to the final task of the PREVIOUS depth
-                        p_id = last_task_at_depth.get(depth - 1)
+                        # (the last depth with a task: a universe that recovered its input
+                        # MUL-tree early skips depths, see Engine.run_recovered)
+                        p_id = last_task_at_depth.get(max((d for d in last_task_at_depth if d < depth), default=-1))
                         
                 elif depth == mixed_switch:
                     # Regime Transition: The Split binary fan-out originates from the final Full mode task
-                    p_id = last_task_at_depth.get(depth - 1)
+                    p_id = last_task_at_depth.get(max((d for d in last_task_at_depth if d < depth), default=-1))
                     
                 else:
                     # Pure Split Mode Regime (Binary Branching)

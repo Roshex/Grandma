@@ -15,6 +15,7 @@ os.environ["NUMEXPR_NUM_THREADS"] = "1"
 
 import sys
 import random
+import dataclasses
 from pathlib import Path
 from typing import Optional, Tuple, Dict, Any, List, Union, Set
 
@@ -130,8 +131,9 @@ class Task:
         space. A raw multi-labelled input is rejected inside run_sweep, and predefined
         reticulations (MUL-tree input) take the standard path here.
         """
+        plan = getattr(tcf, 'recovery', None)
         return tcf.use_sweep and tcf.mode not in ("st-only", "check-nums", "repair", "build-mts") \
-            and not getattr(tcf, 'predefined_rets', None)
+            and not (plan is not None and plan.pending(tcf.st))
     
     def execute(self, tcf: TaskConfig) -> Tuple[Optional[TaskResult], Dict[str, Any]]:
 
@@ -174,6 +176,10 @@ class Task:
                 # If build() returns an empty dict, a terminal mode (count-mts or build-mts) successfully finished or a warning was logged. Exit smoothly.
                 if not self.mul_trees:
                     return self.logger.end_report(), {}
+                if self.mul_mgr.guided:
+                    # Recovery grafts of a MUL-tree input: every one is part of the input, so
+                    # none is held to the cutoff - the beam only ranks them by score.
+                    tcf = tcf.update(cutoff=('none', 'abs', 0))
 
         # Load Gene Trees, returns None only in Repair Mode
         self.gene_trees = TreeLoader.gene_trees(
@@ -216,6 +222,8 @@ class Task:
                 self.reconciler.rep_of = self.gene_mgr.rep_of        # decided once, reused
                 # Reconciliation and MUL-tree Selection
                 step_result = self.reconciler.run_recon(self.mul_trees, self.gene_trees, self.registry)
+                if self.mul_mgr.guided and step_result is not None:
+                    step_result = dataclasses.replace(step_result, guided=True)
                 """if not step_result.sorted_scores:
                     self.logger.write("No valid MUL-trees scored.", level=1)
                     return None"""
@@ -286,14 +294,19 @@ class Engine:
     def run(self) -> Dict[str, Union[SmrtTree, HistoryType, Any]]:
 
         run_mode = self.tcf.mode
-        # Init FlowManager for any iterative mode, and single - to return history
+        recovering = self._load_mul_input(run_mode)
+        # Init FlowManager for any iterative mode, and single - to return history.
+        # Recovering a MUL-tree input is serial, whatever the mode that follows it.
+        flow_mode = "full" if recovering and run_mode in ("single", "st-only", "no-st") else run_mode
         if run_mode in ("full", "split", "mixed", "single", "st-only", "no-st") and not self.ctx.norun:
-            self.flow_mgr = FlowManager(self.ctx, run_mode, self.flow_logger)
+            self.flow_mgr = FlowManager(self.ctx, flow_mode, self.flow_logger)
 
         self.flow_logger.start_info(self.ctx, self.tcf)
 
         final_smtree = None
-        if run_mode == "mixed":
+        if recovering:
+            final_smtree = self.run_recovered(run_mode)
+        elif run_mode == "mixed":
             final_smtree = self.run_mixed()
         elif run_mode == "full":
             final_smtree = self.run_full()
@@ -304,7 +317,7 @@ class Engine:
 
         if final_smtree:
             final_smtree.write_forms(self.ctx.root_dir)
-            is_iter = run_mode in ("full", "split", "mixed")
+            is_iter = run_mode in ("full", "split", "mixed") or recovering
             task_tree_ascii = self.flow_mgr.create_problem_tree_ascii() if is_iter else None
             # Visualize with reticulate tree's built-in function (requires matplotlib)
             rt = final_smtree.to_rt() if self.ctx.debug else None
@@ -316,6 +329,168 @@ class Engine:
             'history': self.ctx.history,
             'maps': None # to be supported later
         }
+
+    # ------------------------------------------------------------------------------
+    # MUL-tree (or network) input: recover its events, then search on
+    # ------------------------------------------------------------------------------
+
+    def _load_mul_input(self, run_mode: str) -> bool:
+        """
+        Reads the species tree up front when it is a MUL-tree or a network, so that the run
+        knows it must first recover the input's events (TreeLoader._mul_input attaches the
+        plan to the config). The run then starts from the backbone, held in memory.
+        """
+        if self.ctx.norun or run_mode not in ("single", "full", "split", "mixed", "st-only", "no-st"):
+            return False
+        if isinstance(self.tcf.st, SmrtTree) or not TreeLoader.peek_is_mul(self.tcf):
+            return False
+        if self.ctx.start_pt:
+            self.flow_logger.log("Resuming a run whose input is a MUL-tree is not supported; run with "
+                                 "--start 0 (or remove the output directory).", 'e')
+        st = TreeLoader.spec_tree(self.tcf, self.flow_logger, root_str=self.ctx.root_spec)
+        plan = getattr(self.tcf, 'recovery', None)
+        if st is None or plan is None:
+            return False
+        self.tcf = self.tcf.update(st=self._best_backbone(plan, st))
+        return True
+
+    def _best_backbone(self, plan, first: SmrtTree) -> SmrtTree:
+        """
+        The backbone with the lowest score, as the run's input tree: the reference of the
+        first depth (its 'In' score), so that the recovered events' deltas measure what
+        they add to the best tree without them. The choice of decomposition does not depend
+        on it (the first depth tries the grafts of every backbone, and universes are ranked
+        by their final scores). Scored over all gene trees, unweighted, with the
+        singly-labelled engine; on any failure the first backbone is kept.
+        """
+        if len(plan.backbones) == 1:
+            return first
+        from .core import PairwiseRecon
+        from .recover import backbone_tree
+        try:
+            registry = NameRegistry()
+            gts = TreeLoader.gene_trees(self.tcf.update(repair='none', mode='full'), GranLogger.dummy(),
+                                        first, registry=registry)
+            pr = PairwiseRecon(*self.tcf.weights, True)
+            for gt in gts.values():
+                gt.make_flat(registry)
+            best, best_score = first, None
+            for b in plan.backbones:
+                tree = first if b == plan.backbones[0] else SmrtTree(tree_obj=backbone_tree(b))
+                tree.make_lca(registry)
+                score = sum(pr.reconcile_sl(gt.flat_tree, tree.flat_tree, registry=registry)[0]
+                            for gt in gts.values())
+                if best_score is None or score < best_score:
+                    best, best_score = tree, score
+        except Exception as e:
+            self.flow_logger.log(f"Could not score the backbones of the input MUL-tree ({e}); "
+                                 f"the first one is the input tree.", 'w')
+            return first
+        self.flow_logger.log(f"Input tree: the best of {len(plan.backbones)} backbones of the input "
+                             f"MUL-tree (score {best_score} over all gene trees).", 'i')
+        return best
+
+    def run_recovered(self, run_mode: str) -> SmrtTree:
+        """
+        Two stages for a MUL-tree input M (grampack.recover):
+          1. Recovery: serial depths whose candidates are the single grafts that lead to M.
+             Every graft passes (it is part of the input); the beam keeps the best-scoring
+             ones, so several backbones and orderings are explored, and the universe
+             ranking picks the decomposition with the minimum score. Universes reach M
+             after different numbers of grafts; each waits until all have.
+          2. Continuation from every universe that reached M, at the common depth D, in the
+             requested mode: 'st-only' stops at M (scoring only), 'single' / 'no-st' add one
+             depth, serial goes on as usual, split / mixed start their split regime from M as
+             mixed mode does from its serial tree. --iter and the mixed switch count the
+             depths after D.
+        """
+        plan = self.tcf.recovery
+        fm = self.flow_mgr
+        self.flow_logger.title_banner("Recovering the events of the input MUL-tree")
+        self.flow_logger.log(f"Input MUL-tree: {plan.describe()}. Its grafts are placed first, each "
+                             f"accepted whatever its score; the best-scoring decomposition is kept.", 'i')
+
+        perm_tcf = self.tcf.update(mode="full")
+        root = (self.tcf.st, self.tcf.gts, (0, 0), "S0")
+        self.recovered: List[ConcurrTask] = []
+        self._run_serial([root], float('inf'), perm_tcf, hold=plan)
+        if not self.recovered:
+            self.flow_logger.log("No universe reached the input MUL-tree.", 'e')
+
+        D = max(t[2][0] for t in self.recovered)
+        held = [(st, gts, (D, 0), state) for st, gts, _tid, state in self.recovered]
+        self.flow_logger.log(f"Recovery finished: {len(held)} universe(s) reached the input MUL-tree "
+                             f"(after {plan.n_events[0]} to {plan.n_events[1]} grafts); the search "
+                             f"continues from depth {D}.", 'i')
+        self._log_exact_input_score(plan, [t[3] for t in held])
+
+        max_iter = self.ctx.max_iter
+        split_root = None
+        # From here on, the search is the ordinary one: no more guided grafts.
+        perm_tcf = perm_tcf.update(recovery=None)
+        if run_mode == "st-only":
+            self.flow_logger.log("Mode 'st-only': the input MUL-tree is scored, no further event is searched.", 'i')
+        elif run_mode in ("single", "no-st"):
+            self.flow_logger.title_banner("Single search from the input MUL-tree")
+            self._run_serial(held, D + 1, perm_tcf)
+        elif run_mode == "full":
+            self.flow_logger.title_banner("Fully Sequential Mode from the input MUL-tree")
+            self._run_serial(held, D + max_iter, perm_tcf)
+        elif run_mode == "split":
+            self.flow_logger.title_banner("Binary Split Mode from the input MUL-tree")
+            split_root = (D, 0)
+            fm.switch_override = fm.navigator.switch = D
+            self._run_split_loop(held, split_root, perm_tcf.update(mode="split"), stop_depth=D + max_iter)
+        elif run_mode == "mixed":
+            switch = D + self.ctx.mixed_switch
+            fm.switch_override = fm.navigator.switch = switch
+            self.flow_logger.title_banner("Mixed Mode from the input MUL-tree")
+            frontier, perm_tcf = self._run_serial(held, min(switch, D + max_iter), perm_tcf.update(mode="mixed"))
+            if frontier and switch < D + max_iter:
+                split_root = (switch, 0)
+                self._run_split_loop(frontier, split_root, perm_tcf, stop_depth=D + max_iter)
+
+        final_tree = self._final_tree(split_root=split_root)
+        self.flow_logger.title_banner("Run from the input MUL-tree finished")
+        return final_tree
+
+    def _log_exact_input_score(self, plan, recovered_states: List[str]) -> None:
+        """
+        Logs the exact score of the input MUL-tree - every gene copy free to map to any copy
+        of its species (proofs Thm. 6.3) - beside the best recovered decomposition's score.
+        The recovered scores fix each event's maps before the next event (serial regime), so
+        they are upper bounds; the gap is what that costs on this input.
+        """
+        from .rescore import exact_score
+        from .recover import backbone_tree
+        fm = self.flow_mgr
+        nodes = fm.tracker.state['nodes']
+        recovered = []
+        for s in recovered_states:
+            node = nodes.get(s)
+            if node and node.get('parent'):
+                ev = fm.navigator._get_hist_node(fm.navigator._parse_task(node['task']), node['parent'], s)
+                if 'score' in ev:
+                    recovered.append(float(ev['score']))
+        try:
+            registry = NameRegistry()
+            gts = TreeLoader.gene_trees(self.tcf, GranLogger.dummy(), self.tcf.st, registry=registry)
+            if fm.root_gene_ids is not None:
+                gts = {g: t for g, t in gts.items() if g in fm.root_gene_ids}
+            weights = {g: (t.Q if self.tcf.quota_gts == 'harmonic' else 1.0) for g, t in gts.items()}
+            score, why = exact_score(SmrtTree(tree_obj=backbone_tree(plan.target)), gts, registry,
+                                     *self.tcf.weights, weights=weights, use_gray=self.tcf.use_gray)
+        except Exception as e:
+            self.flow_logger.log(f"The exact score of the input MUL-tree could not be computed: {e}", 'w')
+            return
+        best = f"{min(recovered):g}" if recovered else "n/a"
+        if score is None:
+            self.flow_logger.log(f"Exact score of the input MUL-tree not computed ({why}); the best "
+                                 f"recovered decomposition scores {best}.", 'i')
+        else:
+            self.flow_logger.log(f"Exact score of the input MUL-tree (every gene copy free to map to any "
+                                 f"copy of its species): {score:g}; the best recovered decomposition, "
+                                 f"which fixes the maps event by event, scores {best}.", 'i')
 
     def run_noniter(self) -> Optional[SmrtTree]:
         res, _ = Task(self.ctx, self.flow_logger).execute(self.tcf)
@@ -433,12 +608,28 @@ class Engine:
         FlowManager.select_final_tree); the input species tree when no event was accepted
         and the root task's result was not kept in this run (e.g. a split resume)."""
         tree = self.flow_mgr.select_final_tree(split_root)
+        if split_root is not None and self.ctx.rescore_top > 0:
+            tree = self._rescored_final_tree(split_root, tree)
         if tree is None:
             self.flow_logger.log("No accepted event in the best universe: returning the input species tree.", 'i')
             tree = TreeLoader.spec_tree(self.tcf, GranLogger.dummy(), root_str=self.ctx.root_spec)
         if self.ctx.plot:
             self.flow_mgr.plot_metrics()
         return tree
+
+    def _rescored_final_tree(self, split_root: Tuple[int, int], tree: Optional[SmrtTree]) -> Optional[SmrtTree]:
+        """--rescore K: the best of the search's top K universes by EXACT score (grampack.rescore).
+        The search's own choice stands when no universe could be re-scored."""
+        from .rescore import rescore_universes
+        fm = self.flow_mgr
+        ranked = rescore_universes(fm, self.tcf, split_root, self.ctx.rescore_top,
+                                   gene_ids=fm.root_gene_ids)
+        if not ranked or ranked[0].exact_delta is None:
+            return tree
+        best = ranked[0]
+        fm.navigator.best_states = set(best.states)
+        fm.best_history = fm.navigator._flatten_history(best.states, fm.tracker.state['nodes'])
+        return best.tree
 
     # ------------------------------------------------------------------------------
     # Serial (Full) regime
@@ -514,7 +705,7 @@ class Engine:
         return curr_mt, curr_gts, curr_state, perm_tcf, chain_end
 
     def _run_serial(self, frontier: List[ConcurrTask], stop_depth: Union[int, float],
-                    perm_tcf: TaskConfig) -> Tuple[List[ConcurrTask], TaskConfig]:
+                    perm_tcf: TaskConfig, hold: Optional[Any] = None) -> Tuple[List[ConcurrTask], TaskConfig]:
         """
         Serial regime with beam: advance every surviving universe one event per depth.
 
@@ -530,6 +721,11 @@ class Engine:
 
         Returns the frontier left at stop_depth (empty when the search ended naturally)
         and the run config with the parsed inputs absorbed.
+
+        hold (a RecoveryPlan): recovery of a MUL-tree input. A universe whose tree has
+        become the input MUL-tree is not continued but collected in self.recovered, so
+        that every universe resumes the ordinary search together (run_recovered). One
+        that the beam blocks before it gets there is incomplete and scores +inf.
         """
         fm = self.flow_mgr
         n_best = self.tcf.n_best
@@ -556,7 +752,9 @@ class Engine:
                 unblocked = [ev for ev in rec.events if not fm.is_blocked(ev[2])]
                 for ev in rec.events:
                     if fm.is_blocked(ev[2]):
-                        fm.relabel_blocked(depth, ev)
+                        fm.relabel_blocked(depth, ev, guided=rec.res.guided)
+                        if hold is not None and hold.pending(ev[1].mt):
+                            fm.navigator.dead_states.add(ev[2])
                 # The last unblocked event relabels the task's gene trees in place; the
                 # others work on copies taken before that happens.
                 last_idx = unblocked[-1][0] if unblocked else None
@@ -577,10 +775,15 @@ class Engine:
                             fm.reject_chain(ev[2], state)
                             continue
                     fm.serial_trees[state] = next_mt.mt
+                    if hold is not None and not hold.pending(next_mt.mt):
+                        self.recovered.append((next_mt.mt, next_gts, (depth + 1, 0), state))
+                        continue
                     next_frontier.append((next_mt.mt, next_gts, (depth + 1, 0), state))
                 rec.iter_logger.end_report(*rec.min_repr)
 
-            if not next_frontier:
+            if not next_frontier and hold is not None:
+                self.flow_logger.log(f"Every active universe reached the input MUL-tree by depth {depth}.", 'i')
+            elif not next_frontier:
                 self.flow_logger.log(f"No valid events passed the cutoff at depth {depth}. "
                                      f"Serial search finished.", 'i')
             frontier = next_frontier
@@ -605,7 +808,7 @@ class Engine:
     # ------------------------------------------------------------------------------
 
     def _run_split_loop(self, current_tasks: List[ConcurrTask], root_task_id: Tuple[int, int],
-                        perm_tcf: TaskConfig) -> TaskConfig:
+                        perm_tcf: TaskConfig, stop_depth: Optional[Union[int, float]] = None) -> TaskConfig:
         """
         Binary split regime: every accepted event spawns an outer and an inner subproblem
         at the next depth (FlowManager.extract_subproblems); all tasks of a depth run as
@@ -615,10 +818,11 @@ class Engine:
         fm = self.flow_mgr
         labeller = lambda it: f"Branch {it[0]}.{it[1]}"
         depth = current_tasks[0][2][0] if current_tasks else 0
+        stop_depth = self.ctx.max_iter if stop_depth is None else stop_depth
 
         while current_tasks:
-            if depth >= self.ctx.max_iter:
-                self.flow_logger.log(f"Reached the maximum depth set by user ({self.ctx.max_iter}). Terminating.", 'i')
+            if depth >= stop_depth:
+                self.flow_logger.log(f"Reached the maximum depth set by user ({stop_depth}). Terminating.", 'i')
                 break
 
             self.flow_logger.title_banner("")

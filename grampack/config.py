@@ -32,7 +32,7 @@ class GranMetadata:
     github: str = "https://github.com/Roshex/Grandma"
     http: str = "TBD"
     release: str = "TBD 2026"
-    version: str = "2.6.1"
+    version: str = "2.6.2"
 
     # GRAMPA Source Metadata
     source_authors: str = "Gregg Thomas, S. Hussain Ather, Matthew Hahn"
@@ -68,6 +68,7 @@ class GlobalContext:
     orth_opt: bool = False
     lookahead: int = 0
     breadth_max: int = 0
+    rescore_top: int = 0     # Split / Mixed: re-rank the best K universes by exact score (0: off)
     max_iter: Union[int, float] = 0
     start_pt: int = 0
     mixed_switch: int = 0
@@ -174,8 +175,9 @@ class TaskConfig:
     # --- Global State Tracking ---
     # For Split/Mixed mode ploidy constraints
     global_tree_cache: Optional[TreeCache] = None
-    # For MulTree inputs with pre-defined reconciliations
-    predefined_rets: Dict[int, List[Tuple[str, str]]] = field(default_factory=dict)
+    # For MUL-tree (or network) inputs: the decompositions of the input into grafts, whose
+    # events are recovered before the search goes on (grampack.recover.RecoveryPlan)
+    recovery: Optional[Any] = None
     # For tracking multiple MT selection searches (i.e., not a simple greedy selection)
     search_state_id: str = "S0"
 
@@ -649,7 +651,7 @@ class InitParser:
                  "split: Binary split search reducing each depth into outer/inner subproblems [cheap; supports subproblem parallelism]. "
                  "mixed-<int>: Start with serial mode, then switch to split mode after <int> iterations [default w/o int: mixed-3]. "
                  "label-sp: Only label input species tree internal nodes. "
-                 "repair: Load and repair input trees (defaults to '-r best'), export them, and exit. "
+                 "repair: Repair the input trees (defaults to '-r best'), export them, and exit: the species tree alone, or with the gene trees when -g is given. "
                  "count-mts: Count possible MUL-trees only. "
                  "build-mts: Build MUL-trees only. "
                  "check-nums: Count groups only. "
@@ -663,6 +665,10 @@ class InitParser:
         g_flow.add_argument("-b", "--breadth-max", dest="breadth_max", type=int, default=0,
             help="Controls the maximum number of active paths allowed to proceed at any given depth, keeping only the top `b` paths. "
                  "Only relevant for iterative modes with n>1. Default: 0 (disabled), Unbounded (=disabled): any non-positive int.")
+        g_flow.add_argument("--rescore", type=int, default=0, metavar="K",
+            help="Split and mixed modes: re-rank the best K universes of the search by the exact score of their "
+                 "final MUL-trees against the original gene trees (the search's sum of subproblem deltas is a "
+                 "heuristic there), and keep the best. Default: 0 (off).")
         g_flow.add_argument('-i', '--iter', type=int, default=0,
             help="Maximun number of iterations or (~depth) event num for iterative modes; <int>, non-positive to be unlimited. Default = 0.")
         g_flow.add_argument('--start', type=str, default='auto',
@@ -722,9 +728,12 @@ class InitParser:
         # --- Legacy Flags ---
         g_legacy = self.parser.add_argument_group("Legacy Support")
         g_legacy.add_argument("--multree", dest="is_mul_input", action="store_true",
-            help="If set, the input species tree is parsed as a MUL-tree. The H1 and H2 nodes are inferred "
-                 "from tree topology (parents of the 'H*' and 'H' clades). First iteration / single mode will perform "
-                 "reconciliation only - i.e., no alternative MT search. Auto-detected for multi-labeled input.")
+            help="The species tree is a MUL-tree (auto-detected when a species labels several leaves; a network "
+                 "in extended Newick with #H tags is unfolded into its MUL-tree). Its events are recovered first: "
+                 "the decompositions into single grafts are explored as serial depths (beam: -n/-b) and the "
+                 "best-scoring one is kept. The run then continues from the MUL-tree in the chosen mode: "
+                 "'-m st-only' only scores it, 'single' adds one event, serial/split/mixed search on (--iter and "
+                 "the mixed switch count the depths after the recovery).")
         g_legacy.add_argument("--labeltree", action="store_true",
             help="If set, the program will read the species tree, print it with internal nodes labeled, and exit.")
         g_legacy.add_argument("--numtrees", action="store_true",
@@ -1322,6 +1331,7 @@ class InitParser:
             orth_opt      = args.orthologies,
             lookahead     = args.lookahead,
             breadth_max   = args.breadth_max,
+            rescore_top   = max(0, args.rescore),
             max_iter      = check_loop_length(args.iter, i, None, history, self.logger),
             start_pt      = i,
             mixed_switch  = mixed_switch,

@@ -170,6 +170,8 @@ class DatasetGenerator:
         
         # 2. Generate Gene Trees
         all_simulated_gts = []
+        # Reference for naming the gene leaves (gene_species, unique): the singly-labelled base
+        name_ref = SmrtTree(tree_obj=Tree(self.base_st_text, format=1))
         generated_count = 0
         attempts = 0
         max_attempts = self.n_gts * 50
@@ -225,8 +227,11 @@ class DatasetGenerator:
                     try:
                         gt_wrapper.ete_tree.prune(survivors, preserve_branch_length=True)
                         
-                        # 5. Repair Tips
-                        TreeLoader._check_and_fix_names(gt_wrapper.ete_tree)
+                        # 5. Repair Tips: unique gene_species names (the call needs repair=True and
+                        # the species tree; without them it raised, and every gene tree was skipped)
+                        ok, _msg = TreeLoader._check_and_fix_names(gt_wrapper.ete_tree, True, ref=name_ref)
+                        if not ok:
+                            continue
                         all_simulated_gts.append(gt_wrapper.ete_tree.write(format=9))
                         generated_count += 1
                     except Exception:
