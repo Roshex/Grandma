@@ -130,7 +130,7 @@ class Task:
         space. A raw multi-labelled input is rejected inside run_sweep, and predefined
         reticulations (MUL-tree input) take the standard path here.
         """
-        return tcf.use_sweep and tcf.mode not in ("st-only", "check-nums", "repair") \
+        return tcf.use_sweep and tcf.mode not in ("st-only", "check-nums", "repair", "build-mts") \
             and not getattr(tcf, 'predefined_rets', None)
     
     def execute(self, tcf: TaskConfig) -> Tuple[Optional[TaskResult], Dict[str, Any]]:
@@ -446,7 +446,7 @@ class Engine:
 
     def autocorrect(self, targets: List[str], multree: MulTree, genetrees: Dict[int, SmrtTree],
                     i: int, state_id: str, perm_tcf: TaskConfig
-                    ) -> Tuple[MulTree, Dict[int, SmrtTree], str, TaskConfig]:
+                    ) -> Tuple[MulTree, Dict[int, SmrtTree], str, TaskConfig, Optional[Tuple[float, Set[int]]]]:
         """
         Rectify / strict_rectify: place the copies of H1 that a nested event leaves
         missing, one target at a time.
@@ -458,7 +458,10 @@ class Engine:
         (Prop. 15a), and the next depth's input score is the fix's output.
 
         Returns the corrected MulTree, its relabelled gene trees, the state id at the end
-        of the chain, and the (possibly updated) run config.
+        of the chain, the (possibly updated) run config, and the chain's end point:
+        (score of the last placed fix, ids of the gene trees that fix scored), or None
+        when no fix was placed. The caller checks the whole chain against the depth's
+        input with it (FlowManager.chain_improves).
         """
         fm = self.flow_mgr
         curr_mt, curr_gts, curr_state = multree, genetrees, state_id
@@ -467,6 +470,7 @@ class Engine:
                              f"{state_id}: {targets}", 'i')
 
         placed = 0
+        chain_end: Optional[Tuple[float, Set[int]]] = None
         for t_id, target in enumerate(targets):
             j = t_id + 1
 
@@ -502,11 +506,12 @@ class Engine:
                 j=j, targets=targets)
             curr_state = event[2]
             placed += 1
+            chain_end = (float(event[4]), set(rec.res.gene_trees))
             rec.iter_logger.end_report(*rec.min_repr)
 
         self.flow_logger.log(f"Nested check complete for state {state_id}: placed {placed} extra "
                              f"copies (chain ends at {curr_state}).", 'i')
-        return curr_mt, curr_gts, curr_state, perm_tcf
+        return curr_mt, curr_gts, curr_state, perm_tcf, chain_end
 
     def _run_serial(self, frontier: List[ConcurrTask], stop_depth: Union[int, float],
                     perm_tcf: TaskConfig) -> Tuple[List[ConcurrTask], TaskConfig]:
@@ -561,8 +566,16 @@ class Engine:
                         copy_gts=(ev[0] != last_idx))
                     state = ev[2]
                     if targets:
-                        next_mt, next_gts, state, perm_tcf = self.autocorrect(
+                        next_mt, next_gts, state, perm_tcf, chain_end = self.autocorrect(
                             targets, next_mt, next_gts, depth, state, perm_tcf)
+                        # The event passed the cutoff on its own score, before its fixes.
+                        # Accept it only if the WHOLE chain (event + fixes) still improves on
+                        # this depth's input; otherwise reject the chain and end the universe
+                        # here. Without this, fixes may raise the score at every depth and
+                        # Rectify can hill-climb forever (no monovariant across depths).
+                        if chain_end is not None and not fm.chain_improves(rec.res, *chain_end, perm_tcf):
+                            fm.reject_chain(ev[2], state)
+                            continue
                     fm.serial_trees[state] = next_mt.mt
                     next_frontier.append((next_mt.mt, next_gts, (depth + 1, 0), state))
                 rec.iter_logger.end_report(*rec.min_repr)

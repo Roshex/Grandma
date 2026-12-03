@@ -93,7 +93,7 @@ def _worker_recon_single(state: Dict[str, Any], mul_item: Tuple[int, FlatTree]) 
     tree and can never be shared) the caller simply passes the identity partition,
     and this loop is unchanged.
     """
-    from .core import PairwiseRecon
+    from .core import PairwiseRecon, unpinned_groups
 
     flat_gts: Dict[int, FlatTree] = state['flat_gts']
     weights: Dict[int, float] = state['weights']
@@ -144,10 +144,14 @@ def _worker_recon_single(state: Dict[str, Any], mul_item: Tuple[int, FlatTree]) 
                 f"the input tree, which is always scored over every gene tree.")
 
         target_map = pr.build_target_map(flat_mul, registry)
+        # The pickled groups keep their pins (they define the cap metric, also on resume);
+        # where pinning is not exact for this MUL-tree, enumerate the pinned units too.
+        unpin = mul_idx in state.get('unpin', ())
 
         for g_num, gt_flat in flat_gts.items():
+            gd = unpinned_groups(groups_data[g_num]) if unpin else groups_data[g_num]
             res_score, res_maps = pr.reconcile_permutation(
-                gt_flat, flat_mul, registry, groups_data[g_num], target_map,
+                gt_flat, flat_mul, registry, gd, target_map,
                 retmap=retmap, use_gray=use_gray, use_exact=use_exact)
             weight = weights.get(g_num, 1.0)
             scaled_score = res_score * weight if weight != 1.0 else res_score
@@ -508,7 +512,13 @@ class Reconciler:
         all_scores: Dict[int, Union[int, float]] = {}
         detailed_res: Optional[Dict[int, Dict[int, ReconResult]]] = {} if retmap else None
 
+        from .core import pinning_is_exact
         items = [(k, mdata.mt.flat_tree) for k, mdata in tasks]
+        # MUL-trees on which pinned units must be enumerated as free: more than two copies
+        # of the donor clade, or duplications costlier than losses (core.pinning_is_exact).
+        state = dict(state, unpin=frozenset(
+            k for k, mdata in tasks
+            if k != 0 and not pinning_is_exact(1 + len(mdata.hx_nodes), state['dup_cost'], state['loss_cost'])))
         for idx, score, gt_res in self._imap(_worker_recon_single, items, state, desc, "st"):
             all_scores[idx] = score
             if retmap:
@@ -794,6 +804,14 @@ class Reconciler:
                     all_scores[c_idx] = round(float(totals[pos[t_id]]), 3)
 
         self.logger.report_step(step, f"Success: scored {len(all_scores)-1} candidates", full_update=True)
+
+        if self.tcf.mode == "no-st":
+            # The input tree is scored above only as part of the eager set. In no-st mode
+            # it is not a candidate (the standard pipeline never builds index 0), so it
+            # must not be ranked: otherwise, when nothing beats it, it is returned as the
+            # best MUL-tree without maps.
+            all_scores.pop(0, None)
+            mul_trees.pop(0, None)
 
         sorted_scores = sorted(all_scores.items(), key=lambda kv: (kv[1], kv[0]))
 

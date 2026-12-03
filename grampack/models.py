@@ -914,8 +914,21 @@ class SmrtTree:
                     n.name = n.name.replace(">", f"{tag}>")
         return subtree
 
+    @staticmethod
+    def glue_origin(node: TreeNode) -> str:
+        """The node of the glue's input trees that `node` is, or is a glued copy of (see _tag_and_graft)."""
+        return getattr(node, 'glue_origin', node.name)
+
     def _tag_and_graft(self, inner_tree: Tree, target: Tree, parent_tag: str, uid: int, copy_id: int, skip_tagging: bool=False) -> Tuple[Tree, Tree]:
-    
+
+        # Record each node's origin before copying (copy() keeps features), so that the copies
+        # renamed below still know which input node they copy. Mixed-mode expansion needs it,
+        # because a copy's name can inherit tags of the target's parent (see FlowManager._prepare_graft_records).
+        for n in inner_tree.traverse():
+            if not hasattr(n, 'glue_origin'):
+                n.add_feature('glue_origin', n.name)
+        recreated_parent = None if parent_tag.startswith('<P*') else parent_tag
+
         if skip_tagging:
             suffix = ''
         # Extract the surrounding suffix if present (returns empty string if root or '|' is missing)
@@ -932,7 +945,10 @@ class SmrtTree:
         # This is an internal node for sure
         new_name = parent_tag[:-1] + suffix + '>'
         graft = SmrtTree.copy_lineage(inner_tree, suffix)
-        return SmrtTree.graft_subtree(self.ete_tree, target, graft, name=new_name, purify=True), graft
+        new_tree = SmrtTree.graft_subtree(self.ete_tree, target, graft, name=new_name, purify=True)
+        if recreated_parent is not None:
+            graft.up.add_feature('glue_origin', recreated_parent)  # a copy of the donor's original parent
+        return new_tree, graft
     
     def _synch_graft(self, graft: Tree):
         # Synchronize the new graft into the wrapper (.pure should be already set!)
@@ -944,7 +960,7 @@ class SmrtTree:
         self.node_map[p_node.name] = p_node
         self.match_map.setdefault(p_node.pure, []).append(p_node)
 
-    def graft_records(self, inner_tree: Tree, records: List[GraftRecord], uid: int):
+    def graft_records(self, inner_tree: Tree, records: List[GraftRecord], uid: int, by_origin: bool = False):
         outer_tree = self.ete_tree
         
         # Standard Grafts
@@ -966,6 +982,9 @@ class SmrtTree:
             if rec.expanded_targets: continue
             loc_node = self.get_node(rec.corrected)
             targets = self.match(loc_node.pure)
+            if by_origin:  # mixed mode: same rule as FlowManager._prepare_graft_records
+                own = SmrtTree.glue_origin(loc_node)
+                targets = [t for t in targets if SmrtTree.glue_origin(t) == own]
             targets.sort(key=lambda x: len(x.name))
             for target in targets:
                 outer_tree, graft = self._tag_and_graft(inner_tree, target, rec.parent, uid, rec.copy_id)
@@ -1107,6 +1126,17 @@ class SmrtTree:
     # --------------------------------------------------------------------------
     # I/O and String Conversion (ETE3-based, with optional name formatting)
     # --------------------------------------------------------------------------
+
+    def canon_str(self, internals: bool = False) -> str:
+        """Newick-like string of `tree` that does not depend on the order of children (iterative)."""
+        memo = {}
+        for n in self.ete_tree.traverse('postorder'):
+            if n.is_leaf():
+                memo[n] = n.name
+            else:
+                s = '(' + ','.join(sorted(memo.pop(c) for c in n.children)) + ')'
+                memo[n] = s + n.name if internals else s
+        return memo[self.ete_tree]
 
     def write_forms(self, output_dir: Path):
 

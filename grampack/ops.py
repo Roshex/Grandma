@@ -13,7 +13,7 @@ from typing import Any, Collection, Dict, List, Optional, Set, Tuple, Union
 from .config import TaskConfig
 from .logger import GranLogger
 from .models import Tree, SmrtTree, TreeCache, MulTree, NameRegistry, FlatTree, GroupData, splitSpec, ENGINE_RULE
-from .core import compute_groups, compute_units
+from .core import compute_groups, compute_units, pinning_is_exact, unpinned_groups
 from .parallel import WorkPool
 
 
@@ -1602,6 +1602,7 @@ def _collapse_task(state: Dict[str, Any], payload: Tuple[int, MulTree]
  
     m_idx, m_data = payload
     h1_sis, hx_sis_list = m_data.get_sister_clades()
+    pin_exact = pinning_is_exact(1 + len(m_data.hx_nodes), *state.get('weights', (1, 1)))
  
     # Only representatives that actually HAVE members are worth converting: the position
     # transport costs about as much as compute_groups, so paying it for a singleton class
@@ -1665,7 +1666,13 @@ def _collapse_task(state: Dict[str, Any], payload: Tuple[int, MulTree]
             fails.append(g_idx)
             continue
 
-        # Work guard on gts that did not fail
+        # Work guard on gts that did not fail. Where pinning is not exact for this
+        # MUL-tree, the reconciler enumerates the pinned units as well (see
+        # core.pinning_is_exact), so the guard must count them; the cap metric above
+        # keeps the pins, so the analysed gene-tree set does not move.
+        if gd.fixed_groups and not pin_exact:
+            free = unpinned_groups(gd).ambiguous_groups
+            work = log2_combinations(len(free), sum(1 for u in free if len(u) > 1), c_max, use_exact)
         check_workload(work)
 
     p_path = pickle_dir / f"{run_prefix}_{m_idx}_groups.pickle"
@@ -1975,7 +1982,8 @@ class GeneTreeManager:
         state = {'trees': gene_trees, 'registry': registry, 'group_cap': cap,
             'want_counts': want_counts, 'rep_of': self.rep_of, 'rule': tcf.unit_rule,
             'cap_by_work': tcf.cap_by_work, 'use_exact': tcf.use_exact,
-            'pickle_dir': str(pickle_dir), 'run_prefix': tcf.run_prefix}
+            'pickle_dir': str(pickle_dir), 'run_prefix': tcf.run_prefix,
+            'weights': tuple(tcf.weights)}
 
         # A pool costs interpreter start-up (~0.3 s for 8 workers under spawn) plus a full
         # serialisation of every gene tree. Below this threshold it never repays itself.

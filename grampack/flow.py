@@ -1052,6 +1052,60 @@ class FlowManager:
                                 f"cost {total} over {len(c)} of {len(res.gene_trees)} gene trees.", 'w')
         return costs
 
+    def chain_improves(self, res: TaskResult, final_score: float, final_gts: Set[int],
+                       tcf: TaskConfig) -> bool:
+        """
+        Rectify: does an event together with all its nested fixes still improve on the
+        input of the depth it was found at? `res` is that depth's task result, and
+        (final_score, final_gts) the score of the last fix and the gene trees it scored.
+
+        The comparison is like for like: the input's cost is summed, from its locked
+        maps, over exactly the gene trees the last fix kept (a fix task can drop trees
+        through the cap). The cutoff's offset applies as usual ('abs' or 'rel'); with a
+        valley reference the depth's input still serves as the reference, and 'none'
+        accepts every chain. Accepting only improving chains makes the inputs strictly
+        decrease along every universe, which is what guarantees termination.
+        """
+        ref_type, diff_func, offset = tcf.cutoff
+        if ref_type == 'none':
+            return True
+        base = float(res.input_score)
+        if 0 in res.kept_mul_maps:
+            in_costs = self.gt_costs(res, 0, tcf)
+            if final_gts <= set(in_costs):
+                base = round(sum(in_costs[g] for g in final_gts), 3)
+        threshold = offset * base if diff_func == 'rel' else offset
+        ok = threshold < base - final_score
+        self.logger.log(f"Rectify chain check: event and fixes score {final_score} on {len(final_gts)} gene "
+                        f"trees; this depth's input scores {base} on them -> "
+                        f"{'accepted' if ok else 'rejected'}.", 'd' if ok else 'i')
+        return ok
+
+    def reject_chain(self, event_state: str, end_state: str) -> None:
+        """
+        Marks a Rectify event and every fix chained after it as not passed. The universe
+        DP then counts the step as no change (delta 0), the universe ends with this
+        depth's input tree, and no task is queued under the chain.
+        """
+        nodes = self.tracker.state['nodes']
+        chain, sid = [], end_state
+        while True:
+            chain.append(sid)
+            if sid == event_state or not nodes[sid].get('parent'):
+                break
+            sid = nodes[sid]['parent']
+        for sid in chain:
+            node = nodes[sid]
+            task = self.navigator._parse_task(node['task'])
+            entry = self.ctx.history[task][node['parent']][sid]
+            # A deliberate, recorded reversal of the 'passed' flag. History entries are
+            # ProtectedDicts, which refuse ACCIDENTAL overwrites, hence the explicit call.
+            dict.__setitem__(entry, 'passed', False)
+            entry['rejected'] = "rectify chain does not improve on its depth's input"
+        self.ctx.history.save()
+        self.logger.log(f"Rectify: event {event_state} with {len(chain) - 1} nested fix(es) does not improve "
+                        f"on its depth's input; the chain is rejected and this universe stops here.", 'i')
+
     def check_serial_invariant(self, rec: BatchRecord) -> None:
         """
         Prop. 9(a), checked on every serial task. Relabelling is score-preserving gene tree
@@ -1314,10 +1368,12 @@ class FlowManager:
             for label, wrapper, gts, offset in subproblems:
                 if wrapper and len(wrapper) >= self.ctx.min_st_lvs and len(gts) > 0:
                     
-                    # Signature: Taxa content + Gene Tree count
-                    sig_str = '|'.join(sorted(wrapper.ete_tree.iter_leaf_names())) + '|' + str(len(gts))
-                    sig = hash(sig_str)
-                    self.logger.log(f"{sig}: {sig_str}", 'd') # Log the signature for debugging
+                    # Signature: the whole subproblem input - the task (Outer/Inner: a symlink is resolved
+                    # within its own task), the species tree with its node names, and the multiset of gene
+                    # trees. Taxa + GT count is not enough: two events with the same hybrid clade but
+                    # different maps give the same outer taxa and GT count, but different outer gene trees.
+                    sig = (offset, wrapper.canon_str(internals=True), tuple(sorted(gt.canon_str() for gt in gts.values())))
+                    self.logger.log(f"{label} subproblem signature for {new_state_id}: {hash(sig)}", 'd')
 
                     task_id = (depth + 1, idx * 2 + offset)
                     
@@ -1645,10 +1701,12 @@ class FlowManager:
             self.logger.log(f"Glue {task_id}: Subproblems retrieved.", 'd')
 
             # --- Location Expansion and Grafting Logic using Records ---
-            records = self._prepare_graft_records(task_id, outer_wrapper, records, first_uid_of_depth)
+            # Mixed mode (the split regime started at depth > 0, on the serial tree): expand by origin
+            by_origin = root_task_id[0] > 0
+            records = self._prepare_graft_records(task_id, outer_wrapper, records, first_uid_of_depth, by_origin)
 
             # --- Execute Grafts ---
-            outer_wrapper.graft_records(inner_tree, records, uid)
+            outer_wrapper.graft_records(inner_tree, records, uid, by_origin)
             self._debug_tree(f"Post-Graft Tree for Task {task_id}:", outer_wrapper.ete_tree, other_attr=['H', 'pure'])
             results[task_id] = outer_wrapper
 
@@ -1659,7 +1717,8 @@ class FlowManager:
             return SmrtTree(tree_obj=Tree(history[root_task_id]['in_tree'], format=1))
         return results[root_task_id]
 
-    def _prepare_graft_records(self, task_id: Tuple[int, int], outer_wrapper: SmrtTree, records: List[GraftRecord], first_uid_of_depth: int) -> List[GraftRecord]:
+    def _prepare_graft_records(self, task_id: Tuple[int, int], outer_wrapper: SmrtTree, records: List[GraftRecord],
+                               first_uid_of_depth: int, by_origin: bool = False) -> List[GraftRecord]:
         """
         Targets need to be corrected for some special cases (e.g., source_wgd, target_wgd, source_ils, target_ils), and also expended to previously split events.
         We can't account for WGD in the source ahead of fetching the subtrees, because of modes like 'split+model from mt' or 'mixed+model',
@@ -1707,7 +1766,8 @@ class FlowManager:
             # E.g., if y is a loc in (y.1, y.2); or ((a, y.1), y.2);
             # In both cases, we want to graft only above all y's, because if more than one y is in the tree, it's either:
             # [a.] an event in parallel [split mode], so it happened **after** the current event (in which case, we crawl up)
-            # [b.] an event from the original input or full mode [in mixed] (here, we mustn't crawl, becasue we want to expand them later)
+            # [b.] an event from the original input or full mode [in mixed] (here, we mustn't crawl: in mixed mode, the
+            #      serial copies are separate lineages of the split's input tree, see 'Expand Locations' below)
             # Thus, [a.] has to be done before expansion, because then we won't get redundant locations!
             # Because, we only crawl in [a.], we can distinguish it from [b.] by checking the p depth of y.2, hence these 2 main conditions:
             # [1.] loc.up is an old p (depth < first_uid_of_depth) [distinguish]
@@ -1752,6 +1812,15 @@ class FlowManager:
                 pure_loc = loc_node.pure
                 corrected = set()
                 potential = outer_wrapper.match(pure_loc)
+                if by_origin:
+                    # Mixed mode: the split's input is the serial MUL-tree, in which the serial copies of a
+                    # lineage (c, c|0.1, ...) are distinct species. A split task scores its event on the
+                    # copy it names only, and the other copies are left to their own split tasks (e.g. c->d
+                    # at (1,0), then c|0.1->d|0.1 at (2,0)). So a location expands only to itself and to
+                    # its copies made by deeper split events - never across serial copies, which either
+                    # adds an unscored copy or doubles one found by another task.
+                    own = SmrtTree.glue_origin(loc_node)
+                    potential = [n for n in potential if SmrtTree.glue_origin(n) == own]
                 for exp in potential:
                     corrected.add( _crawl_up(exp, exp.name) )
                 rec.expanded_targets = list(corrected)

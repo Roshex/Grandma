@@ -47,9 +47,9 @@ images live in subtree(h), in its copy, or at rho, and rho is never inside subtr
 `unit_states` computes exactly that with an O(|U|*(2c-1)^2) DP (standard engine);
 `TargetSweep._mixed_correction` computes the same thing for the sweep, where the copies
 move with the target. The unit RULE therefore affects only speed, never the answer.
-A PINNED unit gets no mixed state: pinning already places its gene-tree sisters beside
-one copy, so a split loses on the internal depths, on the duplications inside the unit
-and at its parent.
+A PINNED unit gets no mixed state - which is exact only where pinning itself is exact
+(pinning_is_exact below: two copies and dup_cost <= loss_cost). Elsewhere pinned units
+are enumerated like free ones.
 
 ======================================================================================
 2. TARGET SWEEP - every placement of a donor clade in one pass
@@ -91,7 +91,8 @@ Scope: exactly TWO copies (single-target candidates), a singly labelled bifurcat
 species tree. Multi-target candidates go through PairwiseRecon.
 
 Speed dials that never change the answer: `pin` (sister-based pinning; targets grouped
-by pinning pattern, each group swept with its free units), `gray` (incremental Gray-code
+by pinning pattern, each group swept with its free units - applied only where
+pinning_is_exact holds, i.e. dup_cost <= loss_cost for the sweep), `gray` (incremental Gray-code
 enumeration, one unit per step, walk stopping at the first dominating ancestor that
 keeps its class and image) and `batch` (assignments resolved per vectorised pass).
 gray=False rebuilds per combination and is kept as the reference oracle.
@@ -128,6 +129,27 @@ def _prod(it: Iterable[int]) -> int:
 
 # node classes
 C, B, X = 0, 1, 2                 # pure-C (graft), pure-B (backbone), mixed
+
+def pinning_is_exact(n_copies: int, dup_cost: float, loss_cost: float) -> bool:
+    """
+    Whether sister-based pinning may be applied without changing the optimum.
+
+    Pinning fixes a unit to the copy whose sister clade holds the unit's gene-tree
+    sister. That loses no optimum ONLY for candidates with exactly two copies of the
+    donor clade and duplications that cost no more than losses (proofs document,
+    Thm. 2.7). Outside that scope, splitting the unit across copies can remove
+    duplications INSIDE the unit and beat the pinned copy (Prop. 2.8): a 3-copy (Model)
+    counterexample exists at unit costs, and a 2-copy one at dup = 5 x loss. So pinned
+    units must then be enumerated like free ones. The pinning pattern still defines the
+    cap metric, so the set of analysed gene trees does not change - only the enumeration.
+    """
+    return n_copies == 2 and dup_cost <= loss_cost
+
+def unpinned_groups(gd: GroupData) -> GroupData:
+    """The same units with every pinned (fixed) unit made free (ambiguous)."""
+    if not gd.fixed_groups:
+        return gd
+    return GroupData(list(gd.ambiguous_groups) + [list(grp) for grp, _ in gd.fixed_groups], [])
 
 # --------------------------------------------------------------------------
 # Grouping
@@ -820,10 +842,9 @@ class TargetSweep:
               unit a third state, "mixed", carried as a canonical split plus a per-target
               correction (_mixed_correction). Exact, at (3/2)^(#free multi-leaf units)
               the work - the same factor grouping.unit_states costs the standard engine.
-              A PINNED unit gets no mixed state: pinning already places the unit's
-              gene-tree sisters beside one copy, so a split loses on the internal depths,
-              on the duplications inside the unit and at its parent. The standard engine
-              assumes the same for its fixed groups.
+              A PINNED unit gets no mixed state. That is exact only where pinning is
+              (pinning_is_exact: here dup_cost <= loss_cost, the sweep having two
+              copies); otherwise pinning is switched off below and every unit is free.
           exact=False           reproduces GRAMPA's collapsing: constant states only.
               rule=ENGINE       see compute_units for the three options. The default
                                 rule reproduces the predecessor's grouping exactly.
@@ -900,13 +921,15 @@ class TargetSweep:
                 return mixed_cache[i]
  
             # ---- pinning regions ------------------------------------------
-            # Pinning removes only assignments that are provably not the minimum, so it
-            # cannot change these scores - it only shrinks the enumeration. Targets are
-            # grouped by their pinning pattern and each group is swept with its free
-            # units. If that decomposition would cost more than one unpinned sweep, fall
-            # back: identical numbers either way.
+            # Where pinning_is_exact holds, pinning removes only assignments that are
+            # provably not the minimum, so it cannot change these scores - it only
+            # shrinks the enumeration. Targets are grouped by their pinning pattern and
+            # each group is swept with its free units. If that decomposition would cost
+            # more than one unpinned sweep, fall back: identical numbers either way.
+            # With dup_cost > loss_cost a split unit can save duplications and beat its
+            # pinned copy (proofs, Prop. 2.8), so pinning is not applied at all.
             regions = None
-            if pin:
+            if pin and pinning_is_exact(2, self.dup_cost, self.loss_cost):
                 st_map, _free = self.pin_states(gt_flat, h, units, st_flat, valid_targets)
                 by_pattern: Dict[tuple, List[int]] = {}
                 for t, pat in st_map.items():

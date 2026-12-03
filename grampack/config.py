@@ -32,7 +32,7 @@ class GranMetadata:
     github: str = "https://github.com/Roshex/Grandma"
     http: str = "TBD"
     release: str = "TBD 2026"
-    version: str = "2.6.0"
+    version: str = "2.6.1"
 
     # GRAMPA Source Metadata
     source_authors: str = "Gregg Thomas, S. Hussain Ather, Matthew Hahn"
@@ -1297,6 +1297,15 @@ class InitParser:
             raise ValueError(f"Invalid optimization level: {optim}. Must be 0-15.")
         _use_dedup, _use_gray, use_sweep, use_exact = bool(optim & 1), bool(optim & 2), bool(optim & 4), bool(optim & 8)
 
+        # --mode takes priority over --optim. build-mts exists to output every MUL-tree,
+        # and the target sweep scores candidates without building them, so the two
+        # cannot be combined: drop the sweep bit for this run.
+        if use_sweep and mode == "build-mts":
+            self.logger.log("The target sweep (--optim bit 4) skips MUL-tree building, which is all "
+                            "--mode build-mts does: running build-mts without the sweep.", 'w')
+            optim &= ~4
+            use_sweep = False
+
         # --- Build Global Context ---
         ctx = GlobalContext(
             num_processes = n_procs,
@@ -1342,7 +1351,7 @@ class InitParser:
             h1_nodes      = args.h1,
             h2_nodes      = args.h2,
             ploidies      = args.ploidy,
-            optim         = args.optim,
+            optim         = optim,
             unit_rule     = self.resolve_unit_rule(args.unit_rule, use_exact=use_exact, use_sweep=use_sweep),
             group_cap     = args.cap,
             cap_by_work   = args.cap_by_work,
