@@ -12,10 +12,10 @@ By using flattened array-based tree structures and $O(1)$ lowest-common-ancestor
 
 * **Fast reconciliation:** a re-engineered core using range-minimum queries, Euler tours and integer sparse tables avoids the overhead of regex, string parsing and naive tree traversals. ETE3 is used for topological operations, through dedicated wrappers that bypass its traversal bottlenecks.
 * **Iterative discovery modes:** where GRAMPA infers a single event, GRANDMA iteratively discovers several nested or independent events with its serial, split or mixed search.
-* **Branching search with lookahead:** [UNDER DEVELOPMENT] optionally explore several MUL-trees at each depth instead of greedily keeping the best one (`-n`, `-l`, `-b`), with lookahead to keep the number of search branches bounded.
+* **Branching search with lookahead:** optionally explore several MUL-trees at each depth instead of greedily keeping the best one (`-n`, `-l`, `-b`), with lookahead to keep the number of search branches bounded.
 * **Advanced MUL-tree generation:** MUL-trees with several additional clade copies (not just one), built recursively from MUL-trees that already carry events. Redundant, topologically identical MUL-trees are not generated (by default), which reduces the search space.
 * **Exact re-scoring:** split and mixed searches can re-rank their best universes by the exact parsimony score of the final MUL-tree (`--rescore K`).
-* **Tunable parsimony scoring:** [UNDER DEVELOPMENT] duplication and loss weights (`-w`), and options to weigh ('q'/'quota') the effect of each gene tree, or node in it, by its support values.
+* **Tunable parsimony scoring:** duplication and loss weights (`-w`), and options to weigh ('q'/'quota') the effect of each gene tree, or node in it, by its support values.
 * **Biologically constrained:** a ploidy file (`-x`) bounds the number of genome copies per species, pruning the search space and preventing impossible reticulations.
 * **Scalability:** GRANDMA handles large genomic datasets natively and needs little to no gene-tree culling ('cap' step).
 * **MUL-tree and network input:** a species tree given as a MUL-tree, or as a network in extended Newick (e.g. `((A,(B)#H1),((C,#H1),D));`), has its events recovered first (the best-scoring order of grafts is kept); the search can then go on from it in any mode, or `-m st-only` just scores it.
