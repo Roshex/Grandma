@@ -396,6 +396,7 @@ def run_job(job: dict, man_root: str, procs: Optional[int] = None) -> dict:
                 rss_mb = usage.ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
             else:
                 rc = proc.wait()
+                rss_mb = _win_peak_rss_mb(proc)
         except KeyboardInterrupt:                             # Ctrl-C, or SIGTERM in a SLURM task
             kill("killed")
             rc = proc.wait()
@@ -491,6 +492,58 @@ def live_slurm_arrays() -> Optional[set]:
     return _SLURM_LIVE["ids"]
 
 
+def _win_peak_rss_mb(proc: subprocess.Popen) -> Optional[float]:
+    """Child process peak working set in MB on Windows via GetProcessMemoryInfo (stdlib ctypes)."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class _PMC(ctypes.Structure):
+            _fields_ = [
+                ("cb", wt.DWORD), ("PageFaultCount", wt.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        handle = getattr(proc, "_handle", None)
+        if not handle:
+            return None
+        pmc = _PMC()
+        pmc.cb = ctypes.sizeof(_PMC)
+        if ctypes.windll.psapi.GetProcessMemoryInfo(int(handle), ctypes.byref(pmc), pmc.cb):
+            return pmc.PeakWorkingSetSize / (1024 * 1024)
+    except Exception:
+        pass
+    return None
+
+
+def _win_pid_alive(pid: int) -> bool:
+    """Whether `pid` is still running on Windows via OpenProcess + GetExitCodeProcess."""
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            # ERROR_ACCESS_DENIED (5) means the process exists but belongs to another privilege level.
+            return ctypes.get_last_error() == 5
+        try:
+            code = wt.DWORD()
+            if k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return code.value == STILL_ACTIVE
+            return True
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return True
+
+
 def still_alive(rec: dict) -> bool:
     """Whether a 'running' or 'queued' record still has a process or a SLURM job behind it
     (True when that cannot be told)."""
@@ -509,13 +562,16 @@ def still_alive(rec: dict) -> bool:
     if array:
         live = live_slurm_arrays()
         return True if live is None else str(array) in live
-    if rec.get("pid") and rec.get("host") == socket.gethostname() and os.name == "posix":
-        try:
-            os.kill(int(rec["pid"]), 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
+    if rec.get("pid") and rec.get("host") == socket.gethostname():
+        if os.name == "posix":
+            try:
+                os.kill(int(rec["pid"]), 0)
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+        elif os.name == "nt":
+            return _win_pid_alive(int(rec["pid"]))
     return True
 
 

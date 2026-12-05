@@ -2,11 +2,11 @@ import pickle
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Dict, Tuple, Union, Optional, Set, Sequence, Iterator, Any, Callable
 
-from .config import TaskConfig
+from .config import TaskConfig, NO_CAP, AUTO_ENUM_WORK, MAP_OVERHEAD_ENUM, MAP_OVERHEAD_DP
 from .logger import GranLogger
 from .models import SmrtTree, MulTree, FlatTree, NameRegistry, ReconResult, TaskResult
 from .ops import plan_dedup
-from .parallel import WorkPool
+from .parallel import WorkPool, _USE_FORK
 
 if TYPE_CHECKING:            # annotations only - never imported at run time
     from .ops import GeneTreeManager, MulTreeManager
@@ -93,7 +93,8 @@ def _worker_recon_single(state: Dict[str, Any], mul_item: Tuple[int, FlatTree]) 
     tree and can never be shared) the caller simply passes the identity partition,
     and this loop is unchanged.
     """
-    from .core import PairwiseRecon, unpinned_groups
+    from .core import PairwiseRecon, unpinned_groups, map_order_key
+    from .ops import log2_combinations
 
     flat_gts: Dict[int, FlatTree] = state['flat_gts']
     weights: Dict[int, float] = state['weights']
@@ -105,6 +106,17 @@ def _worker_recon_single(state: Dict[str, Any], mul_item: Tuple[int, FlatTree]) 
     retmap: bool = state['retmap']
     use_gray: bool = state['use_gray']
     use_exact: bool = state['use_exact']
+    # Bit 4 (+16, use_dp) governs BOTH pairwise scoring (reconcile_dp) and winner mapping
+    # (reconcile_dp_map) symmetrically:
+    #   * use_dp=False: enumerates for both scores and maps, listing EVERY tied optimal map
+    #     in grandma-detailed.txt (legacy GRAMPA 1.4 format).
+    #   * use_dp=True, enum_work=None: forces DP for both scores and maps, reporting the
+    #     single canonical optimal map alpha* + tie count n_maps (never enumerating).
+    #   * use_dp=True, enum_work!=None (-e auto): adaptively splits on AUTO_ENUM_WORK for
+    #     both retmap=False and retmap=True; small pairs (<= 2^enum_work) use Gray-code
+    #     enumeration and reduce their tied maps to (alpha*, n_maps) so output format matches DP.
+    use_dp: bool = state.get('use_dp', False)
+    enum_work: Optional[float] = state.get('enum_work')
 
     pr = PairwiseRecon(dup_cost, loss_cost, STRICT_TARGETS)
     
@@ -144,20 +156,40 @@ def _worker_recon_single(state: Dict[str, Any], mul_item: Tuple[int, FlatTree]) 
                 f"the input tree, which is always scored over every gene tree.")
 
         target_map = pr.build_target_map(flat_mul, registry)
+        # Copies of the most-duplicated species: the enumeration's size bound (auto's routing).
+        c_max = max((len(v) for v in target_map.values()), default=2)
         # The pickled groups keep their pins (they define the cap metric, also on resume);
         # where pinning is not exact for this MUL-tree, enumerate the pinned units too.
         unpin = mul_idx in state.get('unpin', ())
 
         for g_num, gt_flat in flat_gts.items():
             gd = unpinned_groups(groups_data[g_num]) if unpin else groups_data[g_num]
-            res_score, res_maps = pr.reconcile_permutation(
-                gt_flat, flat_mul, registry, gd, target_map,
-                retmap=retmap, use_gray=use_gray, use_exact=use_exact)
+            n_maps = None
+            if enum_work is not None and use_dp:
+                free = gd.ambiguous_groups
+                small = log2_combinations(len(free), sum(1 for u in free if len(u) > 1), c_max,
+                                          use_exact) <= enum_work
+            else:
+                small = False
+            if small or not use_dp:
+                res_score, res_maps = pr.reconcile_permutation(
+                    gt_flat, flat_mul, registry, gd, target_map,
+                    retmap=retmap, use_gray=use_gray, use_exact=use_exact)
+                if retmap and use_dp:            # auto small pair: report as DP does (alpha* + count)
+                    n_maps = len(res_maps)
+                    res_maps = [min(res_maps, key=map_order_key)]
+            elif retmap:
+                res_score, alpha, n_maps = pr.reconcile_dp_map(
+                    gt_flat, flat_mul, registry, gd, target_map, use_exact=use_exact)
+                res_maps = [alpha]
+            else:
+                res_score, res_maps = pr.reconcile_dp(
+                    gt_flat, flat_mul, gd, target_map, use_exact=use_exact), None
             weight = weights.get(g_num, 1.0)
             scaled_score = res_score * weight if weight != 1.0 else res_score
             total_score += scaled_score
             if retmap:
-                gt_results[g_num] = ReconResult(scaled_score, res_maps)
+                gt_results[g_num] = ReconResult(scaled_score, res_maps, n_maps)
 
     return mul_idx, round(total_score, 3), gt_results
 
@@ -222,6 +254,8 @@ class Reconciler:
         if tcf.use_gray:  on.append("Gray-code enumeration")
         if tcf.dedup_gts: on.append("GT de-duplication (subject to threshold)")
         if tcf.use_exact: on.append("exact grouping (mixed unit states)")
+        if tcf.use_dp:    on.append("dynamic-programming pairwise scores and canonical maps" + (
+            f" (enumeration up to 2^{AUTO_ENUM_WORK:g} allele assignments)" if tcf.auto_route else ""))
         if tcf.unit_rule != 1: on.append(f"{'maximal' if tcf.unit_rule == 2 else 'strict'} grouping rule")
         if tcf.cap_by_work: on.append("capping by work")
         if on:
@@ -297,7 +331,7 @@ class Reconciler:
         return self.n_procs
 
     def _imap(self, func: Callable[[Any, Any], Any], items: List, state: Any,
-              desc: str, unit: str) -> Iterator:
+              desc: str, unit: str, min_parallel: Optional[int] = None) -> Iterator:
         """
         The single place this module dispatches work.
 
@@ -308,7 +342,7 @@ class Reconciler:
         """
         yield from self.pool.map_unordered(
             func, items, state=state, desc=desc, unit=unit,
-            disable=self.logger.disable_tqdm, min_parallel=max(2, self.n_procs // 2) + 1)
+            disable=self.logger.disable_tqdm, min_parallel=min_parallel)
 
     @staticmethod
     def _distribute_scores(sorted_scores: List[Tuple[int, int]]) -> Tuple[List[int], int, Tuple[float, float, float], str]:
@@ -396,9 +430,9 @@ class Reconciler:
         """
         Cutoff test for one candidate. 'input' compares against THIS task's input score.
         In the serial regime that is exactly the score accepted at the previous depth
-        (relabelling is score-preserving, Prop. 9a) - after any nested fixes, and on the
+        (relabelling is score-preserving, Prop. 5.1) - after any nested fixes, and on the
         gene trees this task actually kept - so each accepted event's delta is the
-        marginal improvement it adds, and the deltas telescope (Prop. 15a).
+        marginal improvement it adds, and the deltas telescope (Prop. 5.3).
         """
         ref_type, diff_func, offset = self.tcf.cutoff
 
@@ -479,6 +513,7 @@ class Reconciler:
                   input_score: Optional[float],
                   valleys: Tuple[float, float, float], method: str,
                   meta: Optional[Dict[int, Tuple[str, List]]] = None) -> TaskResult:
+        from .core import map_order_key
 
         # Canonical order of co-optimal allele maps. Which tied map comes first depends on
         # the enumeration order (Gray code vs product, unit order after de-duplication),
@@ -490,7 +525,7 @@ class Reconciler:
         for res_dict in detailed_res.values():
             for res in res_dict.values():
                 if len(res.maps) > 1:
-                    res.maps.sort(key=lambda m: tuple(sorted((g, v[0]) for g, v in m.cor.items())))
+                    res.maps.sort(key=map_order_key)
 
         # Write outputs
         self.write_detailed(detailed_res, gene_trees)
@@ -537,7 +572,9 @@ class Reconciler:
         return dict(flat_gts=unique_gts, weights=weight_of_rep,
                     dup_cost=dup_cost, loss_cost=loss_cost, registry=registry,
                     pickle_dir=str(tcf.pickle_dir), run_prefix=tcf.run_prefix,
-                    retmap=retmap, use_gray=tcf.use_gray, use_exact=tcf.use_exact)
+                    retmap=retmap, use_gray=tcf.use_gray, use_exact=tcf.use_exact,
+                    use_dp=tcf.use_dp,
+                    enum_work=AUTO_ENUM_WORK if tcf.auto_route else None)
     
     def recon_all(self, mul_trees: Dict[int, MulTree], gene_trees: Dict[int, SmrtTree],
                   registry: NameRegistry, retmap: bool = False) -> Tuple[List[Tuple[int, int]], Dict[int, Dict[int, ReconResult]]]:
@@ -594,6 +631,50 @@ class Reconciler:
         self.logger.report_step(step, f"Success: got {len(detailed_res)}/{len(mul_trees)} maps", full_update=True)
         return detailed_res
     
+    def _pairwise_high_demand(self, n_best: int, num_mts: int,
+                              gene_trees: Dict[int, SmrtTree]) -> Tuple[bool, float]:
+        """Adaptive 1-pass vs 2-pass break-even on the pairwise path.
+
+        1-pass (retmap=True for all M MTs) beats 2-pass (retmap=False for M, then
+        retmap=True for K winners) iff:
+            M * C_map < M * C_score + K * C_map  <=>  K / M > 1 - C_score / C_map.
+        Because retmap=True disables gene-tree de-duplication, C_score / C_map scales as
+        r_dedup / rho_map, where r_dedup = |G_uniq| / |G| and rho_map is the per-tree
+        mapping overhead (MAP_OVERHEAD_DP under DP, MAP_OVERHEAD_ENUM under enumeration).
+        """
+        if self.tcf.mode == 'st-only':
+            return True, 0.0
+        n_gts = len(gene_trees)
+        if n_gts > 0 and self.rep_of:
+            n_uniq = len({self.rep_of.get(g, g) for g in gene_trees})
+            r_dedup = n_uniq / n_gts
+        else:
+            r_dedup = 1.0
+        rho_map = MAP_OVERHEAD_DP if self.tcf.use_dp else MAP_OVERHEAD_ENUM
+        threshold = max(0.0, 1.0 - r_dedup / rho_map)
+        if n_best <= 0 or num_mts <= 0:
+            return False, threshold
+        return (n_best / num_mts) > threshold, threshold
+
+    @staticmethod
+    def _sweep_high_demand_auto(n_best: int, n_single: int,
+                                route_costs: Optional[Dict[str, float]]) -> Tuple[bool, float]:
+        """Exact AUTO_COST break-even inside run_sweep() for engine 'auto'.
+
+        1-pass pairwise mapping of all M_single MTs beats (hybrid sweep/heavy scoring +
+        materialising & mapping K winners) iff:
+            (1 - K / M_single) * T_pw_1pass < T_hybrid_score
+            <=> K / M_single > 1 - T_hybrid_score / T_pw_1pass.
+        """
+        if n_best <= 0 or n_single <= 0 or not route_costs:
+            return False, 1.0
+        pw_1pass = route_costs.get('pw_1pass_ms', 0.0)
+        hybrid_score = route_costs.get('hybrid_score_ms', 0.0)
+        if pw_1pass <= 0.0:
+            return False, 1.0
+        threshold = max(0.0, 1.0 - hybrid_score / pw_1pass)
+        return (n_best / n_single) > threshold, threshold
+
     def run_recon(self, mul_trees: Dict[int, MulTree], gene_trees: Dict[int, SmrtTree],
                   registry: Optional[NameRegistry]) -> TaskResult:
 
@@ -605,15 +686,16 @@ class Reconciler:
         n_best = self._resolve_n_best(num_mts)
         input_idx = 0 if 0 in mul_trees else None
 
-        # Only one recon of the ST, or High Map Demand Threshold: 10%
-        high_demand = False
-        if self.tcf.mode == 'st-only' or n_best > num_mts * 0.1: high_demand = True
+        # Adaptive high-map-demand threshold: f* = 1 - r_dedup / rho_map
+        high_demand, hd_thresh = self._pairwise_high_demand(n_best, num_mts, gene_trees)
 
         # Run reconciliation
         try:
             if high_demand:
                 if n_best > 0:
-                    self.logger.log(f"High map demand detected ({n_best}/{num_mts}). Generating maps directly during scoring.", 'i')
+                    self.logger.log(
+                        f"High map demand detected ({n_best}/{num_mts} > {hd_thresh:.1%}). "
+                        f"Generating maps directly during scoring.", 'i')
                 sorted_scores, detailed_res = self.recon_all(mul_trees, gene_trees, registry, retmap=True)
             else:
                 sorted_scores, _ = self.recon_all(mul_trees, gene_trees, registry, retmap=False)
@@ -689,8 +771,16 @@ class Reconciler:
     def _dispatch_sweep(self, donors: List[Tuple[str, int]], state: Dict[str, Any],
                         desc: str = "# Sweeping  ") -> Dict[str, Tuple]:
         """Run _worker_sweep_single over `donors` - one per donor clade."""
+        # Under spawn (Windows), starting a fresh worker pool costs ~1.5s per worker.
+        # Only skip spawning when no pool is live yet AND total (donor x distinct GT)
+        # work is small enough that in-process execution finishes well before spawn pays off.
+        min_par: Optional[int] = None
+        if (not _USE_FORK and self.pool._pool is None
+                and len(donors) * len(state.get('flat_gts', ())) < 6000):
+            min_par = len(donors) + 1
         out: Dict[str, Tuple] = {}
-        for h1_name, vt, totals in self._imap(_worker_sweep_single, donors, state, desc, "h1"):
+        for h1_name, vt, totals in self._imap(_worker_sweep_single, donors, state, desc, "h1",
+                                              min_parallel=min_par):
             out[h1_name] = (vt, totals)
         return out
 
@@ -749,8 +839,13 @@ class Reconciler:
 
         self.logger.report_step(step, f"Success: {len(donors)} donor clades")
 
-        # ---------------- 2. gene trees, cap ---------------
-        gene_mgr.filter_by_sweep_cap(gene_trees, st_flat, clade_ids, h_id, valid_t, registry)
+        # ---------------- 2. gene trees: single-target sweep cap --------------------------
+        if self.tcf.group_cap < NO_CAP:
+            gene_mgr.filter_by_sweep_cap(gene_trees, st_flat, clade_ids, h_id, valid_t, registry)
+        elif not multi:
+            # When eager multi-target MTs exist, gene_mgr.cull() below writes the filtered
+            # trees file once after multi-MT culling (avoiding a redundant write & log line).
+            gene_mgr.write_filtered_trees(gene_trees, {}, max(gene_trees) + 1 if gene_trees else 0)
         if not gene_trees:
             return None
 
@@ -761,49 +856,107 @@ class Reconciler:
         if len(mul_trees) > 1:
             if not gene_mgr.cull(mul_trees, gene_trees, registry):
                 return None                       # check-nums mode
+            if not gene_trees:
+                return None
             # cull owns the de-duplication decision (threshold + serial latch). Adopting
             # it here so the eager half and the swept half share ONE decision and one
             # signature pass, exactly as the standard pipeline does via main.
             self.rep_of = gene_mgr.rep_of
             eager_scores, _ = self.recon_all(mul_trees, gene_trees, registry, retmap=False)
 
+        # Engine auto: route AFTER cull() so heavy/light never retain gene trees that
+        # multi-target culling removed (keeping single-target and eager scores on the
+        # exact same gene-tree set). Both engines are exact, so a candidate's score is
+        # the sum of the two parts (proofs, Props. 3.3 and 4.3).
+        heavy: Dict[int, SmrtTree] = {}
+        if self.tcf.auto_route:
+            heavy_ids = gene_mgr.route_by_sweep_work(gene_trees, st_flat, clade_ids, h_id, valid_t, registry,
+                                                     n_mts=len(single))
+            heavy = {g: gt for g, gt in gene_trees.items() if g in heavy_ids}
+        light = {g: gt for g, gt in gene_trees.items() if g not in heavy}
+
         # De-dup must be done after the eager block, because it calls cull()
-        rep_of, unique_gts, weight_of_rep = self._dedup_views(gene_trees, label="[sweep]")
+        rep_of, unique_gts, weight_of_rep = self._dedup_views(light, label="[sweep]")
 
         # Score eager multi-MTs
         if len(mul_trees) == 1:
             from .core import PairwiseRecon
             pr = PairwiseRecon(dup_cost, loss_cost, STRICT_TARGETS)
-            # For now, only the input tree: score it directly, no pool, no pickles.
+            # For now, only the input tree: score it directly, no pool, no pickles. Over
+            # EVERY gene tree, routed to the DP or not.
+            _r, all_gts, all_weights = (self._dedup_views(gene_trees, label="[sweep]") if heavy
+                                        else (rep_of, unique_gts, weight_of_rep))
             st_score = 0.0
-            for g_idx, gt_flat in unique_gts.items():
+            for g_idx, gt_flat in all_gts.items():
                 s, _ = pr.reconcile_sl(gt_flat, st_flat, registry=registry)
-                st_score += s * weight_of_rep.get(g_idx, 1.0)
+                st_score += s * all_weights.get(g_idx, 1.0)
             eager_scores = [(0, round(st_score, 3))]
 
         all_scores: Dict[int, float] = dict(eager_scores)
+        precomputed_maps: Dict[int, Dict[int, ReconResult]] = {}
 
-        # ---------------- 4. the sweep -------------------------------------
-        step = "Sweeping candidate placements"
-        self.logger.report_step(step, "In progress...")
+        # Precise AUTO_COST high-map-demand check for engine 'auto' (catches cases below
+        # main.py's cheap 0.7 shortcut where the measured sweep/DP ratio makes 1-pass
+        # pairwise scoring + mapping faster than sweep + materialising K winners).
+        total_candidates = len(meta) + (0 if self.tcf.mode == "no-st" else 1)
+        n_best_est = self._resolve_n_best(total_candidates)
+        auto_hd, auto_hd_thresh = (
+            self._sweep_high_demand_auto(n_best_est, len(single), getattr(gene_mgr, 'last_route_costs', None))
+            if (self.tcf.auto_route and single and n_best_est > 1) else (False, 1.0)
+        )
 
-        sweep_state = dict(st_flat=st_flat, flat_gts=unique_gts, weights=weight_of_rep,
-                           dup_cost=dup_cost, loss_cost=loss_cost, valid_t=valid_t,
-                           use_exact=self.tcf.use_exact, rule=self.tcf.unit_rule, use_gray=self.tcf.use_gray)
-        results = self._dispatch_sweep(donors, sweep_state)
+        if auto_hd:
+            self.logger.log(
+                f"Engine auto: adaptive high map demand ({n_best_est}/{len(single)} > {auto_hd_thresh:.1%}); "
+                f"scoring and mapping single-target MTs in one pairwise pass.", 'i')
+            mul_mgr.build(meta, mul_trees=mul_trees, keep=single, label='auto ')
+            single_mts = {c_idx: mul_trees[c_idx] for c_idx in single if c_idx in mul_trees}
+            gene_mgr.collapse_groups(single_mts, gene_trees, registry, label='auto ')
+            single_scores, precomputed_maps = self.recon_all(single_mts, gene_trees, registry, retmap=True)
+            for c_idx, sc in single_scores:
+                all_scores[c_idx] = sc
+        else:
+            # ---------------- 4. the sweep -------------------------------------
+            step = "Sweeping candidate placements"
+            self.logger.report_step(step, "In progress...")
 
-        for h1_name, c_idxs in by_h1.items():
-            got = results.get(h1_name)
-            if got is None:
-                continue
-            vt, totals = got
-            pos = {int(t): k for k, t in enumerate(vt)}
-            for c_idx in c_idxs:
-                t_id = t_id_of.get(c_idx)
-                if t_id is not None and t_id in pos:
-                    all_scores[c_idx] = round(float(totals[pos[t_id]]), 3)
+            sweep_state = dict(st_flat=st_flat, flat_gts=unique_gts, weights=weight_of_rep,
+                               dup_cost=dup_cost, loss_cost=loss_cost, valid_t=valid_t,
+                               use_exact=self.tcf.use_exact, rule=self.tcf.unit_rule, use_gray=self.tcf.use_gray)
+            results = self._dispatch_sweep(donors, sweep_state)
 
-        self.logger.report_step(step, f"Success: scored {len(all_scores)-1} candidates", full_update=True)
+            for h1_name, c_idxs in by_h1.items():
+                got = results.get(h1_name)
+                if got is None:
+                    continue
+                vt, totals = got
+                pos = {int(t): k for k, t in enumerate(vt)}
+                for c_idx in c_idxs:
+                    t_id = t_id_of.get(c_idx)
+                    if t_id is not None and t_id in pos:
+                        all_scores[c_idx] = round(float(totals[pos[t_id]]), 3)
+
+            self.logger.report_step(step, f"Success: scored {len(all_scores)-1} candidates", full_update=True)
+
+            # ---------------- 4b. engine auto: the heavy gene trees, by the pairwise DP -------
+            if heavy:
+                swept = [c for c in single if c in all_scores]
+                heavy_mts: Dict[int, MulTree] = {}
+                mul_mgr.build(meta, mul_trees=heavy_mts, keep=swept, label='heavy ')
+                # collapse_groups takes the task's de-duplication decision (and the serial latch
+                # passed to later depths) from the gene trees it is given: here only the heavy
+                # ones. Keep the task's decision; the heavy one serves this step only.
+                kept = (self.rep_of, gene_mgr.rep_of, gene_mgr.dedup_latch_next)
+                gene_mgr.collapse_groups(heavy_mts, heavy, registry, label='heavy ')
+                self.rep_of = gene_mgr.rep_of
+                heavy_scores, _ = self.recon_all(heavy_mts, heavy, registry, retmap=False)
+                self.rep_of, gene_mgr.rep_of, gene_mgr.dedup_latch_next = kept
+                for c_idx, sc in heavy_scores:
+                    all_scores[c_idx] = round(all_scores[c_idx] + sc, 3)
+                # These group files cover the heavy gene trees only: drop them, so that the
+                # winners' groups are computed over every gene tree in step 6.
+                for c_idx in heavy_mts:
+                    (self.tcf.pickle_dir / f"{self.tcf.run_prefix}_{c_idx}_groups.pickle").unlink(missing_ok=True)
 
         if self.tcf.mode == "no-st":
             # The input tree is scored above only as part of the eager set. In no-st mode
@@ -829,13 +982,14 @@ class Reconciler:
 
         target_idxs = [i for i in target_idxs if i in mul_trees]
 
-        # Groups exist only for the eager MTs; collapse for the newly built winners.
-        # collapse_groups skips index 0 and reuses any pickle that already exists, so
-        # this neither rebuilds the eager ones nor filters gene trees a second time.
+        # Groups exist only for the eager (or auto-1pass) MTs; collapse for newly built winners.
         if target_idxs_not_built: gene_mgr.collapse_groups(
             {i: mul_trees[i] for i in target_idxs if i != 0}, gene_trees, registry, label='selected ')
 
-        detailed_res = self.recon_lowest_maps(target_idxs, mul_trees, gene_trees, registry)
+        need_maps = [i for i in target_idxs if i not in precomputed_maps]
+        if need_maps:
+            precomputed_maps.update(self.recon_lowest_maps(need_maps, mul_trees, gene_trees, registry))
+        detailed_res = {i: precomputed_maps[i] for i in target_idxs if i in precomputed_maps}
 
         return self._finalise(sorted_scores, mul_trees, gene_trees, detailed_res, passed_events,
                               scores, input_score, valleys, method, meta=meta)
@@ -915,9 +1069,11 @@ class Reconciler:
                 f.write(f"# MUL-tree {mul_idx}\n")
                 for gene_idx, res in res_dict.items():
 
-                    # Handle multiple maps if present
-                    if (maps_len := len(res.maps)) > 1:
-                        f.write(f"# GT-{gene_idx+1} to MT-{mul_idx}\t{maps_len} maps found!\n")
+                    # Handle multiple maps if present (with maps by DP, only the first in
+                    # canonical order is kept, and n_maps counts the tied ones)
+                    if (maps_len := (res.n_maps or len(res.maps))) > 1:
+                        shown = "" if res.n_maps is None else " (the first in canonical order shown)"
+                        f.write(f"# GT-{gene_idx+1} to MT-{mul_idx}\t{maps_len} maps found!{shown}\n")
                         
                     gt_obj = gene_trees[gene_idx]
                     score_str = self.score_to_str(res.score)

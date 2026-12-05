@@ -26,7 +26,7 @@ classifiers = [
   "Operating System :: OS Independent",
 ]
 dependencies = [
-  "multree>=1.0.0",                     # reticulate trees and their comparison measures
+  "multree>=1.0.1",                     # reticulate trees and their comparison measures
   "ete3>=3.1.2",
   "six",                                   # ete3 imports six and cgi without declaring them;
   "legacy-cgi; python_version >= '3.13'",  # cgi left the standard library in Python 3.13
@@ -41,7 +41,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # mu-distance between networks (scripts/runner.py report); phylonetwork does not build on Python >= 3.12
-mu = ["multree[mu]>=1.0.0"]
+mu = ["multree[mu]>=1.0.1"]
 test = ["pytest>=7"]
 
 [project.scripts]

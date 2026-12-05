@@ -466,30 +466,6 @@ class SmrtTree:
                 self.match_map.setdefault(node.pure, []).append(node)
         return list(self.match_map[name])
 
-    def make_flat(self, registry: NameRegistry, with_lca: bool = True, force: bool = False):
-        """
-        Build the FlatTree, or reuse a valid one.
-
-        with_lca=False skips the Euler tour and the O(n log n) sparse table. GENE trees
-        never need them - every LCA query in the engine is on the species/MUL-tree side
-        (`st`/`mul_flat`), while the gene tree is only traversed. Skipping it removes the
-        largest array in a FlatTree, which is also the one shipped to every worker.
-        """
-        ft = self.flat_tree
-        if (not force and ft is not None and ft.num_nodes == self._cache_token
-                and (ft.rmq_table or not with_lca)):
-            return                                        # still valid, and rich enough
-        self.flat_tree = TreeLinearizer.linearize(self, registry, with_lca=with_lca)
-        self.flat_tree._sig = self.canon_sig               # one computation serves both stages
-
-    def __getstate__(self):
-        return (self.ete_tree, self._canon, self.Q)
-    
-    def __setstate__(self, state):
-        self.ete_tree, canon, q = state
-        self.refresh()
-        self._canon, self.Q = canon, q               # refresh() clears both; restore
-
     # --------------------------------------------------------------------------
     # Caches
     # --------------------------------------------------------------------------
@@ -653,7 +629,7 @@ class SmrtTree:
     def calculate_Q(self, total_species: int) -> Tuple[float, float, float, bool]:
         """Calculates harmonic mean Q of topology occupancy (O) and resolved support (R)."""
         leaves = list(self.ete_tree.iter_leaves())
-        s = len(set(leaf.pure for leaf in leaves))
+        s = len({splitSpec(leaf.pure) for leaf in leaves})
         l = len(leaves)
         O = s / total_species if total_species > 0 else 0
         
@@ -809,13 +785,12 @@ class SmrtTree:
         if isinstance(primary, str):
             primary = self.get_node(primary)
 
-        prim_name = primary.name
-        if '|' in prim_name:
-            pure_name = prim_name.split('|')[0]
-            if not primary.is_leaf():
-                pure_name += '>'
-        else:
-            pure_name = prim_name
+        # The rule add_pure sets .pure with (stars dropped too). It agrees with the old split('|')
+        # rule wherever that one passed the check below, and no longer raises on a starred name.
+        # (Not pure_str: it adds '>' only to names ending in '>', so an internal 'clade|0.1' fails.)
+        pure_name = primary.name.replace("*", "").split('|', 1)[0]
+        if not primary.is_leaf() and not pure_name.endswith('>'):
+            pure_name += '>'
 
         if pure_name != primary.pure:
             raise ValueError(f"Primary target's pure attribute '{primary.pure}' does not match expected pure name '{pure_name}'.")
@@ -905,7 +880,7 @@ class SmrtTree:
         subtree = subtree.copy().detach()
         # Make sure the node is now a root
         # assert subtree.up is None, "Subtree copy should be a new root."
-        if str:
+        if tag:
             # Pure name should be already set due to copy!
             for n in subtree.traverse():
                 if n.is_leaf():
@@ -1142,12 +1117,132 @@ class SmrtTree:
 
         out_silt = output_dir / "final_single_label_form.tre"
         out_mult = output_dir / "final_multree.tre"
+        out_enwk = output_dir / "final_enriched_newick.tre"
         
         with open(out_silt, 'w') as f:
             f.write(self.ete_tree.write(format=8))
 
         with open(out_mult, 'w') as f:
             f.write(self.to_mult_str(internals=False))
+
+        with open(out_enwk, 'w') as f:
+            f.write(self.to_enewick())
+
+    def to_enewick(self) -> str:
+        """
+        Serialize this MUL-tree as an extended Newick (eNewick, Cardona et al. 2008)
+        network with `#H1, #H2, ...` reticulation tags using top-down HOLM clade folding
+        (Huber et al. 2006) constrained to preserve the input species tree backbone:
+
+          * Leaves without copy tags (`|` or `*`) are original input-ST backbone leaves
+            (Prop. 6.2 G1-G3). A node containing any backbone leaf (`orig_count > 0`) is
+            NEVER collapsed into a `#Hk` reference leaf; only pure-copy subtrees
+            (`orig_count == 0`) become `#Hk` references, folded onto the isomorphic
+            backbone-bearing definition `(subtree)#Hk` (or `(leaf)#Hk` for single leaves).
+          * Unfolding every `#Hk` reference recovers the exact MUL-tree (`final_multree.tre`).
+          * Deleting all `#Hk` reference leaves (and suppressing unary wrappers) recovers
+            the exact input species tree ST.
+          * When no copy tags are present (e.g. a raw untagged MUL-tree), falls back to
+            standard top-down HOLM folding.
+
+        ST-compliance is guaranteed, unlike ReticulateTree.to_enewick()
+        """
+        root = self.ete_tree
+
+        def _is_backbone(node: TreeNode) -> bool:
+            return "|" not in node.name and "*" not in node.name
+
+        has_copy_tags = any(not _is_backbone(l) for l in root.iter_leaves())
+
+        depth: Dict[TreeNode, int] = {}
+        for n in root.traverse("preorder"):
+            depth[n] = 0 if n.up is None else depth[n.up] + 1
+
+        height: Dict[TreeNode, int] = {}
+        canon: Dict[TreeNode, str] = {}
+        orig_count: Dict[TreeNode, int] = {}
+        for n in root.traverse("postorder"):
+            if n.is_leaf():
+                height[n] = 0
+                canon[n] = n.pure
+                orig_count[n] = 1 if _is_backbone(n) else 0
+            else:
+                height[n] = 1 + max(height[c] for c in n.children)
+                canon[n] = "(" + ",".join(sorted(canon[c] for c in n.children)) + ")"
+                orig_count[n] = sum(orig_count[c] for c in n.children)
+
+        by_height: Dict[int, List[TreeNode]] = defaultdict(list)
+        for n, h in height.items():
+            if n.up is not None:  # root cannot be a reticulation
+                by_height[h].append(n)
+
+        folded: Set[TreeNode] = set()
+        def_tag: Dict[TreeNode, str] = {}
+        ref_tag: Dict[TreeNode, str] = {}
+        next_id = 1
+
+        for h in sorted(by_height.keys(), reverse=True):
+            groups: Dict[str, List[TreeNode]] = defaultdict(list)
+            for n in by_height[h]:
+                if n not in folded:
+                    groups[canon[n]].append(n)
+
+            for cname in sorted(groups.keys()):
+                grp = groups[cname]
+                if len(grp) < 2:
+                    continue
+                if has_copy_tags:
+                    bb = [u for u in grp if orig_count[u] > 0]
+                    copies = [u for u in grp if orig_count[u] == 0]
+                    if not copies:
+                        continue
+                    if bb:
+                        leader = max(bb, key=lambda u: (orig_count[u], -depth[u], u.name))
+                        refs = copies
+                    else:
+                        copies.sort(key=lambda u: (depth[u], u.name))
+                        leader = copies[0]
+                        refs = copies[1:]
+                        if not refs:
+                            continue
+                else:
+                    grp.sort(key=lambda u: (depth[u], u.name))
+                    leader = grp[0]
+                    refs = grp[1:]
+
+                hid = f"#H{next_id}"
+                next_id += 1
+                def_tag[leader] = hid
+                for r in refs:
+                    ref_tag[r] = hid
+                    for desc in r.traverse():
+                        folded.add(desc)
+
+        parts: Dict[TreeNode, str] = {}
+        for n in root.traverse("postorder"):
+            if n in ref_tag:
+                parts[n] = ref_tag[n]
+            elif n.is_leaf():
+                parts[n] = f"({n.pure}){def_tag[n]}" if n in def_tag else n.pure
+            else:
+                inner = "(" + ",".join(parts[c] for c in n.children) + ")"
+                parts[n] = f"{inner}{def_tag[n]}" if n in def_tag else inner
+        return parts[root] + ";"
+
+    @staticmethod
+    def unfold_enewick(enewick_str: str) -> Tree:
+        """
+        Unfolds an extended Newick (eNewick) string into a standard MUL-tree.
+        This method is a ReticulateTree wrapper that removes reticulation tags
+        and reconstructs the original tree structure.
+        """
+        t = Tree(ReticulateTree(enewick_str).tree.write(format=9), format=1)
+        for n in list(t.traverse("postorder")):
+            if not n.is_root() and len(n.children) == 1:
+                n.delete(prevent_nondicotomic=False)
+        while not t.is_leaf() and len(t.children) == 1:
+            t = t.children[0].detach()
+        return t
 
     def to_mult_str(self, internals: bool=True) -> str:
         name_to_pure = {n.name: n.pure for n in self.ete_tree.traverse()}
@@ -1491,7 +1586,9 @@ class MulTree:
             node = tree.get_node(t)
             if node: leaf_nodes.append(node)
         if not leaf_nodes: return None
-        lca = tree.ete_tree.get_common_ancestor(leaf_nodes)
+        # ete3 gives the ROOT as the common ancestor of a single node, which made every
+        # one-species clade unfindable (no pinning for one-leaf donors; GRAMPA pins them)
+        lca = leaf_nodes[0] if len(leaf_nodes) == 1 else tree.ete_tree.get_common_ancestor(leaf_nodes)
         lca_leaves = set(lca.iter_leaf_names())
         if lca_leaves == target_leaves: return lca
         return None
@@ -1596,6 +1693,7 @@ class Map:
 class ReconResult:
     score: Union[int, float]
     maps: List[Map]
+    n_maps: Optional[int] = None    # maps by DP: the number of tied maps (only maps[0] is kept)
 
 @dataclass(slots=True, frozen=True)
 class TaskResult:

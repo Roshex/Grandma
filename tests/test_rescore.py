@@ -6,7 +6,10 @@ Checks grandma.rescore (exact scores of glued / compound MUL-trees, proofs Thm. 
   3. exact_score against an independent brute-force reconciler on random compound
      MUL-trees (1 to 3 grafts), at weights (1,1) and (2,1);
   4. that scoring the glued names directly (each copy its own species) is only an upper
-     bound - the reason the copies are star-tagged.
+     bound - the reason the copies are star-tagged;
+  5. that solving the gene trees by the DP, all of them (engines with DP scores) or those
+     above 2^AUTO_ENUM_WORK assignments (engine auto), gives the same scores, with no
+     workload ceiling.
 
 Usage: python tests/test_rescore.py [seed] [cases]      (also run by pytest, with fewer cases)
 """
@@ -22,6 +25,7 @@ from ete3 import Tree
 
 from grandma.models import SmrtTree, NameRegistry
 from grandma.ops import log2_combinations
+from grandma.config import AUTO_ENUM_WORK
 from grandma.rescore import star_tagged, exact_score
 
 
@@ -116,7 +120,8 @@ def main(seed=None, cases=None):
     check(log2_combinations(0, 0, 4, True) == 0.0, "no ambiguous unit, no enumeration")
 
     print(f"3-4. exact_score vs brute force ({cases} random compound trees)")
-    stats = {"exact_eq": 0, "exact_bad": 0, "glued_names_eq": 0, "glued_names_above": 0, "glued_names_below": 0}
+    stats = {"exact_eq": 0, "exact_bad": 0, "glued_names_eq": 0, "glued_names_above": 0, "glued_names_below": 0,
+             "dp_eq": 0, "dp_bad": 0}
     for _ in range(cases):
         mul = random_compound(rng, rng.choice([3, 4]), rng.choice([1, 2, 3]))
         species = sorted({l.name.split('|')[0] for l in mul.iter_leaves()})
@@ -132,6 +137,16 @@ def main(seed=None, cases=None):
             stats["exact_eq" if got == want else "exact_bad"] += 1
             if got != want:
                 print("    MISMATCH", mul.write(format=9), [g.write(format=9) for g in genes], got, want)
+            # 5. by the DP: every gene tree, and engine auto's split; a ceiling of 2^0 binds the
+            # enumeration only, so the DP must still score every case
+            for dp_work in (-1.0, AUTO_ENUM_WORK):
+                registry = NameRegistry()
+                gts = {i: SmrtTree(tree_obj=g.copy()) for i, g in enumerate(genes)}
+                dp, why = exact_score(SmrtTree(tree_obj=mul.copy()), gts, registry, cd, cl,
+                                      max_log2=None if dp_work > 0 else 0.0, dp_work=dp_work)
+                stats["dp_eq" if dp == want else "dp_bad"] += 1
+                if dp != want:
+                    print("    DP MISMATCH", dp_work, mul.write(format=9), [g.write(format=9) for g in genes], dp, want, why)
             # glued names scored as they are: each copy is its own species, one fixed map
             fixed = sum(_fixed_map_cost(mul, g, cd, cl) for g in genes)
             key = "eq" if fixed == want else ("above" if fixed > want else "below")
@@ -139,6 +154,8 @@ def main(seed=None, cases=None):
     print("   ", stats)
     check(stats["exact_bad"] == 0, "exact_score equals the brute-force optimum in every case")
     check(stats["glued_names_below"] == 0, "glued names never go below the optimum (upper bound)")
+    check(stats["dp_bad"] == 0, "exact_score by the DP (all gene trees, and auto's split) equals the optimum, "
+                                "with no workload ceiling")
     print("rescore checks passed")
 
 

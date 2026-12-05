@@ -29,24 +29,39 @@ backbone, and a glued universe is one fully specified MUL-tree with many events.
 COST
 ----
 One MUL-tree reconciliation per universe. A universe can duplicate many species, so the
-number of allele assignments per gene tree is measured first (universe_workload) and a
-universe above the ceiling is reported as skipped rather than scored (never treated as
-zero-improvement).
+number of allele assignments per gene tree is measured first (gene_workloads). The run's
+engine decides how each gene tree is solved (dp_work_for): engine 'auto' enumerates those
+with at most 2^AUTO_ENUM_WORK assignments and solves the rest by dynamic programming,
+which is polynomial (proofs, Prop. 3.3); any other engine with DP scores solves all of them
+by the DP; without DP scores every gene tree is enumerated. Only enumerated gene trees are
+held to the ceiling: a universe above it is reported as skipped rather than scored (never
+treated as zero-improvement). The score is the same whichever way a gene tree is solved.
 """
 
 from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ete3 import Tree
 
+from .config import AUTO_ENUM_WORK
 from .core import PairwiseRecon, compute_groups
-from .models import SmrtTree, MulTree, NameRegistry, MAXIMAL_RULE
+from .models import GroupData, SmrtTree, MulTree, NameRegistry, MAXIMAL_RULE
 
-# Allele assignments per gene tree, log2, above which a universe is not re-scored.
+# Allele assignments per enumerated gene tree, log2, above which a universe is not re-scored.
 MAX_LOG2_ASSIGNMENTS = 20.0
+
+
+def dp_work_for(tcf) -> Optional[float]:
+    """The run's engine, for exact scores: gene trees with more than 2^dp_work allele
+    assignments are solved by the DP. AUTO_ENUM_WORK under engine 'auto', every gene tree
+    (-1) under any other engine with DP scores (--optim bit 16), none (None) without them."""
+    if getattr(tcf, 'auto_route', False):
+        return AUTO_ENUM_WORK
+    return -1.0 if tcf.use_dp else None
 
 
 @dataclass
@@ -89,55 +104,66 @@ def star_tagged(tree: SmrtTree) -> Tuple[SmrtTree, List[str], int]:
     return SmrtTree(tree_obj=t), duplicated, max(seen.values()) if seen else 1
 
 
-def universe_workload(tagged: SmrtTree, duplicated: List[str], c_max: int,
-                      gene_trees: Dict[int, SmrtTree], registry: NameRegistry,
-                      rule: Any = MAXIMAL_RULE) -> float:
-    """Worst log2 number of allele assignments over the gene trees (exact unit states)."""
+def gene_workloads(tagged: SmrtTree, duplicated: List[str], c_max: int,
+                   gene_trees: Dict[int, SmrtTree], registry: NameRegistry,
+                   rule: Any = MAXIMAL_RULE) -> Dict[int, Tuple[GroupData, float]]:
+    """Each gene tree's units against the star-tagged MUL-tree, unpinned, and log2 of its
+    number of allele assignments (exact unit states)."""
     from .ops import log2_combinations
     mul = MulTree(mt=tagged, h_clade=duplicated)
-    worst = 0.0
-    for gt in gene_trees.values():
+    out: Dict[int, Tuple[GroupData, float]] = {}
+    for g, gt in gene_trees.items():
         gd = compute_groups(gt, mul, registry, set(), [], rule=rule)
-        n_amb = len(gd.ambiguous_groups)
-        n_multi = sum(1 for u in gd.ambiguous_groups if len(u) > 1)
-        worst = max(worst, log2_combinations(n_amb, n_multi, c_max, True))
-    return worst
+        amb = gd.ambiguous_groups
+        out[g] = (gd, log2_combinations(len(amb), sum(1 for u in amb if len(u) > 1), c_max, True))
+    return out
 
 
 def exact_gene_costs(tree: SmrtTree, gene_trees: Dict[int, SmrtTree], registry: NameRegistry,
                      dup_cost: float, loss_cost: float, rule: Any = MAXIMAL_RULE, use_gray: bool = True,
-                     max_log2: Optional[float] = MAX_LOG2_ASSIGNMENTS) -> Tuple[Optional[Dict[int, float]], str]:
+                     max_log2: Optional[float] = MAX_LOG2_ASSIGNMENTS,
+                     dp_work: Optional[float] = None) -> Tuple[Optional[Dict[int, float]], str]:
     """
     MP of every gene tree against the MUL-tree `tree` (unweighted; proofs Thm. 6.3).
-    Returns ({gene tree id: cost}, "") or (None, reason) when the workload ceiling is
-    exceeded. The gene trees must have been loaded with `registry`.
+    Returns ({gene tree id: cost}, "") or (None, reason) when an enumerated gene tree is
+    above the workload ceiling. Gene trees with more than 2^dp_work allele assignments
+    are solved by the DP (Prop. 3.3), the others enumerated; dp_work None enumerates all
+    (see dp_work_for). The gene trees must have been loaded with `registry`.
     """
     tagged, duplicated, c_max = star_tagged(tree)
     tagged.make_lca(registry)
     for gt in gene_trees.values():
         gt.make_flat(registry)
+    units = gene_workloads(tagged, duplicated, c_max, gene_trees, registry, rule)
+    # The DP needs a binary gene tree; any other is enumerated, under the ceiling.
+    by_dp = {g for g, (_gd, work) in units.items()
+             if dp_work is not None and work > dp_work and PairwiseRecon._dp_shape(gene_trees[g].flat_tree)}
     if max_log2 is not None:
-        work = universe_workload(tagged, duplicated, c_max, gene_trees, registry, rule)
+        work = max((w for g, (_gd, w) in units.items() if g not in by_dp), default=0.0)
         if work > max_log2:
             return None, f"2^{work:.1f} allele assignments for one gene tree (copies up to {c_max})"
 
-    mul = MulTree(mt=tagged, h_clade=duplicated)
     pr = PairwiseRecon(dup_cost, loss_cost, True)
     target_map = pr.build_target_map(tagged.flat_tree, registry)
     costs: Dict[int, float] = {}
     for g, gt in gene_trees.items():
-        gd = compute_groups(gt, mul, registry, set(), [], rule=rule)
-        costs[g], _ = pr.reconcile_permutation(gt.flat_tree, tagged.flat_tree, registry, gd, target_map,
-                                               retmap=False, use_gray=use_gray, use_exact=True)
+        gd = units[g][0]
+        if g in by_dp:
+            costs[g] = pr.reconcile_dp(gt.flat_tree, tagged.flat_tree, gd, target_map, use_exact=True)
+        else:
+            costs[g], _ = pr.reconcile_permutation(gt.flat_tree, tagged.flat_tree, registry, gd, target_map,
+                                                   retmap=False, use_gray=use_gray, use_exact=True)
     return costs, ""
 
 
 def exact_score(tree: SmrtTree, gene_trees: Dict[int, SmrtTree], registry: NameRegistry,
                 dup_cost: float, loss_cost: float, weights: Optional[Dict[int, float]] = None,
                 rule: Any = MAXIMAL_RULE, use_gray: bool = True,
-                max_log2: Optional[float] = MAX_LOG2_ASSIGNMENTS) -> Tuple[Optional[float], str]:
+                max_log2: Optional[float] = MAX_LOG2_ASSIGNMENTS,
+                dp_work: Optional[float] = None) -> Tuple[Optional[float], str]:
     """The weighted sum of exact_gene_costs: (score, "") or (None, reason)."""
-    costs, why = exact_gene_costs(tree, gene_trees, registry, dup_cost, loss_cost, rule, use_gray, max_log2)
+    costs, why = exact_gene_costs(tree, gene_trees, registry, dup_cost, loss_cost, rule, use_gray, max_log2,
+                                  dp_work)
     if costs is None:
         return None, why
     return round(sum(c * (weights or {}).get(g, 1.0) for g, c in costs.items()), 3), ""
@@ -174,10 +200,14 @@ def rescore_universes(fm, tcf, split_root: Optional[Tuple[int, int]], top_k: int
         return []
 
     # The original inputs, loaded exactly as the run loaded them (so gene-tree ids match),
-    # with a registry of their own
+    # with a registry of their own. The loader's side files (repaired trees, quotas) go to a
+    # temporary folder: the run's own copies stay as the run wrote them.
+    import tempfile
     registry = NameRegistry()
-    st = TreeLoader.spec_tree(tcf, GranLogger.dummy(), root_str=fm.ctx.root_spec)
-    gts = TreeLoader.gene_trees(tcf, GranLogger.dummy(), st, registry=registry)
+    with tempfile.TemporaryDirectory() as tmp:
+        quiet_tcf = tcf.update(output_dir=Path(tmp))
+        st = TreeLoader.spec_tree(quiet_tcf, GranLogger.dummy(), root_str=fm.ctx.root_spec)
+        gts = TreeLoader.gene_trees(quiet_tcf, GranLogger.dummy(), st, registry=registry)
     if gene_ids is not None:
         gts = {g: t for g, t in gts.items() if g in gene_ids}
     weights = {g: (t.Q if tcf.quota_gts == 'harmonic' else 1.0) for g, t in gts.items()}
@@ -212,7 +242,8 @@ def rescore_universes(fm, tcf, split_root: Optional[Tuple[int, int]], top_k: int
         u.tree = tree
         # The unit rule changes speed only under exact states (Cor. 2.6): the coarsest is used.
         score, why = exact_score(tree, gts, registry, dup_cost, loss_cost, weights,
-                                 rule=MAXIMAL_RULE, use_gray=tcf.use_gray, max_log2=max_log2)
+                                 rule=MAXIMAL_RULE, use_gray=tcf.use_gray, max_log2=max_log2,
+                                 dp_work=dp_work_for(tcf))
         if score is None:
             u.skipped = why
             continue

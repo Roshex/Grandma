@@ -5,22 +5,57 @@ Handles the input parsing logic from opt_parse.py and spec_tree.py
 
 import re
 import os
-import ast
-import json
 import shutil
+import shlex
 import argparse
+import copy
 import multiprocessing
 from pathlib import Path
 from typing import Optional, Tuple, Dict, Any, Union, List
 from dataclasses import dataclass, field, replace, fields
 
 from . import __version__
-from .logger import GranLogger
-from .models import SmrtTree, HistoryType, TreeCache, ProtectedDict
+from .logger import GranLogger, split_command_line
+from .models import SmrtTree, HistoryType, TreeCache
 
 import datetime
+import sys
 
 # Replicating the dynamic default logic from the original opt_parse.py
+def is_raw_input(v: Any) -> bool:
+    """Whether an -s/-g value is Newick text rather than a path: it holds a character that
+    every Newick string has and Windows paths forbid (the loader's rule, ops._identify_path)."""
+    return isinstance(v, str) and any(c in v for c in ('(', ')', ';'))
+
+
+def is_ploidy_text(v: Any, root: Optional[Path] = None) -> bool:
+    """Whether an -x value is the ploidy list itself rather than a file: no such file exists
+    (relative paths taken from `root`, default the working directory), and every line that is
+    not blank or a '#' comment reads 'species n' with n a number."""
+    if not isinstance(v, str) or not v.strip():
+        return False
+    p = Path(v)
+    if root is not None and not p.is_absolute():
+        p = root / p
+    try:
+        if p.exists():
+            return False
+    except OSError:                      # e.g. a name too long for the file system: not a file
+        pass
+    rows = [line.split() for line in v.splitlines()]
+    rows = [r for r in rows if r and not r[0].startswith('#')]
+    if not rows:
+        return False
+    for r in rows:
+        if len(r) != 2:
+            return False
+        try:
+            float(r[1])
+        except ValueError:
+            return False
+    return True
+
+
 def get_default_outdir() -> str:
     return "grandma_out_" + datetime.datetime.now().strftime("%m-%d-%Y.%I-%M-%S")
 
@@ -67,11 +102,13 @@ class GlobalContext:
 
     # Global Flow/Algorithm Options
     orth_opt: bool = False
+    assess_backbone: bool = False
     lookahead: int = 0
     breadth_max: int = 0
     rescore_top: int = 0     # Split / Mixed: re-rank the best K universes by exact score (0: off)
     max_iter: Union[int, float] = 0
-    start_pt: int = 0
+    start_pt: int = 0                 # depth the run starts at (> 0: resumed from a saved frontier)
+    resume_from: Optional[Path] = None  # the frontier file a resumed run continues from
     mixed_switch: int = 0
     root_spec: Optional[str] = None
     # For full mode
@@ -108,7 +145,7 @@ class GlobalContext:
         """
         # Certain fields should not be allowed to be changed
         forbidden_keys = {"seed", "pickles", "maps", "plot", "norun", "nolog", "bench", "sample",
-        "orth_opt", "lookahead", "breadth_max", "max_iter", "start_pt", "mixed_switch", "nesting",
+        "orth_opt", "assess_backbone", "lookahead", "breadth_max", "max_iter", "start_pt", "resume_from", "mixed_switch", "nesting",
         "min_gt_lvs", "min_st_lvs", "root_spec", "strict_max", "allow_redun", "root_dir", "log_file", "history"}
         # Safety check to ensure we aren't inventing new fields
         valid_fields = {f.name for f in fields(self)}
@@ -159,7 +196,10 @@ class TaskConfig:
     ploidies: Optional[Union[Path, str, Dict[str, int]]] = None
     optim: int = 0
     unit_rule: int = 1 # 0=Strict, 1=Engine, 2=Maximal
-    group_cap: int = 15
+    group_cap: int = 15                    # NO_CAP: no gene tree is filtered by its unit count
+    engine: str = 'custom'                 # the --engine preset ('custom': a developer --optim)
+    auto_route: bool = False               # engine auto: per gene tree, the sweep or the DP (sweep path),
+                                           # and per gene tree and MUL-tree, enumeration or DP (pairwise)
     cap_by_work: bool = False
     quota_gts: str = "equal"
     weights: Tuple[int, int] = (1, 1) # (w_dup, w_loss)
@@ -184,8 +224,8 @@ class TaskConfig:
 
     def __post_init__(self):
         """Validate the optim bitmask right after dataclass initialization."""
-        if not isinstance(self.optim, int) or not (0 <= self.optim <= 15):
-            raise ValueError(f"Invalid optimization level: {self.optim}. Must be 0-15.")
+        if not isinstance(self.optim, int) or not (0 <= self.optim <= 31):
+            raise ValueError(f"Invalid optimization level: {self.optim}. Must be 0-31.")
 
     # --- Optimization Switches (Decoded dynamically on access) ---
 
@@ -210,6 +250,22 @@ class TaskConfig:
         return bool(self.optim & 8)
 
     @property
+    def use_dp(self) -> bool:
+        """Bit 4 (+16): pairwise reconciliation by dynamic programming over the units' states
+        instead of enumerating their combinations - for BOTH scoring (reconcile_dp) and winner
+        mapping (reconcile_dp_map).
+
+        Distinct output behaviour for detailed maps (grandma-detailed.txt):
+          * use_dp=False (enumeration): lists EVERY tied optimal map per gene tree (legacy
+            GRAMPA 1.4 format).
+          * use_dp=True (DP): reports the single canonical optimal map alpha* (least under
+            map_order_key) plus the count of tied optimal maps, avoiding exponential tie
+            enumeration on uncapped/deep inputs. Under auto_route=True (-e auto), small pairs
+            (<= 2^AUTO_ENUM_WORK) still enumerate via Gray code for speed and reduce their
+            tied maps to (alpha*, n_maps) so output format matches DP identically."""
+        return bool(self.optim & 16)
+
+    @property
     def pickle_dir(self) -> Path:
         """Dynamic property derived from the step's output dir."""
         return self.output_dir / "pkls"
@@ -226,7 +282,7 @@ class TaskConfig:
         """
         # Certain fields should not be allowed to be changed
         forbidden_keys = {'optim', 'unit_rule', 'group_cap', 'cap_by_work', "quota_gts", 'weights',
-                          'max_select', 'run_prefix', 'search_state_id'}
+                          'n_best', 'run_prefix', 'search_state_id', 'engine', 'auto_route'}
         # Safety check to ensure we aren't inventing new fields
         valid_fields = {f.name for f in fields(self)}
         for key in changes:
@@ -239,306 +295,122 @@ class TaskConfig:
 
 # --- Utility Functions ---
 
-def load_history_ng(history_file: Path) -> Dict[Tuple[Any, int], Any]:
-    """Loads and deserializes the iteration history."""
-    with open(history_file, 'r') as f:
-        # Convert string keys back to tuples. 
-        # Note: Split mode keys might be (depth, idx) or strings in future, 
-        # but ast.literal_eval handles "(0, 0)" safely.
-        return {ast.literal_eval(k): v for k, v in json.load(f).items()}
-
-def load_history(history_file: Path) -> ProtectedDict:
-    """Loads and deserializes the iteration history into a ProtectedDict."""
-    with open(history_file, 'r') as f:
-        raw_history = json.load(f)
-        
-    def _recursive_protect(d):
-        if isinstance(d, dict):
-            pt = ProtectedDict()
-            for k, v in d.items():
-                pt[k] = _recursive_protect(v)
-            return pt
-        return d
-        
-    protected_hist = ProtectedDict()
-    for k, v in raw_history.items():
-        # ast.literal_eval handles the tuple keys like "(0, 0)"
-        protected_hist[ast.literal_eval(k)] = _recursive_protect(v)
-        
-    return protected_hist
-
-def start_up_prep_2(start_point: Union[str, int], base_output_dir: Path, logger: GranLogger, mode: str = "full") -> Tuple[int, Dict, Path]:
-    """
-    Handles folder cleanup and history loading.
-    Supports both integer-based iteration folders (Full) and Depth.Index folders (Split).
-    """
-    history = ProtectedDict()
-    history_file = base_output_dir / 'history.json'
-    
-    # Check for resume
-    is_resume = False
-    if base_output_dir.exists() and history_file.exists():
-        history = load_history(history_file)
-        is_resume = True
-    elif not base_output_dir.exists():
-        logger.log(f"Creating new output directory at {base_output_dir}", 's')
-    else:
-        logger.log(f"No history file found at {history_file}. Starting from scratch.", 'i')
-
-    # Resolve start point logic
-    if mode == "split":
-        # For split mode, 'start_point' is less about a linear index and more about cleaning up partial runs.
-        # We assume auto-resume if history exists.
-        # Clean up any folder that is NOT in history? Or just trust history?
-        # A simple approach: Trust history. If user passes --start 0, we wipe everything.
-        if isinstance(start_point, int) and start_point == 0:
-             logger.log("Split mode: --start 0 implies fresh run. Wiping history.", 'i')
-             is_resume = False
-             history = ProtectedDict()
-             # shutil.rmtree(base_output_dir) # Dangerous? Better to just clear history and let overwrite handle it.
-             # Actually, we should clear folders to avoid confusion.
-             if base_output_dir.exists():
-                for item in base_output_dir.iterdir():
-                    if item.is_dir(): shutil.rmtree(item)
-                    elif item.name == "history.json": item.unlink()
-
-        return 0, history, history_file
-
-    # Full Mode Logic (Linear 0, 1, 2...)
-    i = 0
-    iter_dirs = sorted(base_output_dir.glob('*/output/'), key=lambda x: int(x.parent.name) if x.parent.name.isdigit() else -1)
-    
-    if isinstance(start_point, int):
-        if start_point < 1:
-             # Manual override to 0 means fresh start
-             logger.log("Manual start at 0. Wiping previous history.", 'i')
-             i = 0
-             keys_to_delete = list(history.keys()) # Delete all
-        else:
-            i = start_point - 1
-            if (i, 0) not in history and is_resume:
-                # If we want to start at 5, we need history for 4.
-                # If history is empty, we can't start at 5.
-                raise RuntimeError(f'Missing history entry for iteration {i}. Cannot resume at iteration {i+1}.')
-            logger.log(f"Resuming from iteration {i+1} (manually specified).", 'i')
-            # We delete everything AFTER i
-            keys_to_delete = [k for k in history if isinstance(k[0], int) and k[0] > i]
-    else:
-        # Auto-detect
-        if iter_dirs and is_resume:
-            # Find last valid entry
-            # We look for the highest folder that is present in history
-            valid_i = 0
-            for iter_dir in reversed(iter_dirs):
-                if iter_dir.parent.name.isdigit():
-                    j = int(iter_dir.parent.name)
-                    if (j, 0) in history:
-                        valid_i = j
-                        break
-            i = valid_i + 1
-            logger.log(f"Auto-detected resume point: Iteration {i+1}.", 'i')
-            keys_to_delete = [k for k in history if isinstance(k[0], int) and k[0] >= i] # Should be empty usually
-        else:
-            keys_to_delete = []
-
-    # Execute Cleanup
-    # 1. Folders
-    for item in base_output_dir.iterdir():
-        if item.is_dir() and item.name.isdigit():
-            if int(item.name) >= i and i > 0: # Don't delete 0 if we are starting at 0, overwrites happen later
-                 logger.log(f'Removing future directory: {item}', 'i')
-                 shutil.rmtree(item, ignore_errors=True)
-            elif i == 0 and item.name.isdigit():
-                 shutil.rmtree(item, ignore_errors=True)
-
-    # 2. History
-    for k in keys_to_delete:
-        del history[k]
-    
-    if keys_to_delete and history_file.exists():
-        with open(history_file, 'w') as f:
-            json.dump({str(k): v for k, v in history.items()}, f, indent=4)
-
-    return i, history, history_file
-
-def start_up_prep(start_point: Union[str, int], base_output_dir: Path, logger: GranLogger, mode: str) -> Tuple[int, Dict, Path]:
-    """
-    Handles folder cleanup and history loading before the engine starts.
-    Robustly handles both Integer folders (Full mode) and Dot-Notation folders (Split mode).
-    """
-    i = 0
-    history = ProtectedDict()
-    history_file = base_output_dir / 'history.json'
-
-    # 1. Load History if exists
-    if base_output_dir.exists():
-        if history_file.exists():
-            try:
-                history = load_history(history_file)
-                logger.log(f"Loaded existing history ({len(history)} entries).", 'i')
-            except Exception as e:
-                logger.log(f"Failed to load history file ({e}). Starting fresh.", 'w')
-                history = ProtectedDict()
-        else:
-            pass
-            #logger.log(f"No history file found at {history_file}. Starting from scratch.", 'i')
-    else:
-        logger.log(f"Previous output directory {base_output_dir} does not exist. Starting from scratch.", 'i')
-    
-    # 2. Resolve Start Point & Mode Logic
-    if mode == "split":
-        # Split mode resumes based on History content (Graph Traversal), not a linear index.
-        # We generally DO NOT delete folders in split mode unless forced, to preserve the recursion tree.
-        if start_point == 0: # Explicit restart request
-             logger.log("Split Mode: Explicit start at 0. Clearing previous history.", 'i')
-             history = ProtectedDict()
-             # We let existing folders be overwritten by the run logic
-        return 0, history, history_file
-
-    # --- Full Mode (Linear) Logic Below ---
-    
-    # Identify existing iteration folders (0, 1, 2...)
-    # Filter out non-integer folders (like 'pkls' or split folders)
-    iter_dirs = []
-    if base_output_dir.exists():
-        for d in base_output_dir.iterdir():
-            if d.is_dir() and d.name.isdigit():
-                iter_dirs.append(d)
-    iter_dirs.sort(key=lambda x: int(x.name))
-
-    # Determine 'i' (Next Iteration Index)
-    if isinstance(start_point, int):
-        if start_point < 1:
-            # Explicit restart
-            logger.log("Manual start at 0. Wiping previous history.", 'i')
-            i = 0
-        else:
-            # Resume at specific point
-            i = start_point - 1  # We read output from (start-1) to begin (start)
-            # Check if required history exists
-            if (i, 0) not in history:
-                logger.log(f"Missing history for iteration {i}. Cannot resume perfectly. Starting at {i} anyway.", 'w')
-            logger.log(f"Resuming from iteration {i+1} (manually specified).", 'i')
-    else:
-        # Auto-detect from folders + history
-        # Find the highest folder index that is ALSO in history
-        valid_i = -1
-        for folder in reversed(iter_dirs):
-            idx = int(folder.name)
-            if (idx, 0) in history:
-                valid_i = idx
-                break
-        
-        if valid_i >= 0:
-            i = valid_i + 1
-            logger.log(f"Auto-detected resume point: Iteration {i}.", 'i')
-        else:
-            i = 0
-
-    # 3. Cleanup Future Data (Full Mode Only)
-    # Delete folders >= i (The iteration we are about to run should be fresh)
-    # Exception: If we have pickles for 'i', we might want to keep them?
-    # Ops.py handles overwrite logic. Ideally we keep the folder but clear the history key.
-    
-    # Clean History Keys > i-1 (We keep history UP TO the previous completed run)
-    keys_to_delete = [k for k in history if isinstance(k[0], int) and k[0] >= i]
-    
-    # If resuming, we usually want to start 'i' fresh, so we might delete folder 'i'
-    # But to support "Resume using pickles", we must NOT delete folder 'i'.
-    # We only delete folders > i.
-    for iter_dir in iter_dirs:
-        j = int(iter_dir.name)
-        if j > i:
-            logger.log(f'Removing future directory: {iter_dir}', 'i')
-            shutil.rmtree(iter_dir, ignore_errors=True)
-
-    # Update History File
-    if keys_to_delete:
-        for k in keys_to_delete:
-            del history[k]
-        if history_file.exists():
-            logger.log(f'Pruning history entries >= {i}', 'i')
-            with open(history_file, 'w') as f:
-                json.dump({str(k): v for k, v in history.items()}, f, indent=4)
-
-    return i, history, history_file
-
-def check_loop_length_greedy(n: int, i: int, st_file: Path, history: Dict, logger: GranLogger) -> Union[int, float]:
-    """Determines the true loop length based on input and history."""
-    # If n is non-positive, run while True, otherwise run n times
-    if n <= 0:
-        #logger.log('Important: -i (--iter) is set to 0 or less, running indefinitely until no new H-nodes are found.', 'i')
-        n = float('inf')
-    if i > 0:
-        if history[(i, 0)]['gt_file'] == 'NA' and st_file.exists():
-            logger.log(f'Previous run was completed. No further iterations needed.', 'i')
-            n = -1
-    '''
-    # Check if the "previous" run actually signaled completion
-    # In history, if 'gt_file' is 'NA', it means no genes were mapped or valid, often implying end of road.
-    # Adjust logic based on how flow.py writes history.
-    if i > 0 and (i-1, 0) in history:
-        if history[(i-1, 0)].get('gt_file') == 'NA' and st_file.exists():
-            logger.log(f'\nPrevious run seems completed (No GTs passed forward). No further iterations needed.', 'i')
-            n = -1
-    '''
-
-    return n
-
-def check_loop_length(n: int, i: int, st_file: Path, history: Dict, logger: GranLogger) -> Union[int, float]:
-    """Determines the true loop length based on input and history."""
-    if n <= 0:
-        n = float('inf')
-    if i > 0:
-        last_task = (i-1, 0)
-        if last_task in history:
-            passed_any = False
-            # Iterate through the new nested state structure
-            for state_id, events in history[last_task].items():
-                for child_id, event_data in events.items():
-                    if child_id != "In" and event_data.get('passed', False):
-                        passed_any = True
-                        break
-                if passed_any: break
-            
-            if not passed_any and st_file.exists():
-                logger.log(f'Previous run was completed. No further iterations needed.', 'i')
-                n = -1
-    return n
-
-def assess_restart_compatibility(logger, ctx, tcf) -> bool:
-    """Pull the args from the log, if present.
-    Then determine if you can restart, or if the args are incompatible.
-    If no .log file, issue an error. [Log file not found. Cannot assess restart compatibility (not supported for --nolog runs).]
-    """
-
-    # use regex to get the line "# The program was called as: {args}\n"
-    log_file = logger.log_file
-    if not log_file or not log_file.exists():
-        logger.log("No log file found. Cannot assess restart compatibility (not supported for --nolog runs).", 'e')
-        return False
-    with open(log_file, 'r') as f:
-        log_content = f.read()
-    match = re.search(r"# The program was called as: (.+)", log_content)
-    if not match:
-        logger.log("No call signature found in log file. Cannot assess restart compatibility.", 'e')
-        return False
-    old_args_str = match.group(1)
-    old_ctx, old_tcf = InitParser().parser(old_args_str.split()) # unsafe as it may change the folders!
-    # move the output changing funtionality out of parser and into main?
-
-    # Compare relevant fields (those that affect the run logic and output structure)
-    pass
+# --- Engines ---
+#
+# --engine presets: (optim bits, cap applies, auto routing). Bits:
+# 1 de-duplication, 2 Gray code, 4 target sweep, 8 exact unit states, 16 DP (scores & maps).
+# Every preset but 'grampa' uses exact states, so they all give the same scores on the gene
+# trees they keep (proofs, Thm. 2.3, Props. 3.3 and 4.3); 'grampa' reproduces GRAMPA's
+# constant states AND all-tied-maps detailed output (no bit 16). Bit 16 switches pairwise
+# scoring AND winner mapping to DP (canonical alpha* + tie count, lifting the pairwise
+# enumeration ceiling).
+DEFAULT_CAP = 15
+NO_CAP = 10 ** 9           # a cap no gene tree reaches
+ENGINES: Dict[str, Tuple[int, bool, bool]] = {
+    'grampa': (1 | 2, True, False),
+    'pw': (1 | 2 | 8, True, False),
+    'sweep': (1 | 2 | 4 | 8, True, False),
+    'dp': (1 | 2 | 8 | 16, False, False),
+    'auto': (1 | 2 | 4 | 8 | 16, False, True),
+}
+# Engine auto picks, for each piece of work, the faster of two exact algorithms. Both give
+# the same score and the same canonical map, so these numbers set the speed only; they were
+# measured on the 'hard' and 'two' benchmark sets (GRANDMA 2.6.5 review, section 9).
+#   Pairwise path: one gene tree against one MUL-tree is enumerated (Gray code) when it has
+#   at most 2^AUTO_ENUM_WORK allele assignments, and solved by the DP above that.
+AUTO_ENUM_WORK = 5.0
+#   Sweep path: a gene tree is swept, or scored by the pairwise DP over every MUL-tree,
+#   whichever the cost model below (milliseconds) estimates is cheaper, summed over the
+#   donor clades. Sweep, per donor clade: SWEEP_PAIR + SWEEP_COMB x the unit-state
+#   combinations it enumerates. DP, per MUL-tree: DP_MT + DP_UNIT x units + COLLAPSE_MT.
+#   The DP part also builds every MUL-tree once (BUILD_MT each), so it is used only when
+#   the estimated saving exceeds that.
+AUTO_COST = dict(SWEEP_PAIR=0.6, SWEEP_COMB=0.012, DP_MT=0.03, DP_UNIT=0.04, COLLAPSE_MT=0.02, BUILD_MT=0.6)
+# Relative per-gene-tree overhead of mapping (retmap=True) vs scoring (retmap=False),
+# used for the adaptive high-map-demand break-even in Reconciler:
+#   f*_pairwise = 1 - r_dedup / rho_map   (where r_dedup = |G_uniq| / |G|).
+# Mapping disables de-duplication and adds Map/string construction (~1.4x under
+# enumeration) plus canonical backtracking under DP (~2.2x in reconcile_dp_map).
+MAP_OVERHEAD_ENUM = 1.4
+MAP_OVERHEAD_DP = 2.2
+# Cheap pre-gene-tree shortcut in main.py for engine 'auto': switching from TargetSweep
+# to 1-pass pairwise beats sweep+map only when (1 - K/M) * T_pw_1pass < T_sweep_all,
+# which empirically sits near 0.70-0.75 (since sweep avoids building & collapsing all
+# unselected MTs). Below 0.7, engine 'auto' stays on run_sweep() and evaluates the exact
+# AUTO_COST break-even once route_by_sweep_work() has measured T_sweep and T_pw_1pass.
+SWEEP_TO_PW_FAST_THRESHOLD = 0.7
 
 
+# --- Resuming a run ---
+#
+# An iterative run saves its frontier after every depth (FlowManager.save_checkpoint):
+# checkpoints/frontier_<d>.pkl holds everything the run needs to go on with depth d.
+# --start auto resumes from the last one (depth d is redone, whatever of it had run),
+# --start N from frontier N, complete or not, and --start 0 (or --overwrite) starts over.
+# Without --start, a folder that holds a previous run stops the program. The settings of a
+# resumed run are the original ones, read back from the first "called as" line of the log.
 
-    
+CHECKPOINT_DIR = "checkpoints"
+FINAL_FILES = ("final_multree.tre", "final_single_label_form.tre", "final_enriched_newick.tre")
+CALLED_AS = "The program was called as:"
+WORKING_DIR = "Working directory:"
+_ITER_DIR = re.compile(r"^\d+\.\d+$")
+_RUN_FILES = ("history.json", "beam_tracker.json", "best_history.json", "multiverse_evolution.png",
+              "multiverse_rankings.png", "metrics_plot.png", "final_tree.png", "pkls.tar.gz") + FINAL_FILES
 
 
+def checkpoints(out_dir: Path) -> Dict[int, Path]:
+    """The saved frontiers of the run in out_dir: depth -> file."""
+    found: Dict[int, Path] = {}
+    folder = out_dir / CHECKPOINT_DIR
+    if folder.is_dir():
+        for p in folder.iterdir():
+            m = re.fullmatch(r"frontier_(\d+)\.pkl", p.name)
+            if m and p.is_file():
+                found[int(m.group(1))] = p
+    return found
 
 
+def previous_run(out_dir: Path) -> bool:
+    """Whether out_dir holds the results or the state of an earlier run."""
+    return any((out_dir / name).exists() for name in ("history.json", "final_multree.tre", CHECKPOINT_DIR))
 
-# --- Main Parsing ---
+
+def clear_previous_run(out_dir: Path, prefix: str) -> None:
+    """Remove what an earlier run left in out_dir - GRANDMA's own files and folders only (the
+    names above, '<prefix>-*' files and the 'depth.index' task folders) - for a fresh start.
+    The log is left to the logger, which clears it or appends to it."""
+    for name in _RUN_FILES:
+        p = out_dir / name
+        if p.is_file() or p.is_symlink():
+            p.unlink()
+    for p in out_dir.glob(f"{prefix}-*"):
+        if p.is_file() or p.is_symlink():
+            p.unlink()
+    folders = [out_dir / CHECKPOINT_DIR, out_dir / "pkls"]
+    folders += [c for c in out_dir.iterdir() if _ITER_DIR.match(c.name)]
+    for p in folders:
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p)
+
+
+def original_command(log_file: Path) -> Tuple[Optional[List[str]], Optional[str]]:
+    """(arguments, working directory) of the run that started the log: its first "called as"
+    line (quoted with shlex since 2.6.5, an argument with line breaks in bash's $'...' form since
+    2.6.6 - logger.command_line; split on spaces when it holds no quotes, as older logs do) and the working directory logged just before it, if any."""
+    if not log_file.is_file():
+        return None, None
+    cwd = None
+    with open(log_file, errors="replace") as f:
+        for line in f:
+            if WORKING_DIR in line:
+                cwd = line.split(WORKING_DIR, 1)[1].strip() or None
+            elif CALLED_AS in line:
+                rest = line.split(CALLED_AS, 1)[1].strip()
+                tokens = split_command_line(rest) if ("'" in rest or '"' in rest) else rest.split()
+                return tokens[1:], cwd
+    return None, None
+
 
 class InitParser:
     def __init__(self):
@@ -577,7 +449,7 @@ class InitParser:
             help="Level of verbosity printed to the screen. 0 = none; 1 = run info; 2 = standard; "
                  "3 = debug; 4 = verbose debugging. Default = 2.")
         g_general.add_argument("--overwrite", action="store_true",
-            help="If set, overwrite existing files in the output directory. Default: exit if files exist.")
+            help="Start over in an output directory that holds a previous run (legacy; the same as --start 0).")
         g_general.add_argument("--generate", type=str, metavar="JSON_CONFIG",
             help="Path to JSON configuration file. Enters Generation Mode (ignores other flags).")
 
@@ -589,11 +461,14 @@ class InitParser:
                  "If no labels are specified, all nodes in the species tree are considered.")
         g_algo.add_argument("-h2", "--h2", type=str, nargs='+', help="As -h1, but for parental node 2 (H2).")
         g_algo.add_argument("-x", "--ploidy", type=str, default=None,
-            help="Ploidy file or string formatted as a line-separated counter of diploid subgenomes (e.g., 'A 1' = "
-                 "A is at most diploid). If provided, H1 and H2 nodes will be enforced by ploidy levels. Default: None.")
-        g_algo.add_argument("-c", "--cap", type=int, default=15,
+            help="Ploidy file, or the same text given directly (one 'species n' per line, e.g. -x 'A 1' or "
+                 "-x $'A 1\\nB 2'): a counter of diploid subgenomes ('A 1' = A is at most diploid). Text is read when "
+                 "no file of that name exists. If provided, H1 and H2 nodes will be enforced by ploidy levels. "
+                 "Default: None.")
+        g_algo.add_argument("-c", "--cap", type=int, default=None,
             help="The maximum number of groups with polyploid species a gene tree is allowed to have given a MUL-tree. "
-                 "A GT with more than --cap groups for at least one MT, will be skipped entirely. Default = 15.")
+                 "A GT with more than --cap groups for at least one MT, will be skipped entirely. Default: 15 for the "
+                 "grampa, pw and sweep engines; no cap for auto and dp, which do not need one.")
         g_algo.add_argument("-q", "--quota-gts", dest="quota_gts", type=str, choices=['equal', 'e', 'harmonic', 'h', 'per-clade', 'p'], default='equal',
             help="Method for balancing the influence of gene trees during reconciliation. "
                  "(e)qual: No balancing; all GTs contribute equally to the parsimony score [default]. "
@@ -625,10 +500,20 @@ class InitParser:
                  "reproduction of legacy-GRAMPA output, but is not recommended for general use due to increased runtime and algorithmic " 
                  "incompatibility with full/mixed modes.")
         
-        g_algo.add_argument('--optim', dest='optim', type=int, default=0,
-            help="Developer option for optimization level. Bitmask: 0 = none, 1 = dedup GTs, 2 = gray-code enumeration, 4 = target sweep, 8 = exact unit states. "
-                 "Default = 0. For example, --optim 3 enables dedup and gray-code, but not target sweep or exact unit states. "
-                 "Exact unit states (bit 8) is required for exact reproduction of GRAMPA's collapsing behavior. Note: --unit-rule maximal without exact grouping is NOT sound.")
+        g_algo.add_argument('-e', '--engine', dest='engine', type=str, default='auto',
+            choices=['auto', 'dp', 'pw', 'sweep', 'grampa'],
+            help="How MUL-trees are scored. 'auto' [default]: exact scores, no cap; each piece of work goes to the "
+                 "faster exact algorithm (target sweep, Gray-code enumeration or dynamic programming). 'dp': exact, "
+                 "pairwise dynamic programming (polynomial), no cap. 'sweep': exact, target sweep, with the cap (-c). "
+                 "'pw': exact, pairwise enumeration, with the cap. 'grampa': GRAMPA's scores (constant unit states, "
+                 "the cap). All but 'grampa' give the same scores on the gene trees they keep. Maps: 'auto' and 'dp' "
+                 "report each gene tree's canonical optimal map and the number of tied maps; the others list every "
+                 "tied map.")
+        g_algo.add_argument('--optim', dest='optim', type=int, default=None,
+            help="Developer option, replaces --engine: a bitmask of the algorithms, for testing. 1 = de-duplicate "
+                 "gene trees, 2 = Gray-code enumeration, 4 = target sweep, 8 = exact unit states (without it: "
+                 "GRAMPA's constant states), 16 = pairwise scores by dynamic programming. The cap applies and maps "
+                 "are enumerated, as in GRANDMA 2.6.4. Note: --unit-rule maximal without exact states is NOT sound.")
         g_algo.add_argument('--disable-dedup-below', dest='disable_dedup_below', type=float, default=0.05, metavar='FRAC',
             help="Duplicate fraction below which gene-tree de-duplication is disabled for "
                 "SUBSEQUENT iterations of a serial chain. The map is always used in the task "
@@ -638,8 +523,9 @@ class InitParser:
         g_algo.add_argument('-u', '--unit-rule', dest='unit_rule', default='auto', choices=['auto', 0, 'strict', 1, 'engine', 2, 'maximal'],
         help="How gene-copy clades are collapsed into mapping units. 'auto' (default) uses 'maximal' when exact grouping "
               "is enabled (--optim bit 3) and 'engine' otherwise, which is what preserves GRAMPA score parity. "
-              "'maximal' without exact grouping is NOT sound. 'strict' (0) is duplicate-freeness (transitive), "
-              "'engine' (2) is sibling-disjointedness, and 'maximal' (3) is maximally-movable.")
+              "'maximal' without exact grouping is NOT sound. 'strict' (0) is duplicate-freeness (transitive) and is "
+              "for rule comparisons in the tests only (rejected here); 'engine' (1) is sibling-disjointedness, and "
+              "'maximal' (2) is maximally-movable.")
         g_algo.add_argument('--cap-by-work', dest='cap_by_work', action='store_true',
         help="Apply --cap to log2 of the number of allele assignments under the grouping actually in use, instead "
               "of to GRAMPA's unit count ('engine' rule). With coarse units (--unit-rule maximal) this retains "
@@ -674,8 +560,12 @@ class InitParser:
                  "heuristic there), and keep the best. Default: 0 (off).")
         g_flow.add_argument('-i', '--iter', type=int, default=0,
             help="Maximun number of iterations or (~depth) event num for iterative modes; <int>, non-positive to be unlimited. Default = 0.")
-        g_flow.add_argument('--start', type=str, default='auto',
-            help="Start point when resuming a previous execution; positive <int>, or 'auto' [default] for auto-detection.")
+        g_flow.add_argument('--start', type=str, default=None,
+            help="When the output directory holds a previous run: 'auto' resumes it from its last saved "
+                 "frontier (the first incomplete depth is redone), a positive <int> N redoes it from the "
+                 "frontier of depth N (complete or not), 0 starts over (same as --overwrite). The resumed run "
+                 "uses the original settings, read from the log; differing options are reported and ignored. "
+                 "Without --start, a previous run in the output directory stops the program.")
         
         # Cutoff Mode (-c, --cutoff-mode)
         """
@@ -699,8 +589,15 @@ class InitParser:
         g_flow.add_argument("--root", type=str, default=None,
             help="Root the species tree on the specified node/leaf string or comma-separated clade.")
         g_flow.add_argument("--orthologies", action="store_true",
-            help="If set, will output an additional file containing the pairwise orthology "
-                 "relationships for each gene tree to the lowest scoring MUL-tree.")
+            help="After the run, classify every pair of gene copies of one species in each input gene tree "
+                 "against the final MUL-tree (paralog, homeolog, ohnolog; over every optimal allele map): "
+                 "writes <prefix>-orthologies.txt and <prefix>-labeled-trees.txt.")
+        g_flow.add_argument("--assess-backbone", dest="assess_backbone", action="store_true",
+            help="After the run, decompose the final MUL-tree into maximal-clade backbones and check "
+                 "whether an alternative species tree explains the same MUL-tree in fewer events or "
+                 "achieves a lower singly-labelled parsimony score than the input species tree: "
+                 "writes <prefix>-backbone-assessment.txt (and <prefix>-alt-backbone.tre if a better "
+                 "backbone is found).")
 
         # --- Output Options ---
         g_output = self.parser.add_argument_group("Output Options")
@@ -768,10 +665,10 @@ class InitParser:
         if unit_rule in (2, 'maximal') and not use_exact:
             raise ValueError("--unit-rule maximal requires exact grouping (--optim bit 3): "
                             "without the mixed unit states it under-counts the score.")
-        if unit_rule in (0, 'strict') and not (not use_exact and use_sweep):
-            raise ValueError("--unit-rule strict is incompatible with pairwise recon, and with "
-                            "exact grouping (--optim bit 3) + sweep (--optim bit 2): the strict "
-                            "rule produces many, fragmented unit states for sweep to not lock up.")
+        if unit_rule in (0, 'strict', '0'):
+            raise ValueError("--unit-rule strict exists for rule comparisons in the tests only: every run "
+                            "ends with a pairwise reconciliation of the best MUL-tree, and the pairwise "
+                            "grouping (compute_groups) has no strict rule.")
         if unit_rule in (0, 1, 2, '0', '1', '2'):
             return int(unit_rule)
         try:
@@ -908,302 +805,98 @@ class InitParser:
         if val in ['per-clade', 'p']: return 'per-clade'
         return 'equal'
 
-    def plot_and_exit(self):
-        # plot hardcoded data here for convinience of testing
+    # Options a resumed run may change: they do not affect what is computed.
+    RESUME_FREE = frozenset({'start', 'overwrite', 'procs', 'verbosity', 'debug', 'bench', 'plot', 'nolog', 'outdir'})
+    # Options that are paths: relative ones are resolved against the original working directory.
+    PATH_ARGS = ('spec_input', 'genes_input', 'ploidy')
 
-        import matplotlib.pyplot as plt
-        import numpy as np
-        import matplotlib.patches as mpatches
-        import sys
-        from matplotlib.ticker import FixedLocator
+    def resolve_start(self, args: argparse.Namespace) -> Optional[Union[str, int]]:
+        """--start as None (not given), 'auto' or an int >= 0; --overwrite is --start 0."""
+        start = args.start
+        if start is not None and start != 'auto':
+            try:
+                start = int(start)
+            except ValueError:
+                self.parser.error(f"--start must be 'auto' or a non-negative integer, not {args.start!r}")
+            if start < 0:
+                self.parser.error(f"--start must be 'auto' or a non-negative integer, not {args.start!r}")
+        if args.overwrite:
+            if start not in (None, 0):
+                self.parser.error("--overwrite (start over) contradicts --start " + str(args.start))
+            start = 0
+        return start
 
-        # --- 1. Hardcoded Data ---
-        y_label = "Elapsed time (s) [Log Scale]"
-        # --- 1. Hardcoded Data ---
-        #y_labels = ["Elapsed time (s)", "Elapsed time (h)"]
-        x_label = "Step (computing the first event)"
-        
-        datasets_for_legend = ['Kalanchoe backbone', 'Bendiksby et al. 2011', 'Díaz-Pérez et al. 2018']
-        tools_for_legend = ['Grampa', 'Grandma: base-mode']
-        
-        # Data structure: List of tuples corresponding to datasets. 
-        # Tuple: (Time_Grampa, Time_Grandma)
-        time_steps = {
-            'Build MTs': [
-                (0.4926, 0.16781),   # Dataset 1
-                (10.36343, 5.13517),   # Dataset 2
-                (1.58598, 0.41652)   # Dataset 3
-            ],
-            'Load GTs': [
-                (1.34652, 0.22395),    # Dataset 1 (Usually similar I/O)
-                (0.47741, 0.76329),    # Dataset 2
-                (0.71326, 0.69493)   # Dataset 3
-            ],
-            'Collapse & Filter GTs': [
-                (59.32991+4.95699, 0.02194+2.52801),    # Dataset 1
-                (6557.39175+61.27786, 0.21467+8.58491),   # Dataset 2
-                (382.01572+10.56089, 0.15849+4.31518)    # Dataset 3
-            ],
-            'Reconcile': [
-                (156.28378, 16.03081),  # Dataset 1 (Core algo speed similar per tree)
-                (16735.90709, 429.51364),  # Dataset 2
-                (1041.99585, 77.38802) # Dataset 3
-            ],
-        }
-        '''# Group 1: Fast / Low Magnitude
-        steps_fast = {
-            'Build MTs': [
-                (0.4926, 0.16781),   # Dataset 1
-                (10.36343, 5.13517),   # Dataset 2
-                (1.58598, 0.41652)   # Dataset 3
-            ],
-            'Load GTs': [
-                (1.34652, 0.22395),    # Dataset 1 (Usually similar I/O)
-                (0.47741, 0.76329),    # Dataset 2
-                (0.71326, 0.69493)   # Dataset 3
-            ]
-        }
-        
-        # Group 2: Slow / High Magnitude
-        steps_slow = {
-            'Collapse & Filter GTs': [
-                (59.32991+4.95699, 0.02194+2.52801),    # Dataset 1
-                (6557.39175+61.27786, 0.21467+8.58491),   # Dataset 2
-                (382.01572+10.56089, 0.15849+4.31518)    # Dataset 3
-            ],
-            'Reconcile': [
-                (156.28378, 16.03081),  # Dataset 1 (Core algo speed similar per tree)
-                (16735.90709, 429.51364),  # Dataset 2
-                (1041.99585, 77.38802) # Dataset 3
-            ]
-        }'''
+    def option_name(self, dest: str) -> str:
+        """The command-line spelling of an option (its longest flag)."""
+        for action in self.parser._actions:
+            if action.dest == dest and action.option_strings:
+                return max(action.option_strings, key=len)
+        return dest
 
-        # --- 2. Plotting Setup ---
-        step_names = list(time_steps.keys())
-        n_steps = len(step_names)
-        n_datasets = len(datasets_for_legend)
-        n_tools = len(tools_for_legend)
+    def _explicit_options(self, argv: List[str]) -> Dict[str, Any]:
+        """The options given on this command line, without the defaults."""
+        parser = copy.deepcopy(self.parser)
+        for action in parser._actions:
+            if action.dest != 'help':
+                action.default = argparse.SUPPRESS
+        return vars(parser.parse_args(argv))
 
-        # Layout calculations
-        x = np.arange(n_steps)  # Base positions for steps
-        total_width = 0.8       # Width of the entire group for one step
-        group_width = total_width / n_datasets  # Width for one dataset block
-        bar_width = group_width / n_tools       # Width for a single tool bar
-        
-        fig, ax = plt.subplots(figsize=(12, 7))
+    def resume_args(self, argv: List[str], args: argparse.Namespace, log_file: Path, out_dir: Path
+                    ) -> Tuple[Optional[argparse.Namespace], List[Tuple[str, Any, Any]]]:
+        """
+        The settings of a resumed run: the original command, read back from the log (relative
+        paths taken from the original working directory, when it was logged), with the
+        options of RESUME_FREE taken from this command. Returns them and the deviations: the
+        other options of this command whose value differs from the original - reported, and
+        not used. (None, []) when the log records no command.
+        """
+        orig_argv, orig_cwd = original_command(log_file)
+        if orig_argv is None:
+            return None, []
+        orig = self.parser.parse_args(orig_argv)
+        base = Path(orig_cwd) if orig_cwd else Path.cwd()
 
-        # Colors for Datasets
-        colors = ['#66c2a5', '#fc8d62', '#8da0cb'] # Qualitative Set2 style
-        # Hatches for Tools: Empty for Grampa, Hatched for Grandma
-        hatches = ['', '////'] 
+        def as_path(v: Any, root: Path) -> Any:
+            # A relative path is resolved against the directory the run was started from;
+            # raw Newick or ploidy text is an input, not a path, and is kept as it was given.
+            if (not isinstance(v, str) or not v or is_raw_input(v) or is_ploidy_text(v, root)
+                    or Path(v).is_absolute()):
+                return v
+            return str((root / v).resolve())
 
-        # --- 3. The Plotting Loop ---
-        for i, step in enumerate(step_names):
-            data_for_step = time_steps[step] # List of tuples
-            
-            # Center the entire group on the x tick
-            group_start_x = x[i] - (total_width / 2)
-            
-            for j in range(n_datasets):
-                # Calculate start x for this dataset block
-                dataset_x_start = group_start_x + (j * group_width)
-                
-                tool_times = data_for_step[j] # (Time_Tool1, Time_Tool2)
-                
-                for k in range(n_tools):
-                    # Calculate exact x for this bar
-                    bar_x = dataset_x_start + (k * bar_width)
-                    time_val = tool_times[k]
-                    
-                    ax.bar(bar_x, time_val, width=bar_width, 
-                           color=colors[j], edgecolor='black', linewidth=0.7,
-                           hatch=hatches[k], align='edge',
-                           label=f"{datasets_for_legend[j]}" if i==0 and k==0 else "")
+        for dest in self.PATH_ARGS:
+            setattr(orig, dest, as_path(getattr(orig, dest, None), base))
+        deviations = []
+        for dest, value in self._explicit_options(argv).items():
+            if dest in self.RESUME_FREE:
+                setattr(orig, dest, value)
+                continue
+            if dest in self.PATH_ARGS:
+                value = as_path(value, Path.cwd())
+            if getattr(orig, dest, None) != value:
+                deviations.append((dest, getattr(orig, dest, None), value))
+        orig.outdir, orig.start, orig.overwrite = str(out_dir), args.start, False
+        return orig, deviations
 
-        # --- 4. Formatting ---
-        ax.set_ylabel(y_label, fontsize=12, fontweight='bold')
-        ax.set_xlabel(x_label, fontsize=12, fontweight='bold')
-        ax.set_title("Single Event Performance: GRAMPA vs. GRANDMA", fontsize=14, pad=20)
-        
-        ax.set_xticks(x)
-        ax.set_xticklabels(step_names, fontsize=11)
-        
-        # 1. LOG SCALE
-        ax.set_yscale('log')
-        
-        # Add grid for readability
-        ax.yaxis.grid(True, linestyle='--', alpha=0.7, which='major')
-        ax.yaxis.grid(True, linestyle=':', alpha=0.4, which='minor')
-        ax.set_axisbelow(True)
-
-        # 2. SECONDARY Y-AXIS (Time Units)
-        ax2 = ax.twinx()
-        ax2.set_yscale('log')
-        ax2.set_ylim(ax.get_ylim()) # Sync limits
-        
-        # Define ticks: 1s, 1m, 1h, 6h
-        human_ticks = [1, 10, 60, 600, 3600, 21600]
-        human_labels = ['1s', '10s', '1m', '10m', '1h', '6h']
-        
-        ax2.yaxis.set_major_locator(FixedLocator(human_ticks))
-        ax2.set_yticklabels(human_labels)
-        #ax2.set_ylabel("Human Readable Time", fontsize=12, rotation=270, labelpad=15)
-        
-        # --- 5. Custom Legend Construction ---
-        # Legend 1: Colors (Datasets)
-        color_handles = [mpatches.Patch(facecolor=colors[i], edgecolor='black', label=datasets_for_legend[i]) 
-                         for i in range(n_datasets)]
-        
-        # Legend 2: Patterns (Tools)
-        # Create neutral grey patches to show the pattern
-        pattern_handles = [mpatches.Patch(facecolor='lightgrey', edgecolor='black', hatch=hatches[i], label=tools_for_legend[i]) 
-                           for i in range(n_tools)]
-
-        # Add Legends
-        first_legend = ax.legend(handles=color_handles, title="Datasets", loc='upper left', frameon=True)
-        ax.add_artist(first_legend) # Add back mainly because the next call overwrites it
-        
-        ax.legend(handles=pattern_handles, title="Tools", loc='upper left', bbox_to_anchor=(0, 0.75), frameon=True)
-
-        plt.tight_layout()
-        #plt.show()
-        out_dir = Path.cwd()
-        print(f"Saving figure to: {out_dir}")
-        plt.savefig(out_dir / "performance_comparison.png", dpi=600)
-        sys.exit()
-
-        '''# For the "All Operations" plot, we will use all steps
-        steps_fast.update(steps_slow)
-        # In slow, convert to hours for the second plot
-        for step in steps_slow:
-            steps_slow[step] = [(t[0]/3600, t[1]/3600) for t in steps_slow[step]]
-
-        step_groups = [steps_fast, steps_slow]
-        titles = ["All Operations", "Intensive Operations"]
-
-        # --- 2. Plotting Setup ---
-        # 2 Rows, 1 Column
-        fig, axes = plt.subplots(2, 1, figsize=(12, 10))
-        
-        # Colors for Datasets
-        colors = ['#66c2a5', '#fc8d62', '#8da0cb'] # Qualitative Set2 style
-        # Hatches for Tools: Empty for Grampa, Hatched for Grandma
-        hatches = ['', '////'] 
-
-        n_datasets = len(datasets_for_legend)
-        n_tools = len(tools_for_legend)
-        
-        # --- 3. The Plotting Loop ---
-        for ax_idx, ax in enumerate(axes):
-            current_steps = step_groups[ax_idx]
-            step_names = list(current_steps.keys())
-            n_steps = len(step_names)
-            
-            x = np.arange(n_steps)
-            total_width = 0.8
-            group_width = total_width / n_datasets
-            bar_width = group_width / n_tools
-
-            for i, step in enumerate(step_names):
-                data_for_step = current_steps[step] # List of tuples
-                group_start_x = x[i] - (total_width / 2)
-                
-                for j in range(n_datasets):
-                    dataset_x_start = group_start_x + (j * group_width)
-                    tool_times = data_for_step[j]
-                    
-                    for k in range(n_tools):
-                        bar_x = dataset_x_start + (k * bar_width)
-                        time_val = tool_times[k]
-                        
-                        rects = ax.bar(bar_x, time_val, width=bar_width, 
-                               color=colors[j], edgecolor='black', linewidth=0.7,
-                               hatch=hatches[k], align='edge')
-
-                        # --- ADD VALUE LABELS ---
-                        # Loop over the bars just created (usually just 1 per iteration here)
-                        for rect in rects:
-                            height = rect.get_height()
-                            if height < 11 and ax_idx == 0:
-                                continue
-                            if height < 0.3 and ax_idx == 1:
-                                continue
-                            
-                            # Formatting: If small (<100), show decimal. If large, show integer.
-                            # Also handle the unit conversion (h vs s) for display if needed.
-                            # Since we already divided by 3600 for the slow plot, the 'height' is in hours.
-                            
-                            if height < 10:
-                                label_text = f'{height:.1f}'
-                            else:
-                                label_text = f'{int(height)}'
-                            
-                            text_h = 11.05 if ax_idx == 0 else 0.306
-
-                            # Place text slightly above the bar
-                            ax.text(rect.get_x() + rect.get_width() / 2, text_h, label_text,
-                                    ha='center', va='bottom', fontsize=9, fontweight='bold',
-                                    rotation=45, clip_on=False)
-
-            # --- 4. Formatting ---
-            ax.set_ylabel(y_labels[ax_idx], fontsize=12, fontweight='bold')
-            ax.set_title(titles[ax_idx], fontsize=12, loc='left', pad=10)
-
-            if step_groups[ax_idx] == steps_fast:
-                ax.set_ylim(0, 11)
-            else:
-                ax.set_ylim(0, 0.3)
-            
-            ax.set_xticks(x)
-            ax.set_xticklabels(step_names, fontsize=11, fontweight='bold')
-            
-            # Independent scales for each plot (Linear is fine since we split by magnitude)
-            # ax.set_yscale('log') # Uncomment if log scale is still desired
-            
-            ax.yaxis.grid(True, linestyle='--', alpha=0.7)
-            ax.set_axisbelow(True)
-
-        # --- 5. Legends (Add to Top Plot) ---
-        color_handles = [mpatches.Patch(facecolor=colors[i], edgecolor='black', label=datasets_for_legend[i]) 
-                         for i in range(n_datasets)]
-        pattern_handles = [mpatches.Patch(facecolor='lightgrey', edgecolor='black', hatch=hatches[i], label=tools_for_legend[i]) 
-                           for i in range(n_tools)]
-
-        ax_top = axes[0]
-        first_legend = ax_top.legend(handles=color_handles, title="Datasets", loc='upper left', frameon=True)
-        ax_top.add_artist(first_legend)
-        ax_top.legend(handles=pattern_handles, title="Tools", loc='upper left', bbox_to_anchor=(0, 0.65), frameon=True)
-
-        axes[1].set_xlabel(x_label, fontsize=12, fontweight='bold')
-        fig.suptitle("Performance Comparison: GRAMPA vs. GRANDMA", fontsize=16, y=0.95)
-
-        plt.tight_layout(rect=[0, 0.03, 1, 0.93]) # Adjust for suptitle
-        # save the figure if needed
-        out_dir = Path.cwd()
-        print(f"Saving figure to: {out_dir}")
-        plt.savefig(out_dir / "performance_comparison.png", dpi=600)
-        sys.exit()'''
-    
     def parse(self, args_=None) -> Tuple[GlobalContext, TaskConfig]:
         """
         Parses arguments and returns strictly typed configuration objects.
         """
-        args = self.parser.parse_args(args_)
-        
-        #self.plot_and_exit()
-        
+        argv = list(sys.argv[1:]) if args_ is None else [str(a) for a in args_]
+        args = self.parser.parse_args(argv)
+
         # --- Setup Environment and Banner ---
         out_dir = args.outdir if args.outdir else get_default_outdir()
         out_dir = Path(out_dir).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
         
         log_file = out_dir / f"{args.prefix}.log"
-        self.logger = GranLogger(log_file, args.verbosity, args.debug, no_log=args.nolog)
 
-        # --- GENERATION MODE INTERCEPT ---
+        # --- GENERATION MODE INTERCEPT (its own folders: no resume logic) ---
         if args.generate:
             from .generator import DatasetGenerator
-            
+            self.logger = GranLogger(log_file, args.verbosity, args.debug, no_log=args.nolog)
+
             if not args.spec_input:
                 # We reuse the -s flag for the base species tree
                 self.logger.log("Generation mode requires a base species tree template via -s.", 'e')
@@ -1221,22 +914,41 @@ class InitParser:
                 import traceback
                 traceback.print_exc()
             
-            import sys  
             sys.exit(0)
 
-        self.logger.log_software_banner(GranMetadata())
+        # --- A previous run in the output directory: stop, resume it, or start over ---
+        start = self.resolve_start(args)
+        extant = previous_run(out_dir)
+        if extant and start is None:
+            # Logged as a warning: an error line would mark a finished run as failed.
+            msg = (f"The output directory {out_dir} holds a previous run: nothing was done. Use --start auto "
+                   f"to resume it, --start N to redo it from depth N, or --start 0 (or --overwrite) to start over.")
+            GranLogger(log_file, args.verbosity, args.debug, no_log=args.nolog, clear_log=False).log(msg, 'w')
+            print(msg, file=sys.stderr)
+            raise SystemExit(2)
+        resuming = extant and start != 0
+        if extant and start == 0:
+            clear_previous_run(out_dir, args.prefix)
+        self.logger = GranLogger(log_file, args.verbosity, args.debug, no_log=args.nolog, clear_log=not resuming)
+        if not extant and isinstance(start, int) and start > 0:
+            self.logger.log(f"--start {start}: the output directory {out_dir} holds no run to resume.", 'e')
 
-        ####
-        # Logging strategy:
-        # log the original paths in the banner only!
-        # split start run:
-        # before parsing args: log original args
-        # after parsing args: log sanitized args in tcf - when running the Task
-        ###
+        deviations: List[Tuple[str, Any, Any]] = []
+        if resuming:
+            merged, deviations = self.resume_args(argv, args, log_file, out_dir)
+            if merged is None:
+                self.logger.log(f"Cannot resume: {log_file.name} does not record the command of the original run. "
+                                f"Run with --start 0 to start over.", 'e')
+            args = merged
 
-        quota_gts = self.resolve_quota(args.quota_gts) # <--- ADDED
+        self.logger.log_software_banner(GranMetadata(), [sys.argv[0]] + argv)
+        for dest, was, now in deviations:
+            self.logger.log(f"Resuming: {self.option_name(dest)} {now!r} differs from the original run "
+                            f"({was!r}); the original setting is used.", 'w')
+
+        quota_gts = self.resolve_quota(args.quota_gts)
         
-        if quota_gts == 'per-clade': # <--- ADDED
+        if quota_gts == 'per-clade':
             raise NotImplementedError("The 'per-clade' balancing option is not yet implemented.")
 
         # --- Resolve Argument Logistics ---
@@ -1254,31 +966,41 @@ class InitParser:
 
         nesting = self.resolve_nesting(args.nesting)
 
-        # Handle folder deletion and history loading BEFORE the engine starts
-        start = args.start if args.start == 'auto' else int(args.start)
-        
-        # Prepare history/folders
-        i, history, history_file = start_up_prep(start, out_dir, self.logger, mode)
+        # Where the run starts: a saved frontier when resuming an iterative mode
+        start_pt, resume_from = 0, None
+        if resuming:
+            iterative = mode in ("full", "split", "mixed")
+            saved = checkpoints(out_dir)
+            if start == 'auto':
+                if (out_dir / "final_multree.tre").exists():
+                    self.logger.log(f"The run in {out_dir} is complete: nothing to resume (--start N redoes it "
+                                    f"from depth N, --start 0 starts over).", 'i')
+                    raise SystemExit(0)
+                start_pt = max(saved) if (iterative and saved) else 0
+            else:
+                if not iterative:
+                    self.logger.log(f"--start {start}: mode '{mode}' has no depths to resume from; use --start auto "
+                                    f"or --start 0.", 'e')
+                if start not in saved:
+                    self.logger.log(f"--start {start}: no frontier was saved for depth {start} "
+                                    f"(saved: {sorted(saved) or 'none'}).", 'e')
+                start_pt = start
+            if start_pt > 0:
+                resume_from = saved[start_pt]
+                for depth, path in saved.items():          # later depths are redone
+                    if depth > start_pt:
+                        path.unlink()
+                for name in FINAL_FILES:
+                    if (out_dir / name).exists():
+                        (out_dir / name).unlink()
+                self.logger.log(f"Resuming from the frontier of depth {start_pt} ({resume_from.name}): depth "
+                                f"{start_pt} and every later depth are redone.", 'i')
+            else:
+                self.logger.log("No complete frontier to resume from: the run starts again from the beginning.", 'i')
+                clear_previous_run(out_dir, args.prefix)
 
         if args.spec_input is None:
-            # Try loading from folder of i
-            prev_st = out_dir / str(i-1) / "spectree.tre"
-            if args.plot:
-                self.logger.log("Plotting mode detected. Program will not run any analysis.", 'i')
-                pass
-                # To be implemented: Load history and plot only
-            elif prev_st.exists():
-                args.spec_input = str(prev_st)
-                self.logger.log(f"Resuming trees input from previous run at {prev_st.parent}", 'i')
-                if args.genes_input is None:
-                    try:
-                        prev_gt = out_dir / str(i-1) / "genetrees.txt"
-                        if prev_gt.exists():
-                            args.genes_input = str(prev_gt)
-                    except Exception:
-                        pass
-            else:
-                self.logger.log("Species tree input (-s) is required for this mode.", 'e')
+            self.logger.log("Species tree input (-s) is required for this mode.", 'e')
 
         # 1. Determine CPU Count
         if args.procs > 0:
@@ -1305,10 +1027,22 @@ class InitParser:
                 except NotImplementedError:
                     n_procs = 1
 
-        optim = args.optim
-        if not isinstance(optim, int) or not (0 <= optim <= 15):
-            raise ValueError(f"Invalid optimization level: {optim}. Must be 0-15.")
-        _use_dedup, _use_gray, use_sweep, use_exact = bool(optim & 1), bool(optim & 2), bool(optim & 4), bool(optim & 8)
+        # --- The engine: a preset of the algorithm bits, or a developer --optim ---
+        if args.optim is not None:
+            optim, engine, auto_route = args.optim, 'custom', False
+            use_cap = True
+            if args.engine != 'auto':
+                self.logger.log(f"--optim {optim} replaces --engine {args.engine}.", 'w')
+        else:
+            engine = args.engine
+            optim, use_cap, auto_route = ENGINES[engine]
+        if not isinstance(optim, int) or not (0 <= optim <= 31):
+            raise ValueError(f"Invalid optimization level: {optim}. Must be 0-31.")
+        if args.cap is not None:
+            group_cap = args.cap                  # an explicit cap always applies
+        else:
+            group_cap = DEFAULT_CAP if use_cap else NO_CAP
+        use_sweep, use_exact = bool(optim & 4), bool(optim & 8)
 
         # --mode takes priority over --optim. build-mts exists to output every MUL-tree,
         # and the target sweep scores candidates without building them, so the two
@@ -1333,11 +1067,13 @@ class InitParser:
             seed          = args.seed,
             sample        = args.sample,
             orth_opt      = args.orthologies,
+            assess_backbone = args.assess_backbone,
             lookahead     = args.lookahead,
             breadth_max   = args.breadth_max,
             rescore_top   = max(0, args.rescore),
-            max_iter      = check_loop_length(args.iter, i, None, history, self.logger),
-            start_pt      = i,
+            max_iter      = float('inf') if args.iter <= 0 else args.iter,
+            start_pt      = start_pt,
+            resume_from   = resume_from,
             mixed_switch  = mixed_switch,
             root_spec     = args.root,
             nesting       = nesting,
@@ -1347,7 +1083,7 @@ class InitParser:
             allow_redun   = args.allow_redundant_mts,
             root_dir      = out_dir,
             log_file      = log_file,
-            history       = HistoryType(out_dir / "history.json", initial_data=history)
+            history       = HistoryType(out_dir / "history.json")
         )
 
         if not 0.0 <= args.disable_dedup_below <= 1.0:
@@ -1367,7 +1103,9 @@ class InitParser:
             ploidies      = args.ploidy,
             optim         = optim,
             unit_rule     = self.resolve_unit_rule(args.unit_rule, use_exact=use_exact, use_sweep=use_sweep),
-            group_cap     = args.cap,
+            group_cap     = group_cap,
+            engine        = engine,
+            auto_route    = auto_route,
             cap_by_work   = args.cap_by_work,
             quota_gts     = quota_gts,
             weights       = tuple(args.weights),

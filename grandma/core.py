@@ -130,6 +130,11 @@ def _prod(it: Iterable[int]) -> int:
 # node classes
 C, B, X = 0, 1, 2                 # pure-C (graft), pure-B (backbone), mixed
 
+def map_order_key(m: Map) -> Tuple[Tuple[str, str], ...]:
+    """The canonical order of maps: by the sorted (gene node, image) name pairs. The least
+    map under it is alpha* - what reconcile_dp_map returns and what the outputs show first."""
+    return tuple(sorted((g, v[0]) for g, v in m.cor.items()))
+
 def pinning_is_exact(n_copies: int, dup_cost: float, loss_cost: float) -> bool:
     """
     Whether sister-based pinning may be applied without changing the optimum.
@@ -402,16 +407,18 @@ def compute_units(gt_flat: FlatTree, clade_species: Set[int], rule: RULES = ENGI
         taken.update(blk)
     return units
 
-def compute_groups(gt: SmrtTree, mul_data: MulTree, registry: NameRegistry, h1_sisters: Set[str] = None,
-                    hx_sisters_list: List[Set[str]] = None, rule: RULES = ENGINE_RULE) -> GroupData:
+def group_units(gt: SmrtTree, h_clade: Sequence[str], registry: NameRegistry,
+                rule: RULES = ENGINE_RULE) -> List[Tuple[List[str], List[str]]]:
     """
-    Registry-optimized O(N) grouping over the ETE tree.
-    Uses integer IDs for Set operations (Union/IsSubset) to achieve significant speedup.
+    The target-independent half of compute_groups: every unit of `gt` for the donor clade
+    `h_clade`, as (its leaf names, the leaf names of its gene-tree sister), groups first and
+    then single leaves, in the order compute_groups pins them. It depends on the gene tree,
+    the donor clade and the rule only - not on where the copy is grafted - so the pairwise
+    collapse computes it once per donor clade and gene tree (see ops._collapse_task) and
+    pins it for every target with pin_units.
 
-    `rule` MUST match the one compute_units is given on the flat side: the two are the
-    same rule on two representations, and the sweep and the pairwise engine only agree
-    because they partition identically. See compute_units for what each rule means;
-    'maximal' is sound only with exact unit states.
+    Registry-optimized O(N) grouping over the ETE tree: integer IDs for the set
+    operations (union / subset).
     """
     _enforce_rule(rule)
     if rule == STRICT_RULE:
@@ -420,7 +427,7 @@ def compute_groups(gt: SmrtTree, mul_data: MulTree, registry: NameRegistry, h1_s
                                   "only and must not be used by the pairwise engine.")
     maximal = (rule == MAXIMAL_RULE)
 
-    h1_target_ids = {registry.get_id(name) for name in mul_data.h_clade}
+    h1_target_ids = {registry.get_id(name) for name in h_clade}
     # Cache: node -> (species_id_set, leaf_names_list, active_roots)
     # species_id_set: Set[int] - much faster than Set[str]
     groups, singles, node_info = {}, {}, {}
@@ -489,14 +496,15 @@ def compute_groups(gt: SmrtTree, mul_data: MulTree, registry: NameRegistry, h1_s
     for g_name in groups: fill_anc_leaves(g_name, groups)
     for s_name in singles: fill_anc_leaves(s_name, singles)
 
-    # --- Fixes Logic ---
+    return ([(g_leaves, anc_leaves) for g_leaves, anc_leaves in groups.values()]
+            + [([s_name], anc_leaves) for s_name, anc_leaves in singles.items()])
 
+def pin_units(units: List[Tuple[List[str], List[str]]], registry: NameRegistry,
+              h1_sisters: Optional[Set[str]], hx_sisters_list: Optional[List[Set[str]]]) -> GroupData:
+    """The target-dependent half of compute_groups: pin the units of group_units by the
+    MUL-tree's sister sets (fixed) or leave them free (ambiguous), keeping their order."""
     # List of List[int], List of (List[int], int)
     final_ambiguous, final_fixed = [], [] 
-
-    # Sister checking
-    if mul_data.h1_node and (h1_sisters is None):
-        h1_sisters, hx_sisters_list = mul_data.get_sister_clades()
 
     def check_pin(unit_nodes, anc_leaves):
         # Convert to Set for fast subset math
@@ -513,10 +521,33 @@ def compute_groups(gt: SmrtTree, mul_data: MulTree, registry: NameRegistry, h1_s
                     return
         final_ambiguous.append(registry.get_ids(unit_nodes))
 
-    for g_leaves, anc_leaves in groups.values(): check_pin(g_leaves, anc_leaves)
-    for s_name, anc_leaves in singles.items(): check_pin([s_name], anc_leaves)
+    for unit_nodes, anc_leaves in units: check_pin(unit_nodes, anc_leaves)
 
     return GroupData(final_ambiguous, final_fixed)
+
+def compute_groups(gt: SmrtTree, mul_data: MulTree, registry: NameRegistry, h1_sisters: Set[str] = None,
+                    hx_sisters_list: List[Set[str]] = None, rule: RULES = ENGINE_RULE,
+                    units: Optional[List[Tuple[List[str], List[str]]]] = None) -> GroupData:
+    """
+    The units of `gt` against one MUL-tree, pinned or free: pin_units(group_units(...)).
+    `units`, when given, must be group_units(gt, mul_data.h_clade, registry, rule) - the
+    target-independent half, which callers scoring many targets of one donor reuse.
+
+    `rule` MUST match the one compute_units is given on the flat side: the two are the
+    same rule on two representations, and the sweep and the pairwise engine only agree
+    because they partition identically. See compute_units for what each rule means;
+    'maximal' is sound only with exact unit states.
+    """
+    if units is None:
+        units = group_units(gt, mul_data.h_clade, registry, rule)
+    else:
+        _enforce_rule(rule)
+
+    # Sister checking
+    if mul_data.h1_node and (h1_sisters is None):
+        h1_sisters, hx_sisters_list = mul_data.get_sister_clades()
+
+    return pin_units(units, registry, h1_sisters, hx_sisters_list)
 
 # --------------------------------------------------------------------------
 # Common utilities for sweep and pairwise reconciliation
@@ -695,6 +726,10 @@ class TargetSweep:
         #    st.get_lca if (st is not None and getattr(st, 'rmq_table', None))
         #    else self._lca_factory())
         self._scalar_cache: Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        # Precomputed LCA-depth matrix L_S[tin[w], t] = d_S(lca_S(t, w)) for n <= 512:
+        # replaces the slow per-element np.add.at scatter in _resolve_batch with one BLAS
+        # matmul (xw @ L_S == F - c_root). Built lazily on first batch flush.
+        self._lca_depth_mat: Optional[np.ndarray] = None
 
     # ----------------------------------------------------------------------
     # PINNING REGIONS
@@ -1060,8 +1095,7 @@ class TargetSweep:
 
             else:
                 cls[u] = X
-                bs = [bimg[c] for c in (c1, c2) if cls[c] != C]
-                w = bs[0] if len(bs) == 1 else lca(bs[0], bs[1])
+                w = bimg[c2] if k1 == C else (bimg[c1] if k2 == C else lca(bimg[c1], bimg[c2]))
                 bimg[u] = w
                 xw_i.append(tin[w])
 
@@ -1087,14 +1121,18 @@ class TargetSweep:
         om_c = np.concatenate((np.zeros(1), np.cumsum(om)))
         Omega = om_c[tout_np + 1] - om_c[tin_np]
 
-        # F(t): root-path sum of c(a), c(a) itself a subtree count of the mixed w_u
+        # F(t) - c_root: identity F(t) - c(root) = sum_w xw[tin[w]] * d_S(lca_S(t, w)) = (xw @ L_S)[t]
         xw = _pre(xw_i)
-        xw_c = np.concatenate((np.zeros(1), np.cumsum(xw)))
-        c_arr = xw_c[tout_np + 1] - xw_c[tin_np]                # per node
-        c_root = c_arr[S.root]
-        diff = (np.bincount(tin_np, weights=c_arr, minlength=n + 1)
-                - np.bincount(tout_np + 1, weights=c_arr, minlength=n + 1))
-        F = np.cumsum(diff[:n + 1])[:n][tin_np]
+        L_S = self._get_lca_depth_mat()
+        if L_S is not None:
+            F_minus_root = xw @ L_S
+        else:
+            xw_c = np.concatenate((np.zeros(1), np.cumsum(xw)))
+            c_arr = xw_c[tout_np + 1] - xw_c[tin_np]                # per node
+            c_root = c_arr[S.root]
+            diff = (np.bincount(tin_np, weights=c_arr, minlength=n + 1)
+                    - np.bincount(tout_np + 1, weights=c_arr, minlength=n + 1))
+            F_minus_root = np.cumsum(diff[:n + 1])[:n][tin_np] - c_root
 
         # D_mix(t): SUB regions (difference array) + POINT marks
         if sb_lo:
@@ -1112,7 +1150,7 @@ class TargetSweep:
         base = const - 2 * (n_leaves - 1)
 
         return (w_dup * (d_pure + all_cnt + Dsub + Dpt)
-                + loss_cost * (base + m * (depth_np + 1) + Omega - (F - c_root)))
+                + loss_cost * (base + m * (depth_np + 1) + Omega - F_minus_root))
     
     # ----------------------------------------------------------------------
     # EXACT GROUPING WITHOUT GIVING UP COLLAPSING
@@ -1134,8 +1172,8 @@ class TargetSweep:
     # inside subtree(h), so the only way a node equals a child is by S-identity (classes
     # 0/0 and 1/1) or by having a rho child.
 
-    def _target_scalars(self, h: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """(A, D, R) as vectors over targets; cached per donor clade."""
+    def _target_scalars(self, h: int) -> Tuple[np.ndarray, ...]:
+        """Precomputed target-offset vectors for donor clade `h`, cached per donor."""
         cache = self._scalar_cache
         if h in cache:
             return cache[h]
@@ -1150,7 +1188,14 @@ class TargetSweep:
                 - np.bincount(tout + 1, weights=A, minlength=n + 1))
         R = np.cumsum(diff[:n + 1])[:n][tin] - 1.0     # d_S(lca_S(t, h))
         D = S.depth_np.astype(np.float64)
-        cache[h] = (A, D, R)
+        base1 = D + (1.0 - S.depth[h])
+        lc = self.loss_cost
+        # Derived vectors used directly by _mixed_correction (scaled by loss_cost once per donor)
+        lc_sum_ab = lc * (A + base1 - 2.0 * R - 2.0)   # (0,1)/(1,0) mixed merge
+        lc_min_ab = lc * (np.minimum(A, base1) - R)    # (0/1, 2) and (2, 0/1) mixed merge
+        lc_a_r = lc * (A - R)
+        lc_b1_r = lc * (base1 - R)
+        cache[h] = (lc_sum_ab, lc_min_ab, lc_a_r, lc_b1_r)
         return cache[h]
 
     def _mixed_correction(self, gt_flat: FlatTree, h: int, unit: Sequence[int],
@@ -1159,78 +1204,83 @@ class TargetSweep:
         """
         corr[t] = local_min(mixed, t) - local(canonical split, t), as a vector.
 
-        Both terms come from the same 3-state DP; only the second is evaluated along a
-        fixed class assignment. Returns None for a unit that cannot be split.
+        Algebraic collapse of the 3-state DP (exact identity, ~7x faster than 3x3 array DP):
+          * Inside any pure-backbone (k=0) or pure-graft (k=1) subtree, every node's depth
+            shares the same target offset (A(t) or D(t)+1-d(h)), which cancels on every edge.
+            Hence best[v][0] == best[v][1] is a target-independent SCALAR `pure[v]`.
+          * Transitions into mixed (m=2) simplify to 4 closed-form cases:
+              (0,1)/(1,0): p1 + p2 + lc*(dx1 + dx2 + A + base1 - 2R - 2)  [symmetric]
+              (0/1, 2):    p1 + best2[c2] + dc + lc*(dx1 + min(A, base1) - R)
+              (2, 0/1):    p2 + best2[c1] + dc + lc*(dx2 + min(A, base1) - R)
+              (2, 2):      best2[c1] + best2[c2] + dc                     [0 losses]
+        Returns None for a unit that cannot be split.
         """
         if len(unit) < 2:
             return None
         S = self.S
         cs, cf = gt_flat.children_start, gt_flat.children_flat
-        dS, dh = S.depth, S.depth[h]
-        A, D, R = self._target_scalars(h)
-        base1 = D + (1.0 - dh)
-        n = S.n
+        dS = S.depth
+        lc_sum_ab, lc_min_ab, lc_a_r, lc_b1_r = self._target_scalars(h)
         lca = self._lca
-        dup_cost, loss_cost = self.dup_cost, self.loss_cost
+        dc, lc = self.dup_cost, self.loss_cost
 
         root, order = unit_clade(gt_flat, unit)
 
-        x = {}                                        # backbone image of every clade node
-        for v in order:
-            a, b = cs[v], cs[v + 1]
-            x[v] = b_of_leaf[v] if a == b else lca(x[cf[a]], x[cf[a + 1]])
+        x: Dict[int, int] = {}
+        pure: Dict[int, float] = {}
+        best2: Dict[int, Optional[np.ndarray]] = {}
+        f_cls: Dict[int, int] = {}
+        f_val: Dict[int, Any] = {}
 
-        # Per-node image depths, computed ONCE per node as (backbone, graft, rho).
-        # The DP below reads them nine times per node, so recomputing dS[x[v]] + A
-        # inside the transition loop allocated six arrays per node for nothing.
-        # rho is target-dependent but node-independent, so every node shares R.
-        dep_of: Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-        for v in order:
-            dxv = dS[x[v]]
-            dep_of[v] = (dxv + A, base1 + dxv, R)
-
-        INF = np.full(n, np.inf)
-        best = {}                                     # v -> [3 vectors]
-        fixed = {}                                    # v -> (class, cost vector) canonical
         for v in order:
             a, b = cs[v], cs[v + 1]
             if a == b:
-                best[v] = [np.zeros(n), np.zeros(n), INF]
-                fixed[v] = (1 if v in canonical_graft else 0, np.zeros(n))
+                x[v] = b_of_leaf[v]
+                pure[v] = 0.0
+                best2[v] = None
+                f_cls[v] = 1 if v in canonical_graft else 0
+                f_val[v] = 0.0
                 continue
             c1, c2 = cf[a], cf[a + 1]
-            same = (x[v] == x[c1] or x[v] == x[c2])   # S-identity: target-independent
-            dv, d1v, d2v = dep_of[v], dep_of[c1], dep_of[c2]
-            cur = [INF.copy(), INF.copy(), INF.copy()]
-            for ka in range(3):
-                ba = best[c1][ka]
-                if not np.isfinite(ba).any():
-                    continue
-                for kb in range(3):
-                    bb = best[c2][kb]
-                    if not np.isfinite(bb).any():
-                        continue
-                    m = 0 if (ka == 0 and kb == 0) else (1 if (ka == 1 and kb == 1) else 2)
-                    dup = (1 if same else 0) if m != 2 else (1 if (ka == 2 or kb == 2) else 0)
-                    dm = dv[m]
-                    cost = (dup_cost * dup
-                            + loss_cost * ((d1v[ka] - dm - 1 + dup)
-                                           + (d2v[kb] - dm - 1 + dup)))
-                    cand = ba + bb + cost
-                    cur[m] = np.minimum(cur[m], cand)
-            best[v] = cur
+            x1, x2 = x[c1], x[c2]
+            xv = lca(x1, x2)
+            x[v] = xv
+            dx1, dx2, dxv = dS[x1], dS[x2], dS[xv]
+            same = 1 if (xv == x1 or xv == x2) else 0
+            p1, p2 = pure[c1], pure[c2]
+            pure_step = dc * same + lc * (dx1 + dx2 - 2 * dxv - 2 + 2 * same)
+            pure[v] = p1 + p2 + pure_step
 
-            ka, ca = fixed[c1]
-            kb, cb = fixed[c2]
-            m = 0 if (ka == 0 and kb == 0) else (1 if (ka == 1 and kb == 1) else 2)
-            dup = (1 if same else 0) if m != 2 else (1 if (ka == 2 or kb == 2) else 0)
-            dm = dv[m]
-            fixed[v] = (m, ca + cb + dup_cost * dup
-                        + loss_cost * ((d1v[ka] - dm - 1 + dup)
-                                       + (d2v[kb] - dm - 1 + dup)))
+            # Optimal mixed state (m = 2)
+            cur = (p1 + p2 + lc * (dx1 + dx2)) + lc_sum_ab
+            b2_1, b2_2 = best2[c1], best2[c2]
+            if b2_2 is not None:
+                np.minimum(cur, (p1 + dc + lc * dx1) + b2_2 + lc_min_ab, out=cur)
+            if b2_1 is not None:
+                np.minimum(cur, (p2 + dc + lc * dx2) + b2_1 + lc_min_ab, out=cur)
+            if b2_1 is not None and b2_2 is not None:
+                np.minimum(cur, b2_1 + b2_2 + dc, out=cur)
+            best2[v] = cur
 
-        assert fixed[root][0] == 2, "the canonical split must leave the unit root mixed"
-        return best[root][2] - fixed[root][1]
+            # Canonical split cost
+            ka, kb = f_cls[c1], f_cls[c2]
+            va, vb = f_val[c1], f_val[c2]
+            if ka == kb and ka < 2:
+                f_cls[v] = ka
+                f_val[v] = va + vb + pure_step
+            else:
+                f_cls[v] = 2
+                if ka < 2 and kb < 2:
+                    f_val[v] = (va + vb + lc * (dx1 + dx2)) + lc_sum_ab
+                elif ka == 2 and kb == 2:
+                    f_val[v] = va + vb + dc
+                elif ka == 2:
+                    f_val[v] = (vb + dc + lc * dx2) + va + (lc_a_r if kb == 0 else lc_b1_r)
+                else:
+                    f_val[v] = (va + dc + lc * dx1) + vb + (lc_a_r if ka == 0 else lc_b1_r)
+
+        assert f_cls[root] == 2, "the canonical split must leave the unit root mixed"
+        return best2[root] - f_val[root]
 
     # ----------------------------------------------------------------------
     # INCREMENTAL (GRAY-CODE) + BATCHED EVALUATION
@@ -1327,8 +1377,7 @@ class TargetSweep:
                     cls_arr[u] = B; img_arr[u] = lca(img_arr[c1], img_arr[c2])
                 else:
                     cls_arr[u] = X
-                    bs = [img_arr[c] for c in (c1, c2) if cls_arr[c] != C]
-                    img_arr[u] = bs[0] if len(bs) == 1 else lca(bs[0], bs[1])
+                    img_arr[u] = img_arr[c2] if k1 == C else (img_arr[c1] if k2 == C else lca(img_arr[c1], img_arr[c2]))
                 rec = self._node_record(cls_arr[u], img_arr[u], c1, c2,
                                         cls_arr, img_arr, d, dh, tin, tout)
             st['rec'][u] = rec
@@ -1367,8 +1416,7 @@ class TargetSweep:
                 nk = B; ni = lca(img_arr[c1], img_arr[c2])
             else:
                 nk = X
-                bs = [img_arr[c] for c in (c1, c2) if cls_arr[c] != C]
-                ni = bs[0] if len(bs) == 1 else lca(bs[0], bs[1])
+                ni = img_arr[c2] if k1 == C else (img_arr[c1] if k2 == C else lca(img_arr[c1], img_arr[c2]))
 
             old_k, old_i = cls_arr[u], img_arr[u]
             self._apply(st, recs[u], -1)
@@ -1380,6 +1428,26 @@ class TargetSweep:
             if nk == old_k and ni == old_i and i >= chain_start:
                 break                     # nothing above this node can change
 
+    def _get_lca_depth_mat(self) -> Optional[np.ndarray]:
+        """L_S[tin[w], t] = d_S(lca_S(t, w)) for n <= 512; None for very large trees."""
+        if self._lca_depth_mat is not None:
+            return self._lca_depth_mat
+        S = self.S
+        n = S.n
+        if n > 512:
+            return None
+        L = np.empty((n, n), dtype=np.float64)
+        lca = self._lca
+        d = S.depth
+        tin = S.tin
+        for w in range(n):
+            tw = tin[w]
+            row = L[tw]
+            for t in range(n):
+                row[t] = d[lca(t, w)]
+        self._lca_depth_mat = L
+        return L
+
     def _ensure_buffers(self, batch, want_corr):
         # One spare row: the Gray-code path writes the initial assignment before the
         # loop, so a full batch can be reached one write before the flush test runs.
@@ -1387,10 +1455,13 @@ class TargetSweep:
         n = self.S.n
         buf = getattr(self, '_buf', None)
         if buf is None or buf['rows'] < batch or buf['n'] != n or (want_corr and buf['corr'] is None):
+            om_c = np.empty((batch, n + 1))
+            om_c[:, 0] = 0.0
             self._buf = buf = {
                 'rows': batch, 'n': n,
                 'om': np.empty((batch, n)), 'xw': np.empty((batch, n)),
                 'ds': np.empty((batch, n + 1)), 'pt': np.empty((batch, n)),
+                'om_c': om_c,
                 'base': np.empty(batch), 'mm': np.empty(batch), 'dp': np.empty(batch),
                 'corr': np.empty((batch, n)) if want_corr else None,
             }
@@ -1427,24 +1498,31 @@ class TargetSweep:
         mm = buf['mm'][:count, None]
         dp = buf['dp'][:count, None]
 
-        zc = np.zeros((count, 1))
-        om_c = np.concatenate((zc, np.cumsum(om, axis=1)), axis=1)
+        om_c = buf['om_c'][:count]
+        np.cumsum(om, axis=1, out=om_c[:, 1:])
         Omega = om_c[:, tout + 1] - om_c[:, tin]
 
-        xw_c = np.concatenate((zc, np.cumsum(xw, axis=1)), axis=1)
-        c_arr = xw_c[:, tout + 1] - xw_c[:, tin]
-        c_root = c_arr[:, S.root][:, None]
-        diff = np.zeros((count, n + 1))
-        np.add.at(diff, (slice(None), tin), c_arr)
-        np.add.at(diff, (slice(None), tout + 1), -c_arr)
-        F = np.cumsum(diff, axis=1)[:, :n][:, tin]
+        # Identity: F(t) - c(root) = sum_w xw[tin[w]] * d_S(lca_S(t, w)) = (xw @ L_S)[t].
+        # Replaces the slow per-element np.add.at scatter with one BLAS matmul (~1.7x faster).
+        L_S = self._get_lca_depth_mat()
+        if L_S is not None:
+            F_minus_root = xw @ L_S
+        else:
+            zc = np.zeros((count, 1))
+            xw_c = np.concatenate((zc, np.cumsum(xw, axis=1)), axis=1)
+            c_arr = xw_c[:, tout + 1] - xw_c[:, tin]
+            c_root = c_arr[:, S.root][:, None]
+            diff = np.zeros((count, n + 1))
+            diff[:, tin] += c_arr
+            np.add.at(diff, (slice(None), tout + 1), -c_arr)
+            F_minus_root = np.cumsum(diff, axis=1)[:, :n][:, tin] - c_root
 
-        Dsub = np.cumsum(ds, axis=1)[:, :n][:, tin]
+        Dsub = np.cumsum(ds[:, :n], axis=1)[:, tin]
         Dpt = pt[:, tin]
 
         w_dup = self.dup_cost + 2 * self.loss_cost
         out = (w_dup * (dp + Dsub + Dpt)
-               + self.loss_cost * (base + mm * (depth + 1) + Omega - (F - c_root)))
+               + self.loss_cost * (base + mm * (depth + 1) + Omega - F_minus_root))
         if want_corr:
             out = out + buf['corr'][:count]
         return out
@@ -2155,3 +2233,332 @@ class PairwiseRecon:
             return best_score, [self._build_map(gt_flat, mul_flat, snap, registry)
                                 for snap in best_maps]
         return best_score, None
+
+    @staticmethod
+    def _dp_shape(gt_flat: FlatTree) -> Optional[Tuple[List[int], List[int]]]:
+        """(pos, size) of every node - postorder index and subtree node count, so the subtree
+        of u is post[pos[u] - size[u] + 1 : pos[u] + 1] - or None when some internal node
+        does not have exactly two children. Kept on the FlatTree: a gene tree is scored
+        against every candidate, and a FlatTree is rebuilt, never edited, on any change."""
+        shape = getattr(gt_flat, '_dp_shape', False)
+        if shape is not False:
+            return shape
+        cs, cf, post = gt_flat.children_start, gt_flat.children_flat, gt_flat.postorder
+        n = gt_flat.num_nodes
+        pos, size = [0] * n, [1] * n
+        shape = (pos, size)
+        for k, u in enumerate(post):
+            pos[u] = k
+            s, e = cs[u], cs[u + 1]
+            if s == e:
+                continue
+            if e - s != 2:
+                shape = None
+                break
+            size[u] = 1 + size[cf[s]] + size[cf[s + 1]]
+        gt_flat._dp_shape = shape
+        return shape
+
+    def _dp_setup(self, gt_flat: FlatTree, mul_flat: FlatTree, group_data: GroupData,
+                  target_map: Dict[int, List[int]], use_exact: bool) -> Optional[Dict[str, Any]]:
+        """
+        What reconcile_dp and reconcile_dp_map share: the units' states exactly as the
+        enumeration builds them (_prepare_groups), the root of each unit with two or more
+        states, and the gene tree's postorder shape. None when the DP's premises fail (a
+        node without exactly two children, or a unit that is not a whole clade).
+        """
+        ambig_groups, fixed_groups = PairwiseRecon.translate_groups_to_ids(gt_flat, group_data)
+        n = gt_flat.num_nodes
+        lca_maps, _leaves = PairwiseRecon._init_leaf_maps(gt_flat, target_map, n,
+                                                          strict_targets=self.strict_targets)
+        group_leaves, group_assign = self._prepare_groups(
+            gt_flat, target_map, ambig_groups, fixed_groups, lca_maps,
+            mul_flat=mul_flat, use_exact=use_exact)
+
+        shape = PairwiseRecon._dp_shape(gt_flat)
+        if shape is None:
+            return None
+        pos, size = shape
+        cs, post, par = gt_flat.children_start, gt_flat.postorder, gt_flat.parents
+        root = post[-1]
+
+        # The root of each unit: the clade whose leaves are exactly the unit's leaves.
+        unit_root: Dict[int, int] = {}
+        for gi, leaves in enumerate(group_leaves):
+            if len(group_assign[gi]) < 2:
+                continue                              # one state: a fixed part of the tree
+            r = leaves[0]
+            while True:
+                lo, hi = pos[r] - size[r] + 1, pos[r]
+                if all(lo <= pos[v] <= hi for v in leaves):
+                    break
+                if r == root:
+                    return None
+                r = par[r]
+            n_leaves = sum(1 for v in post[lo: hi + 1] if cs[v] == cs[v + 1])
+            if n_leaves != len(set(leaves)) or r in unit_root:
+                return None
+            unit_root[r] = gi
+        return dict(lca_maps=lca_maps, group_leaves=group_leaves, group_assign=group_assign,
+                    pos=pos, size=size, unit_root=unit_root)
+
+    def reconcile_dp(self, gt_flat: FlatTree, mul_flat: FlatTree, group_data: GroupData,
+                     target_map: Dict[int, List[int]], use_exact: bool = False
+                     ) -> Union[int, float]:
+        """
+        The score of reconcile_permutation(..., retmap=False) - the minimum over the SAME
+        allele maps (every product of the units' states from _prepare_groups, all other
+        leaves fixed) - by dynamic programming over the gene tree instead of enumeration.
+
+        The units are disjoint clades and the cost is a sum of per-node terms, each fixed
+        by the images of the node's two children (proofs, Prop. 3.3). A node with no unit
+        below it has one image and a fixed cost, so one scan prices all of them. Only the
+        ancestors of unit roots ("active" nodes) carry a table `image -> least cost of the
+        subtree`: a unit root lists its states, an active node combines its children (image
+        = their LCA). Polynomial: a table has at most one entry per MUL-tree node, against
+        prod(states) combinations for the enumeration.
+
+        Falls back to reconcile_permutation when the premises do not hold here (a unit
+        that is not a whole clade, or a node without exactly two children), so the score
+        is always the enumeration's. Scores only: reconcile_dp_map gives the map.
+        """
+        ctx = self._dp_setup(gt_flat, mul_flat, group_data, target_map, use_exact)
+        if ctx is None:
+            return self.reconcile_permutation(gt_flat, mul_flat, None, group_data, target_map,
+                                              retmap=False, use_gray=True, use_exact=use_exact)[0]
+        return self._dp_pass(gt_flat, mul_flat, ctx, None)[0]
+
+    def _dp_pass(self, gt_flat: FlatTree, mul_flat: FlatTree, ctx: Dict[str, Any],
+                 fixed: Optional[Dict[int, int]], sets: bool = False
+                 ) -> Tuple[Union[int, float], int, Optional[Dict[int, Set[int]]]]:
+        """
+        One pass of the DP of Prop. 3.3 (inside tables, from the leaves up), restricted to
+        the maps that give every node in `fixed` its image there. Returns (least cost,
+        number of unit-state combinations that reach it, and - if `sets` - every node's
+        images over those optimal combinations, from the outside tables of Prop. 8.2).
+        """
+        dup_cost, loss_cost = self.dup_cost, self.loss_cost
+        lca_maps, group_leaves, group_assign = ctx['lca_maps'], ctx['group_leaves'], ctx['group_assign']
+        pos, size, unit_root = ctx['pos'], ctx['size'], ctx['unit_root']
+        n = gt_flat.num_nodes
+        cs, cf, post, par = (gt_flat.children_start, gt_flat.children_flat,
+                             gt_flat.postorder, gt_flat.parents)
+        root = post[-1]
+        fixed = fixed or {}
+        nd, fv, dep, eul, rmq = (mul_flat.node_depths, mul_flat.first_visit, mul_flat.depths,
+                                 mul_flat.euler_tour, mul_flat.rmq_table)
+
+        def pen(m: int) -> Union[int, float]:
+            p = loss_cost * nd[m]
+            return p if p > 0 else 0
+
+        # One scan prices every node under the units' first states; the nodes whose cost
+        # can change are the units' clades and the ancestors of their roots.
+        for gi, leaves in enumerate(group_leaves):
+            for nid, node in zip(leaves, group_assign[gi][0]):
+                lca_maps[nid] = node
+        contrib = array.array('i', [0] * n)
+        PairwiseRecon._scan(gt_flat, mul_flat, dup_cost, loss_cost, post, lca_maps,
+                            contrib=contrib, add_root=False)
+        if not unit_root:
+            score = sum(contrib) + pen(lca_maps[root])
+            if any(lca_maps[v] != m for v, m in fixed.items()):
+                return _INF, 0, None
+            return score, 1, ({v: {lca_maps[v]} for v in range(n)} if sets else None)
+
+        active = bytearray(n)                         # 1 = ancestor of a unit root
+        in_unit = [-1] * n                            # unit root of the clade a node is in
+        variable = 0
+        for r in unit_root:
+            lo = pos[r] - size[r] + 1
+            for v in post[lo: pos[r] + 1]:
+                variable += contrib[v]
+                in_unit[v] = r
+            u = r
+            while u != root:
+                u = par[u]
+                if active[u]:
+                    break
+                active[u] = 1
+                variable += contrib[u]
+        fixed_cost = sum(contrib) - variable
+        for v, m in fixed.items():                    # a node with one possible image
+            if in_unit[v] < 0 and not active[v] and lca_maps[v] != m:
+                return _INF, 0, None
+
+        # The units: every state allowed by `fixed`, scored on the unit's clade.
+        unit_states: Dict[int, List[Tuple[int, Union[int, float], List[int]]]] = {}
+        inside: Dict[int, Dict[int, Union[int, float]]] = {}
+        count: Dict[int, Dict[int, int]] = {}
+        for r, gi in unit_root.items():
+            inner = post[pos[r] - size[r] + 1: pos[r] + 1]
+            cons = [(v, m) for v, m in fixed.items() if in_unit[v] == r]
+            states, tab, cnt = [], {}, {}
+            for state in group_assign[gi]:
+                for nid, node in zip(group_leaves[gi], state):
+                    lca_maps[nid] = node
+                c = PairwiseRecon._scan(gt_flat, mul_flat, dup_cost, loss_cost, inner,
+                                        lca_maps, add_root=False)
+                if any(lca_maps[v] != m for v, m in cons):
+                    continue
+                m = lca_maps[r]
+                if sets:
+                    states.append((m, c, [lca_maps[v] for v in inner]))
+                if c < tab.get(m, _INF):
+                    tab[m], cnt[m] = c, 1
+                elif c == tab[m]:
+                    cnt[m] += 1
+            if not tab:
+                return _INF, 0, None
+            unit_states[r], inside[r], count[r] = states, tab, cnt
+
+        def lca(m1: int, m2: int) -> int:
+            if m1 == m2:
+                return m1
+            f, l = fv[m1], fv[m2]
+            if f > l:
+                f, l = l, f
+            k = (l - f + 1).bit_length() - 1
+            x, y = rmq[k][f], rmq[k][l - (1 << k) + 1]
+            return eul[x] if dep[x] < dep[y] else eul[y]
+
+        def event(m1: int, m2: int) -> Tuple[int, Union[int, float]]:
+            m = lca(m1, m2)
+            d = nd[m]
+            if m == m1 or m == m2:
+                c, l1, l2 = dup_cost, nd[m1] - d, nd[m2] - d
+            else:
+                c, l1, l2 = 0, nd[m1] - d - 1, nd[m2] - d - 1
+            if l1 > 0:
+                c += loss_cost * l1
+            if l2 > 0:
+                c += loss_cost * l2
+            return m, c
+
+        def table_of(v: int) -> Tuple[Dict[int, Union[int, float]], Dict[int, int]]:
+            if active[v] or v in unit_root:
+                return inside[v], count[v]
+            return {lca_maps[v]: 0}, {lca_maps[v]: 1}
+
+        for u in post:
+            if not active[u]:
+                continue
+            s = cs[u]
+            (t1, n1), (t2, n2) = table_of(cf[s]), table_of(cf[s + 1])
+            want = fixed.get(u)
+            tab, cnt = {}, {}
+            for m1, k1 in t1.items():
+                for m2, k2 in t2.items():
+                    m, c = event(m1, m2)
+                    if want is not None and m != want:
+                        continue
+                    tot = k1 + k2 + c
+                    w = n1[m1] * n2[m2]
+                    if tot < tab.get(m, _INF):
+                        tab[m], cnt[m] = tot, w
+                    elif tot == tab[m]:
+                        cnt[m] += w
+            if not tab:
+                return _INF, 0, None
+            inside[u], count[u] = tab, cnt
+
+        best: Union[int, float] = _INF
+        n_best = 0
+        for m, c in inside[root].items():
+            c += pen(m)
+            if c < best:
+                best, n_best = c, count[root][m]
+            elif c == best:
+                n_best += count[root][m]
+        if not sets:
+            return fixed_cost + best, n_best, None
+
+        # Outside tables: least cost of everything outside v's subtree, given v's image.
+        outside: Dict[int, Dict[int, Union[int, float]]] = {root: {m: pen(m) for m in inside[root]}}
+        for u in reversed(post):
+            if not active[u]:
+                continue
+            s = cs[u]
+            a, b = cf[s], cf[s + 1]
+            (t1, _), (t2, _) = table_of(a), table_of(b)
+            want = fixed.get(u)
+            oa: Dict[int, Union[int, float]] = {}
+            ob: Dict[int, Union[int, float]] = {}
+            for m1, k1 in t1.items():
+                for m2, k2 in t2.items():
+                    m, c = event(m1, m2)
+                    if want is not None and m != want:
+                        continue
+                    o = outside[u].get(m, _INF)
+                    if o + k2 + c < oa.get(m1, _INF):
+                        oa[m1] = o + k2 + c
+                    if o + k1 + c < ob.get(m2, _INF):
+                        ob[m2] = o + k1 + c
+            outside[a], outside[b] = oa, ob
+
+        images: Dict[int, Set[int]] = {}
+        for v in range(n):
+            if active[v]:
+                images[v] = {m for m, k in inside[v].items() if k + outside[v].get(m, _INF) == best}
+            elif in_unit[v] < 0:
+                images[v] = {lca_maps[v]}
+        for r, states in unit_states.items():
+            inner = post[pos[r] - size[r] + 1: pos[r] + 1]
+            sets_r = [set() for _ in inner]
+            o_r = outside[r]
+            for m, c, snap in states:
+                if c + o_r.get(m, _INF) == best:
+                    for k, img in enumerate(snap):
+                        sets_r[k].add(img)
+            for k, v in enumerate(inner):
+                images[v] = sets_r[k]
+        return fixed_cost + best, n_best, images
+
+    def reconcile_dp_map(self, gt_flat: FlatTree, mul_flat: FlatTree, registry: NameRegistry,
+                         group_data: GroupData, target_map: Dict[int, List[int]],
+                         use_exact: bool = False) -> Tuple[Union[int, float], Map, int]:
+        """
+        (score, alpha*, number of optimal combinations) without enumerating: alpha* is the
+        co-optimal map that reconciler._finalise puts first - the least, in the order of
+        (gene node name, image name) pairs - among the SAME maps reconcile_permutation
+        scores, and the count is its number of optimal snapshots (len(maps)).
+
+        Greedy in that order: each named gene node takes the least-named image it has in
+        some optimal map that agrees with the images already chosen (exact by the outside
+        tables, Prop. 8.2); a node with one such image needs no new pass.
+        """
+        ctx = self._dp_setup(gt_flat, mul_flat, group_data, target_map, use_exact)
+        if ctx is None:
+            score, maps = self.reconcile_permutation(gt_flat, mul_flat, registry, group_data, target_map,
+                                                     retmap=True, use_gray=True, use_exact=use_exact)
+            maps.sort(key=map_order_key)
+            return score, maps[0], len(maps)
+
+        get_name = registry.get_name
+        id_to_name, st_names = gt_flat.node_id_to_name_id, mul_flat.node_to_name_id
+        named = sorted((get_name(i), u) for u, i in id_to_name.items() if u < gt_flat.num_nodes)
+        image_name = lambda m: get_name(st_names[m])
+
+        score, n_opt, images = self._dp_pass(gt_flat, mul_flat, ctx, None, sets=True)
+        fixed: Dict[int, int] = {}
+        for _name, u in named:
+            choice = images[u]
+            if len(choice) == 1:
+                fixed[u] = next(iter(choice))
+                continue
+            fixed[u] = min(choice, key=image_name)
+            got, _n, images = self._dp_pass(gt_flat, mul_flat, ctx, fixed, sets=True)
+            if got != score:
+                raise RuntimeError(f"reconcile_dp_map: constrained optimum {got} != {score}")
+
+        # The leaves are all named, so `fixed` holds the whole map: rescan it and check.
+        lca_maps = ctx['lca_maps']
+        cs, post = gt_flat.children_start, gt_flat.postorder
+        for v in post:
+            if cs[v] == cs[v + 1]:
+                lca_maps[v] = fixed[v]
+        total = PairwiseRecon._scan(gt_flat, mul_flat, self.dup_cost, self.loss_cost, post, lca_maps,
+                                    add_root=True)
+        if total != score or any(lca_maps[u] != m for u, m in fixed.items()):
+            raise RuntimeError(f"reconcile_dp_map: rebuilt map scores {total}, expected {score}")
+        return score, self._build_map(gt_flat, mul_flat, lca_maps, registry), n_opt

@@ -53,7 +53,7 @@ another. Compound is used throughout to keep the two apart.
 USAGE
 -----
     python -m grandma.compound_additivity --st st.tre --gts gts.tre --out exp/ \
-        [--top-k 8] [--max-combos 60] [--support-corr 0.5] [--delta-min 0]
+        [--top-k 8] [--max-events 3] [--max-combos 60] [--support-corr 0.5] [--marginals]
 
 Nothing here writes into the normal output pathway; it is a read-only probe that reuses
 the production loaders, MUL-tree builder, grouping and reconciliation engine.
@@ -83,7 +83,7 @@ from .logger import GranLogger
 from .models import SmrtTree, NameRegistry
 from .ops import TreeLoader, GeneTreeManager, MulTreeManager
 from .reconcile import Reconciler
-from .rescore import exact_gene_costs
+from .rescore import exact_gene_costs, dp_work_for
 from .parallel import WorkPool
 
 
@@ -287,7 +287,7 @@ class CompoundAdditivityExperiment:
     def _exact(self, tree: SmrtTree) -> Optional[Dict[int, float]]:
         """Exact per-gene-tree costs of one MUL-tree (None above the workload ceiling)."""
         costs, why = exact_gene_costs(tree, self.gene_trees, self.registry, *self.tcf.weights,
-                                      use_gray=self.tcf.use_gray)
+                                      use_gray=self.tcf.use_gray, dp_work=dp_work_for(self.tcf))
         if costs is None:
             self.logger.log(f"Not scored: {why}.", 'w')
         return costs
@@ -426,6 +426,15 @@ class CompoundAdditivityExperiment:
     # --------------------------------------------------------------- report
     def run(self, top_k: int, max_combos: int, max_events: int, corr_thresh: float,
             with_marginals: bool) -> List[CompoundResult]:
+        try:
+            return self._run(top_k, max_combos, max_events, corr_thresh, with_marginals)
+        finally:                                  # every exit, early returns and errors included
+            pool = getattr(self, 'pool', None)
+            if pool is not None:
+                pool.cleanup()
+
+    def _run(self, top_k: int, max_combos: int, max_events: int, corr_thresh: float,
+             with_marginals: bool) -> List[CompoundResult]:
         if not self._load():
             return []
         cands = self.scan(top_k)
@@ -456,7 +465,6 @@ class CompoundAdditivityExperiment:
 
         out.sort(key=lambda r: -r.joint_delta)
         self._report(out)
-        self.pool.cleanup()
         return out
 
     def _report(self, results: List[CompoundResult]) -> None:
@@ -496,7 +504,7 @@ How to read this:
                   for beam search rather than for batching.
 
 The `marginals` line is what a batch acceptance rule would actually test: each event's
-gain on top of those already accepted. Compare each against --delta-min.
+gain on top of those already accepted; each would have to pass the acceptance cutoff.
 """)
 
 
@@ -522,8 +530,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="also compute each event's marginal gain (adds one "
                          "reconciliation per event per set)")
     ap.add_argument('--procs', type=int, default=1)
-    ap.add_argument('--optim', type=int, default=11,
-                    help="--optim of the phase-1 scan (default 11: dedup, gray code, exact states)")
+    ap.add_argument('--optim', type=int, default=27,
+                    help="--optim of the phase-1 scan and of the exact scores (default 27: dedup, Gray code, "
+                         "exact states, DP scores; 11 enumerates instead - same scores)")
     ap.add_argument('--json', help="also write the results as JSON here")
     args = ap.parse_args(argv)
 

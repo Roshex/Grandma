@@ -25,8 +25,9 @@ class BatchRecord(NamedTuple):
 
 class BeamTracker:
     """Manages the Beam Search Tree as a JSON-backed Adjacency List for O(1) tracking."""
-    def __init__(self, filepath: Path, fresh: bool = False):
+    def __init__(self, filepath: Path, fresh: bool = False, persist: bool = True):
         self.filepath = filepath
+        self.persist = persist
         # node_id -> {"mt_idx": int, "task": "i.j", "parent": parent_id, "children": [child_ids]}
         initial_state = {"S0": {"mt_idx": 0, "task": "0.0", "parent": None, "children": []}}
         self.state = {
@@ -38,7 +39,7 @@ class BeamTracker:
         # A tracker is only meaningful together with the history it indexes: when the run
         # starts without history, a tracker file left in the output directory by an
         # earlier run must not be loaded (its states would have no events behind them).
-        if not fresh:
+        if not fresh and self.persist:
             self.load()
 
     def load(self):
@@ -50,6 +51,8 @@ class BeamTracker:
                 self.state['nodes'] = ProtectedDict(data['nodes'])
 
     def save(self):
+        if not self.persist:
+            return
         with open(self.filepath, 'w') as f:
             json.dump(self.state, f, indent=4)
 
@@ -95,14 +98,15 @@ class BeamTracker:
         return leaves
     
     def block_branch(self, node_id: str) -> Set[str]:
-        """Marks node as blocked natively in the BeamTracker."""
+        """Marks node and all its descendants as blocked natively in the BeamTracker."""
         nodes = self.state['nodes']
-        if node_id in nodes:
-            nodes[node_id]['blocked'] = True
-            self.save()
-            
         bad_descendants = set(self.get_descendants(node_id))
         bad_descendants.add(node_id)
+        if node_id in nodes:
+            for nid in bad_descendants:
+                if nid in nodes:
+                    nodes[nid]['blocked'] = True
+            self.save()
         return bad_descendants
 
     def build_virtual_graph(self, history: HistoryType):
@@ -183,13 +187,14 @@ class BeamTracker:
 
 class PathNavigator:
     """Handles all Dynamic Programming, Greedy Pathing, and Graph Visualizations."""
-    def __init__(self, tracker: BeamTracker, history: HistoryType, out_dir: Path, switch: str, logger: GranLogger, max_combs: int = 500):
+    def __init__(self, tracker: BeamTracker, history: HistoryType, out_dir: Path, switch: str, logger: GranLogger, max_combs: int = 500, is_beam: bool = True):
         self.tracker = tracker
         self.history = history
         self.out_dir = out_dir
         self.switch = switch
         self.logger = logger
         self.max_combs = max_combs
+        self.is_beam = is_beam
         # States of the universe chosen by the last get_multiverse_history() call
         self.best_states: Set[str] = set()
         # States at which a universe ends before reaching the input MUL-tree (recovery cut
@@ -228,6 +233,14 @@ class PathNavigator:
         
         nodes = self.tracker.state['nodes']
         memo = {}
+
+        # The history tasks that list each state as a parent, in history order: built once,
+        # instead of scanning the whole history at every node (O(nodes x history)).
+        hist_pos = {t: k for k, t in enumerate(self.history)}
+        tasks_of = defaultdict(list)
+        for t_tuple, parent_dict in self.history.items():
+            for parent in parent_dict:
+                tasks_of[parent].append(t_tuple)
         
         def traverse(node_id: str) -> List[Tuple[float, Set[str], str]]:
             node = nodes[node_id]
@@ -269,12 +282,10 @@ class PathNavigator:
                 groups[c_node['task']].append(cid)
 
             # --- Identify Expected Tasks from History ---
-            expected_tasks = []
-            for t_tuple, parent_dict in self.history.items():
-                real_node = self.tracker.fake_to_real.get(node_id, node_id)
-                if real_node in parent_dict or node_id in parent_dict:
-                    t_str = f"{t_tuple[0]}.{t_tuple[1]}"
-                    expected_tasks.append((t_tuple, t_str))
+            real_node = self.tracker.fake_to_real.get(node_id, node_id)
+            listed = set(tasks_of.get(real_node, ())) | set(tasks_of.get(node_id, ()))
+            expected_tasks = [(t_tuple, f"{t_tuple[0]}.{t_tuple[1]}")
+                              for t_tuple in sorted(listed, key=hist_pos.__getitem__)]
 
             # --- Base Case: Natural Leaf ---
             if not expected_tasks and not children:
@@ -445,40 +456,41 @@ class PathNavigator:
         # Unpack the new 3-tuple
         root_score, best_universe_states, lineage_str = valid_universes[0]
         self.best_states = set(best_universe_states)
-        
-        self.logger.log("--- Universe Evaluation ---", 'i')
-        self.logger.log(f"Total Universe Score: {root_score}", 'i')
-        self.logger.log(f"Selected Lineage: {lineage_str}", 'd')
 
         nodes = self.tracker.state['nodes']
         flat_hist = self._flatten_history(best_universe_states, nodes)
 
-        greedy_paths = []
+        if self.is_beam:
+            self.logger.log("-" * 125, 'i')
+            self.logger.log("BEAM / UNIVERSE EVALUATION:", 'i')
+            self.logger.log(f"Evaluated {len(valid_universes)} universe(s); best cumulative delta: {root_score}", 'i')
+            self.logger.log(f"Selected Lineage: {lineage_str}", 'd')
 
-        for opt_state in best_universe_states:
-            # Get the greedy suffix starting from this optimal node
-            greedy_suffix = self._get_greedy_universe(start_node=opt_state, max_depth=max_depth)
-            
-            # Build the full root-to-leaf path for the score plot highlighting
-            prefix = set()
-            curr = opt_state
-            while curr:
-                prefix.add(curr)
-                curr = nodes[curr]['parent']
-                
-            greedy_paths.append(prefix | greedy_suffix)
-        
-        debug_file = self.out_dir / f"best_history.json"
-        try:
-            import json
-            with open(debug_file, 'w') as f:
-                json.dump({str(k): v for k, v in flat_hist.items()}, f, indent=4)
-        except Exception as e:
-            self.logger.log(f"Failed to save Universe History: {e}", 'w')
+            greedy_paths = []
+            for opt_state in best_universe_states:
+                greedy_suffix = self._get_greedy_universe(start_node=opt_state, max_depth=max_depth)
+                prefix = set()
+                curr = opt_state
+                while curr:
+                    prefix.add(curr)
+                    curr = nodes[curr]['parent']
+                greedy_paths.append(prefix | greedy_suffix)
 
-        self.plot_multiverse_evolution(best_universe_states, greedy_paths, memo)
-        self.plot_multiverse_rankings(all_universes, best_universe_states, greedy_paths)
-                
+            debug_file = self.out_dir / "best_history.json"
+            try:
+                import json
+                with open(debug_file, 'w') as f:
+                    json.dump({str(k): v for k, v in flat_hist.items()}, f, indent=4)
+            except Exception as e:
+                self.logger.log(f"Failed to save Universe History: {e}", 'w')
+
+            self.plot_multiverse_evolution(best_universe_states, greedy_paths, memo)
+            self.plot_multiverse_rankings(all_universes, best_universe_states, greedy_paths)
+        else:
+            # Beam search is off (single linear search path): skip beam-only artifacts
+            # (best_history.json, multiverse_*.png) and log a concise path summary.
+            self.logger.log(f"Cumulative parsimony delta across accepted events: {root_score}", 'i')
+
         return flat_hist, lineage_str
 
     def plot_multiverse_evolution(self, best_universe_states: Set[str], greedy_paths: List[Set[str]], memo: Dict[str, float], show_copies: bool = False):
@@ -692,13 +704,14 @@ class PathNavigator:
             self.logger.log("Matplotlib not installed. Skipping multiverse scores plot.", 'w')
 
 class FlowManager:
-    def __init__(self, ctx: GlobalContext, mode: str, logger: GranLogger):
+    def __init__(self, ctx: GlobalContext, mode: str, logger: GranLogger, is_beam: bool = True):
         self.ctx = ctx
         self.mode = mode
+        self.is_beam = is_beam
         self.sample = self.set_sampling_func(ctx.sample)
         self.logger = logger
-        self.tracker = BeamTracker(self.ctx.beam_file, fresh=not self.ctx.history)
-        self.navigator = PathNavigator(self.tracker, self.ctx.history, self.ctx.root_dir, self._infer_switch(), self.logger)
+        self.tracker = BeamTracker(self.ctx.beam_file, fresh=not self.ctx.history, persist=is_beam)
+        self.navigator = PathNavigator(self.tracker, self.ctx.history, self.ctx.root_dir, self._infer_switch(), self.logger, is_beam=is_beam)
         self.best_history = None
         # Serial regime: the relabelled species tree at the END of each state's chain
         # (after its event and any nested fixes). "S0" is the input species tree. These are
@@ -730,7 +743,7 @@ class FlowManager:
                     """Returns n evenly spaced values from iterable."""
                     length = len(iterable)
                     if n >= length:
-                        return list(range(length))
+                        return list(iterable)
                     step = length / n
                     return [iterable[int(i * step)] for i in range(n)]
                 return partial(_equal_spacing, n=n)
@@ -1039,7 +1052,14 @@ class FlowManager:
 
     def is_blocked(self, state_id: str) -> bool:
         nodes = self.tracker.state['nodes']
-        return state_id in nodes and bool(nodes[state_id].get('blocked', False))
+        curr = state_id
+        seen = set()
+        while curr and curr in nodes and curr not in seen:
+            if nodes[curr].get('blocked', False):
+                return True
+            seen.add(curr)
+            curr = nodes[curr].get('parent')
+        return False
 
     # Scores are stored rounded to 3 decimals (reconcile): fractional weights (harmonic
     # quota) differ from the exact sum of map costs by up to 5e-4.
@@ -1123,7 +1143,7 @@ class FlowManager:
 
     def check_serial_invariant(self, rec: BatchRecord) -> None:
         """
-        Prop. 9(a), checked on every serial task. Relabelling is score-preserving gene tree
+        Prop. 5.1, checked on every serial task. Relabelling is score-preserving gene tree
         by gene tree: each relabelled gene tree costs, on the relabelled species tree, exactly
         what it cost under the event's locked map. So a task's input score must equal the
         producing event's per-gene-tree costs summed over the gene trees THIS task kept.
@@ -1471,19 +1491,19 @@ class FlowManager:
             valid_universes = [u for u in all_universes if u[0] != float('inf')]
             
             # If no valid universes, quit this filter
-            target_prune_depth = depth - l_val if valid_universes else 0
+            target_prune_depth = depth - l_val if valid_universes else None
             
-            if target_prune_depth > 0:
+            if target_prune_depth is not None and target_prune_depth >= 0:
                 nodes = self.tracker.state['nodes']
                 prune_candidates = defaultdict(list)
                 blocked = []
                 
-                # Group nodes at target prune depth by their parent
+                # Group sibling OR-choices at target prune depth by (parent, task)
                 for nid, ndata in nodes.items():
                     task = self.navigator._parse_task(ndata['task'])
                     if task[0] == target_prune_depth:
                         p_id = ndata['parent']
-                        if p_id: prune_candidates[p_id].append(nid)
+                        if p_id: prune_candidates[(p_id, ndata['task'])].append(nid)
 
                 # Pre-compute the best score for every node in O(Universes) time
                 node_best_scores = defaultdict(lambda: float('inf'))
@@ -1492,7 +1512,7 @@ class FlowManager:
                         if score < node_best_scores[node]:
                             node_best_scores[node] = score
                             
-                for p_id, children in prune_candidates.items():
+                for _, children in prune_candidates.items():
                     if len(children) <= 1: continue # No sibling choices to prune
 
                     # O(Children) lookup instead of O(Children * Universes)
@@ -1592,7 +1612,7 @@ class FlowManager:
     def select_final_tree(self, split_root: Optional[Tuple[int, int]] = None) -> Optional[SmrtTree]:
         """
         Selects the best universe over everything searched (Δ-sum DP; exact in the serial
-        regime by Prop. 15a, a heuristic once split events are involved) and returns its
+        regime by Prop. 5.3, a heuristic once split events are involved) and returns its
         final tree. split_root is (0, 0) for split mode, (switch, 0) for mixed mode, and
         None for serial mode.
         """
@@ -1850,90 +1870,75 @@ class FlowManager:
 
         return records
 
-    # --- Fast-forwarding logic for Split mode ---
+    # --- Checkpoints: resuming a run (see config, "Resuming a run") ---
 
-    def fast_forward_split(self, current_tasks: List[ConcurrTask]) -> List[ConcurrTask]:
+    def export_state(self) -> Dict[str, Any]:
+        """Everything of the search the next depths read or extend: the beam tracker, the
+        navigator's sets, the serial trees and event costs, and the root's gene ids."""
+        tr, nav = self.tracker, self.navigator
+        return {'tracker_state': tr.state, 'fake_to_real': tr.fake_to_real,
+                'symlink_anchors': tr.symlink_anchors, 'best_states': nav.best_states,
+                'dead_states': nav.dead_states, 'best_history': self.best_history,
+                'serial_trees': self.serial_trees, 'incomplete_states': self.incomplete_states,
+                'event_costs': self.event_costs, 'switch_override': self.switch_override,
+                'root_gene_ids': self.root_gene_ids}
+
+    def import_state(self, state: Dict[str, Any]) -> None:
+        tr, nav = self.tracker, self.navigator
+        tr.state, tr.fake_to_real, tr.symlink_anchors = (state['tracker_state'], state['fake_to_real'],
+                                                         state['symlink_anchors'])
+        nav.best_states, nav.dead_states = state['best_states'], state['dead_states']
+        self.best_history = state['best_history']
+        self.serial_trees = state['serial_trees']
+        self.incomplete_states = state['incomplete_states']
+        self.event_costs = state['event_costs']
+        self.switch_override = state['switch_override']
+        nav.switch = self._infer_switch()
+        self.root_gene_ids = state['root_gene_ids']
+
+    def save_checkpoint(self, depth: int, regime: str, frontier: List[ConcurrTask], perm_tcf: TaskConfig) -> None:
         """
-        Reconstructs the task queue from disk state based on history.
-        Uses BFS to traverse solved nodes and identify the frontier.
+        Save the frontier of `depth` - the tasks it will run, the run config, the history and
+        the search state - once the previous depth is complete. Resuming from it continues
+        exactly as this run would (the same tasks, state ids and history). Written to a
+        temporary file and renamed, so a crash leaves either the old file or the new one.
         """
+        import pickle
+        from . import __version__
+        folder = self.ctx.root_dir / "checkpoints"
+        folder.mkdir(parents=True, exist_ok=True)
+        payload = {'version': __version__, 'depth': depth, 'regime': regime, 'mode': self.mode,
+                   'frontier': frontier, 'perm_tcf': perm_tcf, 'history': dict(self.ctx.history),
+                   'flow': self.export_state()}
+        path = folder / f"frontier_{depth}.pkl"
+        tmp = path.with_name(path.name + ".tmp")
+        with open(tmp, 'wb') as f:
+            pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+        tmp.replace(path)
+        self.logger.log(f"Saved the frontier of depth {depth} ({len(frontier)} task(s)) to {path.name}.", 'd')
 
-        self.logger.log("Fast-forwarding Split tasks based on history...", 'i')
-        self.logger.log(f"Current tasks: {current_tasks}, output_dir: {self.ctx.root_dir}", 'd')
-
-        # queue contains Tuple[Current_Task_ID_Tuple, Parent_Task_ID_Tuple]
-        # Start with Root ID (0, 0) and no parent
-        queue = [(current_tasks[0][2], None)]
-        real_tasks = []
-        
-        while queue:
-            q = queue.pop(0)
-            nid = q[0]
-            depth, idx = nid
-            nid_str = f"{depth}.{idx}"
-            
-            # Check if this task is already solved in history
-            if nid in self.ctx.history:
-                # Task done. Check for its children directories on disk
-                c1 = (depth + 1, idx * 2)
-                c2 = (depth + 1, idx * 2 + 1)
-
-                c1_str = f"{c1[0]}.{c1[1]}"
-                c2_str = f"{c2[0]}.{c2[1]}"
-
-                self.logger.log(f"Task {nid_str} done. Checking children: {c1_str}, {c2_str} in {self.ctx.root_dir / nid_str}", 'd')
-                
-                # If child dir exists, add to traversal queue
-                if (self.ctx.root_dir / nid_str / c1_str / "multree.tre").exists():
-                    queue.append((c1, nid))
-                if (self.ctx.root_dir / nid_str / c2_str / "multree.tre").exists():
-                    queue.append((c2, nid))
-            else:
-                # Task NOT in history -> It is a frontier task to run.
-                # Load inputs from disk
-                p_nid = q[1]
-                p_nid_str = f"{p_nid[0]}.{p_nid[1]}" if p_nid else "None"
-                self.logger.log(f"Queueing frontier task: {nid_str} (child of {p_nid_str})", 'd')
-
-                st_path = self.ctx.root_dir / p_nid_str / nid_str / "multree.tre"
-                gt_path = self.ctx.root_dir / p_nid_str / nid_str / "genetrees.txt"
-                
-                self.logger.log(f"Looking for ST at {st_path}, GTs at {gt_path}", 'd')
-
-                if st_path.exists() and gt_path.exists():
-                    real_tasks.append((st_path, gt_path, nid))
-                    self.logger.log(f"Resuming sub-problem: {nid_str}", 's')
-                else:
-                    # Fallback: if root is missing inputs but passed in current_tasks
-                    if nid == str(current_tasks[0][2]):
-                        self.logger.log(f"Using provided inputs for root task {nid_str}, {current_tasks}", 's')
-                        real_tasks.extend(current_tasks)
-                    else:
-                        self.logger.log(f"Missing inputs for resume task {nid_str}. Skipping.", 'w')
-
-        self.logger.log(f"Fast-forwarded tasks: {real_tasks}", 'd')
-
-        return real_tasks
-    
-    def fast_forward_split_ng(self, current_tasks: List[ConcurrTask]) -> List[ConcurrTask]:
-        nid, depth, idx = None, None, None
-        while 1:
-        # ... [keep top part] ...
-            # Check if this task is already solved in history
-            if nid in self.ctx.history:
-                passed = False
-                for state_id, events in self.ctx.history[nid].items():
-                    for child_id, event_data in events.items():
-                        if child_id != "In" and event_data.get('passed', False):
-                            passed = True
-                            break
-                    if passed: break
-                    
-                if passed:
-                    # Task done. Check for its children directories on disk
-                    c1 = (depth + 1, idx * 2)
-                    c2 = (depth + 1, idx * 2 + 1)
-        # ... [keep the rest] ...
+    def load_checkpoint(self, path: Path) -> Dict[str, Any]:
+        """Restore the history and the search state saved with a frontier; returns the payload
+        (frontier, perm_tcf, depth, regime). The history and tracker files are rewritten to
+        match it, so they no longer show the depths that are about to be redone."""
+        import pickle
+        from . import __version__
+        with open(path, 'rb') as f:
+            payload = pickle.load(f)
+        if payload.get('version') != __version__:
+            self.logger.log(f"The frontier in {path.name} was saved by GRANDMA {payload.get('version')}, this is "
+                            f"{__version__}: the resumed run may differ from an uninterrupted one.", 'w')
+        if payload.get('mode') != self.mode:
+            self.logger.log(f"The frontier in {path.name} belongs to a '{payload.get('mode')}' run, not "
+                            f"'{self.mode}'.", 'e')
+        if len(self.ctx.history):
+            self.logger.log("Internal error: the history must be empty before a frontier is restored.", 'e')
+        for key, value in payload['history'].items():
+            self.ctx.history[key] = value
+        self.import_state(payload['flow'])
+        self.ctx.history.save()
+        self.tracker.save()
+        return payload
 
     # --- Output methods ---
 
@@ -2086,12 +2091,15 @@ class FlowManager:
             ('norm', 'MP Score / Taxa', 'Normalized Score')
         ]
 
+        mixed_switch = self._infer_switch()
+
         # --- 3. Drawing Logic ---
         for ax, (m_key, y_label, title) in zip(axes, metrics):
             
             # Coordinate Cache for connections: Key -> {'in': (x,y), 'out': (x,y)}
             # Key is (depth, idx) for split, or (iter, sub) for full
             coord_map = {}
+            last_coord_at_depth = {}
             
             # Track previous bin's last output for Full mode sequential connections
             last_bin_coords = None 
@@ -2099,6 +2107,7 @@ class FlowManager:
             for i in sorted_iters:
                 events = sorted(grouped_history[i], key=lambda x: x[0])
                 n_events = len(events)
+                is_split_depth = (i >= mixed_switch)
                 
                 # Intra-bin connection tracker
                 prev_sub_x, prev_sub_y = None, None
@@ -2108,13 +2117,13 @@ class FlowManager:
 
                 for k, (j, data) in enumerate(events):
                     # X Coordinates
-                    if self.mode == 'split':
-                        # Split Mode: No spreading. All events at this depth share the same center.
+                    if is_split_depth:
+                        # Split Regime: No spreading. All events at this depth share the same center.
                         # The "2 points" (slope) width is fixed.
                         slot_center = i
                         slot_width = bin_width
                     else:
-                        # Full Mode: Spread events across the bin width to show nesting order
+                        # Full Regime: Spread events across the bin width to show nesting order
                         slot_width = bin_width / n_events
                         slot_center = (i - bin_width/2) + (slot_width * (k + 0.5))
                     
@@ -2129,7 +2138,7 @@ class FlowManager:
                     coord_map[(i, j)] = {'in': (x_in, y_in), 'out': (x_out, y_out)}
 
                     # Marker Style
-                    is_nested = (self.mode != 'split' and j > 0)
+                    is_nested = (not is_split_depth and j > 0)
                     marker_shape = 'D' if is_nested else 'o'
                     marker_size = 40 if not is_nested else 30
 
@@ -2139,11 +2148,11 @@ class FlowManager:
                     ax.scatter(x_out, y_out, color='black', marker=marker_shape, s=marker_size, zorder=4)
 
                     # --- Connections (Immediate) ---
-                    if self.mode != 'split':
-                        # Full Mode Intra-bin: Connect Nested to previous in same bin
+                    if not is_split_depth:
+                        # Full Regime Intra-bin: Connect Nested to previous in same bin
                         if prev_sub_x is not None:
                             ax.plot([prev_sub_x, x_in], [prev_sub_y, y_in], color='black', linestyle=':', linewidth=1, zorder=2)
-                        # Full Mode Inter-bin: Connect 1st event to last event of prev bin
+                        # Full Regime Inter-bin: Connect 1st event to last event of prev bin
                         elif last_bin_coords is not None:
                             ax.plot([last_bin_coords[0], x_in], [last_bin_coords[1], y_in], color='black', linestyle=':', linewidth=1, zorder=1)
 
@@ -2151,19 +2160,22 @@ class FlowManager:
 
                 # End of Bin Loop
                 last_bin_coords = (prev_sub_x, prev_sub_y)
+                if prev_sub_x is not None:
+                    last_coord_at_depth[i] = (prev_sub_x, prev_sub_y)
 
-            # --- Connections (Post-Plotting for Split Mode) ---
-            if self.mode == 'split':
-                for (depth, idx), curr in coord_map.items():
-                    if depth > 0:
-                        # Parent Key Logic: Depth-1, Index//2
-                        parent_key = (depth - 1, idx // 2)
-                        if parent_key in coord_map:
-                            prev = coord_map[parent_key]
-                            # Connect Parent OUT to Child IN
-                            ax.plot([prev['out'][0], curr['in'][0]], 
-                                    [prev['out'][1], curr['in'][1]], 
-                                    color='black', linestyle=':', linewidth=1, zorder=2)
+            # --- Connections (Post-Plotting for Split Regime) ---
+            for (depth, idx), curr in coord_map.items():
+                if depth >= mixed_switch and depth > 0:
+                    if depth == mixed_switch:
+                        prev_d = max((d for d in last_coord_at_depth if d < depth), default=None)
+                        prev_out = last_coord_at_depth.get(prev_d) if prev_d is not None else None
+                    else:
+                        parent = coord_map.get((depth - 1, idx // 2))
+                        prev_out = parent['out'] if parent is not None else None
+                    if prev_out is not None:
+                        ax.plot([prev_out[0], curr['in'][0]],
+                                [prev_out[1], curr['in'][1]],
+                                color='black', linestyle=':', linewidth=1, zorder=2)
 
             # --- 4. Styling & Grid ---
             ax.set_title(title)

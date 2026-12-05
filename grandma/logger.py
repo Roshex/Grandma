@@ -6,10 +6,12 @@ import os
 import sys
 import time
 import datetime
+import shlex
 import traceback
 from pathlib import Path
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Optional, Any, NamedTuple
+from typing import TYPE_CHECKING, Optional, Any, NamedTuple, List
+import re
 
 # This block is ignored at runtime, and solves the circular dependency of typing
 if TYPE_CHECKING:
@@ -22,6 +24,31 @@ try:
     HAS_PSUTIL = True
 except ImportError:
     HAS_PSUTIL = False
+
+
+# The command line in the log, one line that bash and split_command_line both read back.
+# shlex quoting, except for an argument holding a line break or tab (e.g. -x $'A 1\nB 2'),
+# which is written in bash's $'...' form so that the logged command stays on one line.
+_CONTROL = {"\\": "\\\\", "'": "\\'", "\n": "\\n", "\t": "\\t", "\r": "\\r"}
+_ANSI_C = re.compile(r"(?:(?<=\s)|^)\$'((?:[^'\\]|\\.)*)'(?=\s|$)")
+
+
+def command_line(argv: List[str]) -> str:
+    out = []
+    for a in map(str, argv):
+        if any(c in a for c in "\n\t\r"):
+            out.append("$'" + "".join(_CONTROL.get(c, c) for c in a) + "'")
+        else:
+            out.append(shlex.quote(a))
+    return " ".join(out)
+
+
+def split_command_line(line: str) -> List[str]:
+    """The arguments of a command_line string (also of plain shlex.join output)."""
+    unescape = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "'": "'"}
+    decode = lambda body: re.sub(r"\\(.)", lambda m: unescape.get(m.group(1), "\\" + m.group(1)), body)
+    return shlex.split(_ANSI_C.sub(lambda m: shlex.quote(decode(m.group(1))), line))
+
 
 class LogInheritance(NamedTuple):
     """
@@ -200,10 +227,11 @@ class GranLogger:
 
             try:
                 # Append to log file
+                # No fsync: closing the file hands the line to the OS, which keeps it through any
+                # crash of this process (job kills included); fsync per line only cost time on
+                # network file systems.
                 with open(self.log_file, "a") as f:
                     f.write(formatted_msg + "\n")
-                    f.flush()
-                    os.fsync(f.fileno())
             except Exception:
                 pass # Fail silently if the logger itself crashes, so it doesn't mask the original error
 
@@ -393,7 +421,7 @@ class GranLogger:
             self.step_buffer = []
         self.step_active = False
 
-    def log_software_banner(self, meta: 'GranMetadata') -> None:
+    def log_software_banner(self, meta: 'GranMetadata', argv: Optional[List[str]] = None) -> None:
         """Prints the static software info (Authors, DOI, Version)."""
         # This replaces the first half of the old print_start_banner
         key = 'i' if self.verbosity == 0 else 's'
@@ -412,7 +440,10 @@ class GranLogger:
         log_(f"The date and time at the start is:  {self.get_date_time()}")
         log_(f"Using Python executable located at: {sys.executable}")
         log_(f"Using Python version:               {'.'.join(map(str, sys.version_info[:3]))}")
-        log_(f"\n# The program was called as:          {' '.join(sys.argv)}\n#")
+        # The working directory and the command, quoted so that a resumed run reads the exact
+        # arguments back (config.original_command); argv: the arguments actually parsed.
+        log_(f"Working directory:                  {os.getcwd()}")
+        log_(f"\n# The program was called as:          {command_line(argv if argv is not None else sys.argv)}\n#")
 
     def norun_banner(self) -> None:
         key = 'i' if self.verbosity == 0 else 's'
@@ -422,9 +453,12 @@ class GranLogger:
 
     def title_banner(self, title: str) -> None:
         key = 'i' if self.verbosity == 0 else 's'
-        self.log("=" * 73, 'i')
         if title:
+            self.log("=" * 125, 'i')
             self.log(f"--- {title.upper()} ---", key)
+            self.log("=" * 125, 'i')
+        else:
+            self.log("-" * 125, 'i')
 
     def start_info(self, ctx: 'GlobalContext', tcf: 'TaskConfig') -> None:
         """Prints the overarching configuration once at the start of the entire Engine run."""
@@ -462,7 +496,8 @@ class GranLogger:
 
         if is_terminal:
             log_(space("Output directory:", pad) + str(tcf.output_dir))
-            logging_str = "Off" if ctx.nolog else str(tcf.output_dir / "grandma.log")
+            log_path = self.log_file or (tcf.output_dir / f"{tcf.run_prefix}.log")
+            logging_str = "Off" if ctx.nolog else str(log_path)
             log_(space("Log file:", pad) + logging_str)
             if mode not in ("label-sp", "repair", "count-mts", "build-mts"):
                 if mode != "check-nums":
@@ -479,7 +514,8 @@ class GranLogger:
                 log_(space("GT quota debug file:", pad) + str(tcf.output_dir / f"{tcf.run_prefix}-gt-quotas.tsv"))
         else:
             log_(space("Root output directory:", pad) + str(ctx.root_dir))
-            logging_str = "Off" if ctx.nolog else str(ctx.root_dir / "grandma.log")
+            root_log_path = ctx.log_file or (ctx.root_dir / f"{tcf.run_prefix}.log")
+            logging_str = "Off" if ctx.nolog else str(root_log_path)
             log_(space("Root log file:", pad) + logging_str)
 
         if not is_task:
@@ -487,12 +523,22 @@ class GranLogger:
                 log_(space("Flow plot file:", pad) + str(ctx.root_dir / "metrics_plot.png"))
             if mode in ("split", "full", "mixed", "single", "no-st"):
                 log_(space("Event history file:", pad) + str(ctx.root_dir / "history.json"))
+            if is_top_level and tcf.n_best != 1:
+                log_(space("Beam tracker file:", pad) + str(ctx.root_dir / "beam_tracker.json"))
+                log_(space("Best universe history file:", pad) + str(ctx.root_dir / "best_history.json"))
             if mode in ("split", "full", "mixed", "single", "no-st", "st-only"):
-                log_(space("Final multi- & SL tree files:", pad) + str(ctx.root_dir / "final_*.tre"))
+                log_(space("Final tree files (MUL/SL/eNewick):", pad) + str(ctx.root_dir / "final_*.tre"))
 
         # --- Execution Settings ---
 
         unlimited_lambda = lambda x: "Unlimited" if x == float('inf') or x < 0 else str(x) # inf for max_iter, negative for lookahead
+        _n_best_labels = {
+            0: "Up to input ST (inclusive)",
+            -1: "Up to first valley",
+            -2: "Up to valley left of input ST",
+            -3: "Up to valley right of input ST",
+        }
+        max_select_str = str(tcf.n_best) if tcf.n_best > 0 else _n_best_labels.get(tcf.n_best, "All")
 
         log_("-" * 125)
         log_("EXECUTION SETTINGS:")
@@ -500,18 +546,23 @@ class GranLogger:
         mixed_switch_str = "" if mode != "mixed" and not m_switch else f" [switch at {str(m_switch)}]"
         log_(space("------ MODE ------:", pad) + f"{str(mode).upper()}{mixed_switch_str}")
         if is_top_level:
-            # NEW :
-            if ctx.lookahead and (tcf.n_best > 1 or tcf.n_best == 0):
-                log_(space("Max number of MTs to select:", pad) + str(tcf.n_best) if tcf.n_best > 0 else "Up to input ST")
-                log_(space("Early branch termination lookahead:", pad) + unlimited_lambda(ctx.lookahead))
             log_(space("Max iterations:", pad) + unlimited_lambda(ctx.max_iter))
             log_(space("Start iteration:", pad) + str(ctx.start_pt))
+            if tcf.n_best == 1:
+                log_(space("Beam search:", pad) + "Off (greedy: 1 MT/task)")
+            else:
+                b_str = str(ctx.breadth_max) if ctx.breadth_max > 0 else "Unlimited"
+                l_str = str(ctx.lookahead) if ctx.lookahead > 0 else "Off"
+                log_(space("Beam search:", pad) + f"On (MTs/task: {max_select_str}; breadth: {b_str}; lookahead: {l_str})")
+            if ctx.rescore_top > 0:
+                log_(space("Universe exact rescore top K:", pad) + str(ctx.rescore_top))
         if not is_task or ctx.debug:
             log_(space("Automatic tree repair:", pad) + str("Off" if tcf.repair == 'none' else tcf.repair.capitalize()))
             if ctx.root_spec:
                 log_(space("Species Tree Root:", pad) + ctx.root_spec)
         if not is_task and mode not in ("label-sp", "repair", "count-mts", "build-mts", "check-nums"):
             log_(space("Orthology labeling analysis:", pad) + str("On" if ctx.orth_opt else "Off"))
+            log_(space("Post-run backbone assessment:", pad) + str("On" if ctx.assess_backbone else "Off"))
 
         # --- Algorithmic Settings ---
 
@@ -529,33 +580,39 @@ class GranLogger:
                     h2_str = tcf.h2_nodes if tcf.h2_nodes else "All"
                     log_(space("H2 search space:", pad) + str(h2_str))
                 if tcf.ploidies:
-                    ploidies_str = str(tcf.ploidies) if isinstance(tcf.ploidies, (str, Path)) else "Memory object"
+                    ploidies_str = (" | ".join(l.strip() for l in str(tcf.ploidies).splitlines() if l.strip())
+                                    if isinstance(tcf.ploidies, (str, Path)) else "Memory object")
                     log_(space("Ploidy constraint input:", pad) + ploidies_str)
-                    log_(space("Ploidy constraint behavior:", pad) + "Strict" if ctx.strict_max else "Lineage-based")
+                    log_(space("Ploidy constraint behavior:", pad) + ("Strict" if ctx.strict_max else "Lineage-based"))
                     if is_task and mode in ("split", "mixed"):
                         log_(space("Global tree cache:", pad) + str("On" if tcf.global_tree_cache is not None else "Off"))
                 log_(space("Redundant MT filter:", pad) + str("Off" if ctx.allow_redun else "On"))
-                if ctx.nesting == "model" and mode not in ("full", "mixed"):
+                if mode in ("full", "mixed") or ctx.nesting == "model":
                     log_(space("Nestedness rule:", pad) + str(ctx.nesting).capitalize())
-            if mode not in ("count-mts", "build-mts"):
+            if mode not in ("count-mts", "build-mts", "repair"):
+                log_(space("Engine:", pad) + (tcf.engine if tcf.engine != 'custom' else f"custom (--optim {tcf.optim})"))
+                if tcf.auto_route:
+                    log_(space("Engine auto routing:", pad) + "Sweep or DP per gene tree; enumeration or DP per pair")
+                if mode != "check-nums":
+                    log_(space("Reconciliation method:", pad) + ("Sweep and DP" if (tcf.auto_route and tcf.use_sweep) else
+                                                                   "Sweep" if tcf.use_sweep else "Standard"))
                 log_(space("Unit rule:", pad) + unit_rule_dict[tcf.unit_rule])
                 log_(space("Exact grouping:", pad) + str("On" if tcf.use_exact else "Off"))
-                log_(space("GT polyploid group cap:", pad) + str(tcf.group_cap))
+                log_(space("Pairwise DP (scores & maps):", pad) + str("On" if tcf.use_dp else "Off"))
+                if mode != "check-nums":
+                    log_(space("Gray-code enumeration:", pad) + str("On" if tcf.use_gray else "Off"))
+                    log_(space("Gene tree deduplication:", pad) + str("On" if tcf.dedup_gts else "Off"))
+                    log_(space("Gene tree quotas:", pad) + tcf.quota_gts.capitalize())
+                log_(space("GT polyploid group cap:", pad) + (str(tcf.group_cap) if tcf.group_cap < 10 ** 9 else "None"))
                 log_(space("Capping on working unit-rule:", pad) + str("On" if tcf.cap_by_work else "Off"))
                 if mode != "check-nums":
-                    log_(space("Gene tree quotas:", pad) + tcf.quota_gts.capitalize())
-                    log_(space("Gene tree deduplication:", pad) + str("On" if tcf.dedup_gts else "Off"))
-                    log_(space("Gray-code enumeration:", pad) + str("On" if tcf.use_gray else "Off"))
-                    log_(space("Reconciliation method:", pad) + str("Sweep" if tcf.use_sweep else "Standard"))
+                    log_(space("Detailed maps output mode:", pad) + ("Canonical map + tie count (DP)" if tcf.use_dp else "All tied maps (enumeration)"))
                     log_(space("Parsimony penalty weights:", pad) + f"Dup: {tcf.weights[0]}, Loss: {tcf.weights[1]}")
-                    max_select_str = str(tcf.n_best) if tcf.n_best > 0 else ("Up to input ST (inclusive)" if not tcf.n_best else "All") #Bug !!!!
                     if mode != "st-only":
                         log_(space("Max number of MTs to select:", pad) + max_select_str)
                     if mode in ("split", "full", "mixed"):
                         cutoff_str = f"Ref: {tcf.cutoff[0]}, Offset: {tcf.cutoff[2]}, Diff: {tcf.cutoff[1]}" if tcf.cutoff[0] != "none" else "None"
                         log_(space("Parsimony score cutoff:", pad) + cutoff_str)
-                        if mode in ("full", "mixed"):
-                            log_(space("Nestedness rule:", pad) + str(ctx.nesting).capitalize())
                         if mode in ("split", "mixed"):
                             log_(space("Min extracted tree leaves:", pad) + f"Species: {ctx.min_st_lvs}, Genes: {ctx.min_gt_lvs}")
         
@@ -667,10 +724,11 @@ class GranLogger:
             log_("-" * 125)
             log_("TASK EXECUTION GRAPH (Problem Tree):")
             self.log(task_tree_ascii, key, prefix="")
+            log_("-" * 125)
 
-        log_(f"Multi -labelled form written to: {out_dir / 'final_multree.tre'}")
+        log_(f"Multi-labelled form written to:  {out_dir / 'final_multree.tre'}")
         log_(f"Singly-labelled form written to: {out_dir / 'final_single_label_form.tre'}")
-        log_(f"Enriched Newick form written to: {out_dir / 'final_enriched_newick.tre'} [Not Implemented Yet]")
+        log_(f"Enriched Newick form written to: {out_dir / 'final_enriched_newick.tre'}")
         if not final_tree.are_all_nodes_unique():
             self.log("Final tree contains non-unique node labels, which may cause issues for some downstream applications.", 'w')
         if not final_tree.contains(orig_tree):
@@ -682,6 +740,8 @@ class GranLogger:
         log_("-" * 125)
         log_("FINAL TREE (Newick):")
         log_(final_tree.ete_tree.write(format=9))
+        log_("FINAL TREE (eNewick):")
+        log_(final_tree.to_enewick())
         
         log_("-" * 125)
         log_("FINAL TREE (ASCII):")

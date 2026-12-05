@@ -6,15 +6,14 @@ from math import log2
 from pathlib import Path
 from collections import defaultdict
 from shutil import rmtree, unpack_archive
-from itertools import combinations
 from functools import partial
 from typing import Any, Collection, Dict, List, Optional, Set, Tuple, Union
 
-from .config import TaskConfig
+from .config import TaskConfig, NO_CAP, AUTO_COST, MAP_OVERHEAD_DP, is_raw_input, is_ploidy_text
 from .logger import GranLogger
 from .models import Tree, SmrtTree, TreeCache, MulTree, NameRegistry, FlatTree, GroupData, splitSpec, ENGINE_RULE
-from .core import compute_groups, compute_units, pinning_is_exact, unpinned_groups
-from .parallel import WorkPool
+from .core import compute_groups, compute_units, group_units, pinning_is_exact, unpinned_groups
+from .parallel import WorkPool, _USE_FORK
 
 
 # Archiving: gzip level 1, not shutil's default.
@@ -89,7 +88,7 @@ class CommonOps:
             return "invalid", []
         
         # Universal tree characters that Windows paths explicitly forbid
-        if isinstance(p, str) and any(c in p for c in ('(', ')', ';')):
+        if is_raw_input(p):
             return "raw", []
 
         p = Path(p)
@@ -129,7 +128,7 @@ class CommonOps:
         """
         kind, paths = CommonOps._identify_path(input)
         if kind == "raw":
-            return input, None
+            return input.splitlines(), None
         elif kind == "file":
             try:
                 return paths[0].read_text().splitlines(), None
@@ -137,16 +136,17 @@ class CommonOps:
                 logger.log(f"reading {desc} file '{paths[0]}': {e}", key)
         elif kind == "directory" or kind == "pattern":
             if kind == "directory":
-                paths = list(paths[0].glob('*'))
-            content = []
+                paths = sorted(p for p in paths[0].glob('*') if p.is_file())
+            content, origins = [], []
             for p in paths:
                 try:
                     txt = p.read_text().strip()
                     if txt:
                         content.append(txt)
+                        origins.append(f'from {p.name}')
                 except Exception as e:
                     logger.log(f"Could not read {p}: {e}", key)
-            return content, [f'from {p.name}' for p in paths]
+            return content, origins
         elif kind == "nonexistent":
             logger.log(f"{desc.capitalize()} file '{input}' not found.", key)
         else:
@@ -217,6 +217,8 @@ class TreeLoader:
         if not is_valid:
             logger.log(f"Species tree invalid: {msg}", 'e')
 
+        logger.report_step(step, "Success: species tree read")
+
         exported = False
         if is_mul:
             if repair or root_str:
@@ -225,7 +227,6 @@ class TreeLoader:
                 exported = True
             t = TreeLoader._mul_input(tcf, t, logger)
 
-        logger.report_step(step, "Success: species tree read")
         st_wrapper = SmrtTree(tree_obj=t)
 
         st_wrapper.assert_len
@@ -469,13 +470,14 @@ class TreeLoader:
     @staticmethod
     def _score_topology(test_gt: Tree, st_wrapper: SmrtTree, dup_cost: int, loss_cost: int, registry: NameRegistry) -> int:
         """
-        Leverages the highly optimized FlatTree engine in reconcile.py to score a topology.
-        MATHEMATICAL SAFEGUARD: Because recon_lca_optimized strictly assumes bifurcating trees,
-        we must temporarily binarize any remaining polytomies (e.g., ancestors when resolving bottom-up)
-        so the scoring engine doesn't silently ignore 3rd+ children and drop lineages.
+        Scores a rooted (binary or non-binary) gene-tree topology via FlatTree reconciliation.
+        Any remaining polytomies are resolved optimally via PolytomySolver (rather than an
+        arbitrary binarization) before flattening so the score equals the exact minimum DL
+        cost over all binary refinements.
         """
         from .core import PairwiseRecon
         from .models import SmrtTree
+        from .polsolver import resolve_polytomies
         
         # Flatten the species tree once, WITH its LCA tables: reconcile_sl queries them, and
         # make_flat alone builds the topology only (the LCA query then reads past an empty table).
@@ -484,8 +486,8 @@ class TreeLoader:
         # 1. Create a sandbox copy to avoid modifying the actual permutation we are testing
         temp_gt = test_gt.copy(method="cpickle")
         
-        # 2. Force strictly bifurcating structure for the FlatTree array math
-        temp_gt.resolve_polytomy(recursive=True)
+        # 2. Optimally resolve any polytomies via PolytomySolver for exact DL scoring
+        resolve_polytomies(temp_gt, st_wrapper, (dup_cost, loss_cost))
         TreeLoader.remove_knuckles(temp_gt)
         
         # 3. Wrap, flatten, and score safely
@@ -496,217 +498,32 @@ class TreeLoader:
 
     @staticmethod
     def root_by_recon(gt: Tree, st_wrapper: SmrtTree, weights: Tuple[int, int], registry: NameRegistry) -> None:
-        """Notung Algorithm: Reroots unrooted GT by testing every edge and picking minimum D/L score."""
-        best_score = float('inf')
-        best_edge_node_id = None
-        
-        # Tag original nodes to track them across deep copies
-        for i, n in enumerate(gt.traverse()):
-            n.add_feature("temp_id", i)
-            
-        dup_cost, loss_cost = weights
-        root = gt.get_tree_root()
-        for edge_target in gt.traverse():
-            if edge_target == root: continue
-            
-            test_gt = gt.copy()
-            target_in_test = test_gt.search_nodes(temp_id=edge_target.temp_id)[0]
-            
-            # Reroot and clean
-            test_gt.set_outgroup(target_in_test)
-            TreeLoader.remove_knuckles(test_gt)
-            
-            # Score using reconcile.py
-            score = TreeLoader._score_topology(test_gt, st_wrapper, dup_cost, loss_cost, registry)
-            
-            if score < best_score:
-                best_score = score
-                best_edge_node_id = edge_target.temp_id
-                
-        # Apply the optimal root
-        if best_edge_node_id is not None:
-            best_target = gt.search_nodes(temp_id=best_edge_node_id)[0]
-            gt.set_outgroup(best_target)
-            TreeLoader.remove_knuckles(gt)
-            
-        for n in gt.traverse():
-            if hasattr(n, "temp_id"):
-                n.del_feature("temp_id")
+        """
+        Exact joint rooting and polytomy resolution for unrooted or root-polytomic gene trees
+        under weighted DL reconciliation via PolytomySolver (see grandma.polsolver.root_and_resolve).
+
+        Evaluates all non-dominated edge rootings and all degree >= 4 vertex rootings using
+        exact PolytomySolver DP scoring, then resolves the optimal rooting into a binary tree.
+        On unrooted binary trees this reduces identically to classic Notung edge-rooting;
+        on root polytomies (e.g. star trees) or unrooted non-binary trees it finds the true
+        global minimum-DL rooted binary refinement.
+        """
+        from .polsolver import root_and_resolve
+        root_and_resolve(gt, st_wrapper, weights)
 
     @staticmethod
-    def resolve_polytomies_by_recon(gt: Tree, st_wrapper: SmrtTree, weights: Tuple[int, int], registry: NameRegistry, polytomy_size_limit: int = 6) -> None:
+    def resolve_polytomies_by_recon(gt: Tree, st_wrapper: SmrtTree, weights: Tuple[int, int], registry: NameRegistry, polytomy_size_limit: Optional[int] = None) -> None:
         """
-        Notung Algorithm: Resolves polytomies by building all binary topologies and picking min D/L.
-        Because the number of binary resolutions grows super-exponentially with polytomy size, we solve one polytomy at a time.
-        The polytomies are solved in postorder to ensure score remains relativelt invariant to the resolution of polytomies upstream.
-        Polytomy formula: (2k-3)!!
-        E.g., for k=3: 3, k=4: 15, k=5: 105, k=6: 945, k=7: 10395, k=8: 135135 ...
-        Hence, we put a safeguard cap at polytomy_size_limit to avoid combinatorial explosion, and simply resolve arbitrarily beyond that.
+        Exact polynomial-time polytomy resolution under weighted Duplication-Loss
+        reconciliation via PolytomySolver (Lafond et al. 2012, 2015; Zheng & Zhang 2014;
+        Noutahi et al. 2016 / ProfileNJ). See grandma.polsolver for details and attribution.
+
+        Replaces both the old (2k-3)!! brute-force enumerator and the heuristic large-polytomy
+        fallback: solves arbitrary polytomy degrees d >= 3 exactly in O(d^2) time per polytomy
+        (`polytomy_size_limit` is retained only for API compatibility and is no longer needed).
         """
-        def build_balanced_tree(nodes: List[Tree]) -> Tree:
-            """Helper to arbitrarily resolve paralogs/in-paralogs into a clean binary tree."""
-            if not nodes: return None
-            if len(nodes) == 1: return nodes[0]
-            while len(nodes) > 1:
-                nxt = []
-                for i in range(0, len(nodes), 2):
-                    if i + 1 < len(nodes):
-                        parent = Tree(name="<R>")
-                        parent.add_child(nodes[i])
-                        parent.add_child(nodes[i+1])
-                        nxt.append(parent)
-                    else:
-                        nxt.append(nodes[i])
-                nodes = nxt
-            return nodes[0]
-
-        def resolve_large_polytomy(poly_node: Tree) -> None:
-            """Species-Tree-Guided bottom-up heuristic for large polytomies."""
-            from .core import PairwiseRecon
-            st_bins = defaultdict(list)
-
-            pr = PairwiseRecon(dup_cost, loss_cost, True)
-            
-            # 1. Map each child to its ST LCA using exact Reconciliation (Flawless MUL-tree handling)
-            st_wrapper.make_lca(registry)
-            for c in list(poly_node.children):
-                c_detached = c.detach()
-                
-                # Assign a temp name to the root of this clade so we can reliably fetch its mapping
-                original_name = c_detached.name
-                temp_name = original_name if original_name else f"<TR_{id(c_detached)}>"
-                c_detached.name = temp_name
-                
-                # Flatten the standalone clade
-                c_wrapper = SmrtTree(tree_obj=c_detached)
-                c_wrapper.make_flat(registry)
-                
-                st_lca = None
-
-                _score, maps = pr.reconcile_sl(
-                    c_wrapper.flat_tree, st_wrapper.flat_tree,
-                    registry=registry, retmap=True)
-                if maps:
-                    mapped_st_name = maps[0].cor[temp_name][0]
-                    st_lca = st_wrapper.get_node(mapped_st_name)
-                
-                # Restore original name
-                if not original_name:
-                    c_detached.name = ""
-                    
-                if not st_lca:
-                    st_lca = st_wrapper.ete_tree # Fallback to ST root if heavily pruned
-                    
-                st_bins[st_lca].append(c_detached)
-                
-            # 2. Bottom-up postorder merge along the ST topology
-            accumulated = defaultdict(list)
-            for st_node in st_wrapper.ete_tree.traverse("postorder"):
-                child_gts = []
-                for st_child in st_node.children:
-                    if accumulated[st_child]:
-                        merged = build_balanced_tree(accumulated[st_child])
-                        if merged: child_gts.append(merged)
-                        
-                if len(child_gts) > 1:
-                    accumulated[st_node].append(build_balanced_tree(child_gts))
-                elif len(child_gts) == 1:
-                    accumulated[st_node].append(child_gts[0])
-                    
-                if st_node in st_bins:
-                    accumulated[st_node].extend(st_bins[st_node])
-                    
-            # 3. Apply the final resolved binary structure
-            final_nodes = accumulated[st_wrapper.ete_tree]
-            resolved_root = build_balanced_tree(final_nodes)
-            
-            if resolved_root:
-                if resolved_root.name == "<R>":
-                    for c in list(resolved_root.children):
-                        poly_node.add_child(c.detach())
-                else:
-                    poly_node.add_child(resolved_root.detach())
-
-        def get_rooted_topologies(items):
-            if len(items) == 1: return [items[0]]
-            if len(items) == 2: return [(items[0], items[1])]
-            res = []
-            first = items[0]
-            rest = items[1:]
-            for i in range(len(rest)):
-                for left_rest in combinations(rest, i):
-                    left_set = [first] + list(left_rest)
-                    right_set = [x for x in rest if x not in left_set]
-                    if not right_set: continue
-                    for lt in get_rooted_topologies(left_set):
-                        for rt in get_rooted_topologies(right_set):
-                            res.append((lt, rt))
-            return res
-
-        def apply_topology(node, topology):
-            if not isinstance(topology, tuple):
-                node.add_child(topology)
-                return
-            # A side that is a single subtree is attached directly: wrapping it in its own
-            # node would leave a unary node (knuckle) in the resolved gene tree.
-            for side, tag in zip(topology, ("<L>", "<R>")):
-                if isinstance(side, tuple):
-                    sub = Tree(name=tag)
-                    node.add_child(sub)
-                    apply_topology(sub, side)
-                else:
-                    node.add_child(side)
-
-        dup_cost, loss_cost = weights
-        has_poly = True
-        while has_poly:
-            has_poly = False
-            poly_node = None
-            for n in gt.traverse("postorder"):
-                if len(n.children) > 2:
-                    poly_node = n
-                    break
-                    
-            if poly_node:
-                has_poly = True
-
-                # Remeber to iterating over a static copy
-                children = list(poly_node.children)
-
-                # Safeguard: (2*polytomy_size_limit-3)!! possibilities. Fallback to arbitrary resolution.
-                if len(children) > polytomy_size_limit:
-                    resolve_large_polytomy(poly_node)
-                    # poly_node.resolve_polytomy(recursive=False)
-                    continue
-                    
-                best_score = float('inf')
-                best_topology = None
-                topologies = get_rooted_topologies(children)
-
-                scores = []
-                
-                for topo in topologies:
-                    # Apply permutation
-                    for c in list(poly_node.children): c.detach()
-                    apply_topology(poly_node, topo)
-                    
-                    # Score using reconcile.py
-                    score = TreeLoader._score_topology(gt, st_wrapper, dup_cost, loss_cost, registry)
-                    scores.append(score)
-                    
-                    if score < best_score:
-                        best_score = score
-                        best_topology = topo
-                        
-                    # Revert permutation
-                    for c in list(poly_node.children): c.detach()
-                    for c in children: poly_node.add_child(c)
-
-                        
-                # Apply optimal topology
-                if best_topology:
-                    for c in list(poly_node.children): c.detach()
-                    apply_topology(poly_node, best_topology)
+        from .polsolver import resolve_polytomies
+        resolve_polytomies(gt, st_wrapper, weights)
 
     # --- Specialized MUL-tree processing for iterative search ---
 
@@ -732,9 +549,8 @@ class TreeLoader:
         means some species labels more than one leaf.
         """
         if '#' in line:
-            from multree.reticulate_tree import ReticulateTree
             try:
-                t = Tree(ReticulateTree(line).tree.write(format=9), format=1)
+                t = SmrtTree.unfold_enewick(line)
             except Exception as e:
                 logger.log(f"reading the species network (extended Newick): {e}", 'e')
             logger.log("The species tree is a network: it is read as the MUL-tree it displays.", 'i')
@@ -769,18 +585,28 @@ class TreeLoader:
         from .recover import RecoveryPlan, RecoveryError, backbone_tree
 
         searches = tcf.mode in ("single", "full", "split", "mixed", "st-only", "no-st")
+        step = "Decomposing input MUL-tree"
+        logger.report_step(step, "In progress...")
         try:
             plan = RecoveryPlan.from_tree(t)
         except RecoveryError as e:
             if searches:
+                logger.report_step(step, "Failed")
                 logger.log(f"The input MUL-tree's events cannot be recovered: {e}.", 'e')
             # Without a decomposition, keep the first leaf of each species
             seen = set()
             keep = [leaf for leaf in t.iter_leaves() if not (leaf.name in seen or seen.add(leaf.name))]
             t.prune(keep)
+            logger.report_step(step, "Skipped: keeping single copy per taxon")
             return t
 
+        lo, hi = plan.n_events
+        ev_str = f"{lo}" if lo == hi else f"{lo}-{hi}"
+        logger.report_step(step, f"Success: {ev_str} graft(s), {len(plan.backbones)} backbone(s)")
         logger.log(f"Input MUL-tree: {plan.describe()}.", 'i')
+        if plan.is_heuristic:
+            logger.log("Exact peel DAG exceeded node budget on a densely interlocked block; "
+                       "used bounded Beam-A* fallback to construct valid graft paths.", 'w')
         if searches:
             # The config is frozen; the plan is attached once, at loading (as before for
             # the predefined reticulations), and travels with every derived config.
@@ -1000,13 +826,16 @@ class MulTreeManager:
             return {}
         step = "Reading ploidy file"
         logger.report_step(step, "In progress...")
-        ploidy_content = CommonOps._load_single_content(ploidies, "ploidies", logger, key="e")
+        if is_ploidy_text(ploidies):          # -x 'A 1': the list itself, not a file name
+            ploidy_content = ploidies
+        else:
+            ploidy_content = CommonOps._load_single_content(ploidies, "ploidies", logger, key="e")
         ploidy_dict: Dict[str, int] = {}
         allowed_species = st.node_map.keys()
         for line in ploidy_content.splitlines():
             parts = line.strip().split()
-            # Allow comments and skip empty lines
-            if parts[0].startswith('#') or not parts:
+            # Allow comments and skip empty lines (emptiness first: parts[0] of a blank line raises)
+            if not parts or parts[0].startswith('#'):
                 continue
             if len(parts) != 2:
                 logger.log(f"Invalid ploidy file line format: '{line}'. Expected 'species_name positive_int_ploidy', i.e., singly whitespace separated. Skipping.", 'w')
@@ -1236,7 +1065,7 @@ class MulTreeManager:
 
         # --- EARLY RETURN FOR ST-ONLY ---
         if self.tcf.mode == "st-only":
-            self.logger.log("INFO   : ST-only mode skips hybrid parsing and MUL-tree generation", 'i')
+            self.logger.log("ST-only mode skips hybrid parsing and MUL-tree generation.", 'i')
             return mul_trees, [], [], self.ploidies
         
         step = "Parsing hybrid clades"
@@ -1351,8 +1180,7 @@ class MulTreeManager:
 
         if idx == 1:
             self.logger.log("No graft leads from this tree to the input MUL-tree.", 'e')
-        self.logger.report_step(step, f"Success: {idx - 1} grafts towards the input MUL-tree "
-                                      f"(from {len(bases)} tree(s))")
+        self.logger.report_step(step, f"Success: {idx - 1} graft(s) from {len(bases)} tree(s)")
         return mul_trees
 
     def build(self,
@@ -1463,7 +1291,7 @@ def check_workload(work: float) -> None:
     if work > MAX_LG_COMB:
         raise RuntimeError(
             f"2^{work:.1f} allele assignments for this gene tree are above 'MAX_LG_COMB' \
-            ({MAX_LG_COMB}). Lower --cap, or clear --optim bit 3 for this dataset.")
+            ({MAX_LG_COMB}). Use --engine auto or dp (no enumeration limit), or lower --cap.")
 
 def _collapse_task(state: Dict[str, Any], payload: Tuple[int, MulTree]
                    ) -> Tuple[int, List[int], Optional[Dict[int, Tuple[int, int, float]]]]:
@@ -1510,6 +1338,23 @@ def _collapse_task(state: Dict[str, Any], payload: Tuple[int, MulTree]
     positions: Dict[int, Any] = {}
     counts: Optional[Dict[int, Tuple[int, int, float]]] = {} if want_counts else None
 
+    # group_units (the target-independent half of compute_groups) depends on the gene
+    # tree, the donor clade and the rule only. Keep it for the CURRENT donor clade - the
+    # MUL-trees of one donor are consecutive in the task list - so each (donor, gene tree)
+    # is grouped once instead of once per target, and memory stays at one donor's worth.
+    # `state` is this process's own copy (inherited under fork, loaded under spawn).
+    donor = frozenset(m_data.h_clade)
+    ucache = state.get('_units_cache')
+    if ucache is None or ucache[0] != donor:
+        ucache = state['_units_cache'] = (donor, {})
+    units_of = ucache[1]
+
+    def groups_for(g: int, gt: SmrtTree, r: int) -> GroupData:
+        u = units_of.get((g, r))
+        if u is None:
+            u = units_of[(g, r)] = group_units(gt, m_data.h_clade, registry, r)
+        return compute_groups(gt, m_data, registry, h1_sis, hx_sis_list, r, units=u)
+
     #from collections import Counter
     #c_max = max(Counter(l.pure for l in m_data.mt.ete_tree.iter_leaves()).values())
     # for now multi-MT with c_max > 2 shouldn't filter excessively [and we'll hope it
@@ -1519,7 +1364,7 @@ def _collapse_task(state: Dict[str, Any], payload: Tuple[int, MulTree]
     for g_idx, gt_obj in gene_trees.items():
         rep = rep_of.get(g_idx)
         if rep is None:
-            gd = compute_groups(gt_obj, m_data, registry, h1_sis, hx_sis_list, rule)
+            gd = groups_for(g_idx, gt_obj, rule)
             if g_idx in has_members:
                 positions[g_idx] = gt_obj.groups_to_positions(gd)
         else:
@@ -1528,8 +1373,7 @@ def _collapse_task(state: Dict[str, Any], payload: Tuple[int, MulTree]
                 # Order-independent: a member may precede its representative if the
                 # gene-tree dict is ever re-ordered. Cheaper than an assertion that
                 # fails deep inside a worker.
-                rep_gd = compute_groups(gene_trees[rep], m_data, registry,
-                                        h1_sis, hx_sis_list, rule)
+                rep_gd = groups_for(rep, gene_trees[rep], rule)
                 pos = positions[rep] = gene_trees[rep].groups_to_positions(rep_gd)
             gd = gt_obj.groups_from_positions(pos)
  
@@ -1539,7 +1383,9 @@ def _collapse_task(state: Dict[str, Any], payload: Tuple[int, MulTree]
         work = log2_combinations(n_amb, n_multi, c_max, use_exact)
 
         # ---- the FILTER metric: what decides the dataset ---------------------
-        if cap_by_work:
+        if cap >= NO_CAP:
+            metric = 0                           # no cap (engines auto, dp): nothing to measure
+        elif cap_by_work:
             metric = work
         elif rule == ENGINE_RULE:
             metric = n_amb                       # already GRAMPA's quantity
@@ -1551,8 +1397,7 @@ def _collapse_task(state: Dict[str, Any], payload: Tuple[int, MulTree]
             metric = cap_cache.get(key)
             if metric is None:
                 src = gt_obj if rep is None else gene_trees[rep]
-                eng_gd = compute_groups(src, m_data, registry, h1_sis, hx_sis_list,
-                                        ENGINE_RULE)
+                eng_gd = groups_for(key, src, ENGINE_RULE)
                 metric = cap_cache[key] = len(eng_gd.ambiguous_groups)
 
         if want_counts:
@@ -1565,6 +1410,8 @@ def _collapse_task(state: Dict[str, Any], payload: Tuple[int, MulTree]
         # MUL-tree, the reconciler enumerates the pinned units as well (see
         # core.pinning_is_exact), so the guard must count them; the cap metric above
         # keeps the pins, so the analysed gene-tree set does not move.
+        if state.get('use_dp'):
+            continue                             # scores and maps by DP: nothing is enumerated
         if gd.fixed_groups and not pin_exact:
             free = unpinned_groups(gd).ambiguous_groups
             work = log2_combinations(len(free), sum(1 for u in free if len(u) > 1), c_max, use_exact)
@@ -1662,7 +1509,12 @@ def _sweep_filter_task(state: Dict[str, Any], h_item: Tuple[str, int]) -> List[b
             run_bound = log2_combinations(
                 len(run_units), sum(1 for u in run_units if len(u) > 1), 2,
                 use_exact)
-        if run_bound <= MAX_LG_COMB:
+        if run_bound <= MAX_LG_COMB or state.get('auto_route'):
+            return False                        # auto_route: heavy gene trees go to the DP instead of sweep
+        if not pinning_is_exact(2, *state['weights']):
+            # The sweep then enumerates every unit unpinned (core.score_all_targets), so the
+            # un-pinned count IS the work - as the pairwise guard counts it in _collapse_task.
+            check_workload(run_bound)
             return False
 
         if filt_rule == rule and st_map is not None:
@@ -1680,6 +1532,47 @@ def _sweep_filter_task(state: Dict[str, Any], h_item: Tuple[str, int]) -> List[b
 
     return [sig for sig, gt_flat in flats.items() if _sweep_cap_decision(gt_flat)]
 
+
+def _sweep_route_task(state: Dict[str, Any], h_item: Tuple[str, int]) -> List[Tuple[bytes, float, float]]:
+    """
+    Engine 'auto', for ONE donor clade: (signature, sweep cost, DP cost) per gene tree, in
+    milliseconds, by the cost model of config.AUTO_COST. The sweep cost counts the unit-state
+    combinations score_all_targets enumerates - the run's rule and states, one sweep per
+    pinning pattern where pinning is exact and that is cheaper, one unpinned sweep
+    otherwise. The DP cost is per MUL-tree (target) of the donor clade.
+    """
+    from .core import sweep_engine
+
+    st_flat: FlatTree = state['st_flat']
+    flats: Dict[bytes, FlatTree] = state['flats_by_sig']
+    rule, use_exact, k = state['rule'], state['use_exact'], state['cost']
+    pin_states_ = sweep_engine(st_flat, *state['weights']).pin_states
+    exact_pins = pinning_is_exact(2, *state['weights'])
+
+    h1_name, h = h_item
+    sp_ids, targets = state['clade_ids'][h1_name], state['valid_t'][h1_name]
+    out = []
+    for sig, gt_flat in flats.items():
+        units = compute_units(gt_flat, sp_ids, rule=rule)
+        n_states = [2 + (1 if (use_exact and len(u) > 1) else 0) for u in units]
+        work = 1
+        for x in n_states:
+            work *= x
+        if units and exact_pins and targets:
+            st_map, _free = pin_states_(gt_flat, h, units, st_flat, targets)
+            per_pattern = 0
+            for pat in set(st_map.values()):
+                r = 1
+                for i, x in enumerate(pat):
+                    if x is None:
+                        r *= n_states[i]
+                per_pattern += r
+            work = min(work, per_pattern)
+        sweep = k['SWEEP_PAIR'] + k['SWEEP_COMB'] * (work if units else 0)
+        dp = len(targets) * (k['DP_MT'] + k['DP_UNIT'] * len(units) + k['COLLAPSE_MT'])
+        out.append((sig, sweep, dp))
+    return out
+
 class GeneTreeManager:
     def __init__(self, config: TaskConfig, logger: GranLogger, num_processes: int = 1,
                  pickle_action: str = 'archive', pool: Optional[WorkPool] = None):
@@ -1691,6 +1584,7 @@ class GeneTreeManager:
         self.dedup_threshold = getattr(config, 'disable_dedup_below', 0.05)
         self.rep_of: Dict[int, int] = {}        # the decision, read back by main
         self.dedup_latch_next = True            # ditto, drives the serial latch
+        self.last_route_costs: Optional[Dict[str, float]] = None
 
         self._pool = pool
         self._owns_pool = pool is None
@@ -1782,6 +1676,7 @@ class GeneTreeManager:
             self.logger.report_step(step, "In progress...")
             try:
                 CommonOps._make_tar(pickle_dir)
+                rmtree(pickle_dir)
                 self.logger.report_step(step, f"Success: created {pickle_dir.name}.tar")
             except Exception as e:
                 self.logger.log(f"Failed to store pickle directory: {e}", 'w')
@@ -1808,7 +1703,16 @@ class GeneTreeManager:
             step_unpack = "Unpacking pickle archive"
             self.logger.report_step(step_unpack, "In progress...")
             try:
-                unpack_archive(extant_path, extract_dir=pickle_dir)
+                # Archives created by _make_tar/_make_gztar store entries under '<pickle_dir.name>/...';
+                # extract into pickle_dir.parent to avoid nesting 'pkls/pkls/', while still handling
+                # legacy flat archives whose members sit at the archive root.
+                extract_target = pickle_dir
+                with tarfile.open(extant_path, 'r:*') as tf:
+                    names = tf.getnames()
+                    prefix = pickle_dir.name + '/'
+                    if names and any(n == pickle_dir.name or n.startswith(prefix) for n in names):
+                        extract_target = pickle_dir.parent
+                unpack_archive(extant_path, extract_dir=extract_target)
                 self.logger.report_step(step_unpack, "Success")
             except Exception as e:
                 self.logger.log(f"Failed to unpack archive: {e}", 'w')
@@ -1878,7 +1782,7 @@ class GeneTreeManager:
             'want_counts': want_counts, 'rep_of': self.rep_of, 'rule': tcf.unit_rule,
             'cap_by_work': tcf.cap_by_work, 'use_exact': tcf.use_exact,
             'pickle_dir': str(pickle_dir), 'run_prefix': tcf.run_prefix,
-            'weights': tuple(tcf.weights)}
+            'weights': tuple(tcf.weights), 'use_dp': tcf.use_dp}
 
         # A pool costs interpreter start-up (~0.3 s for 8 workers under spawn) plus a full
         # serialisation of every gene tree. Below this threshold it never repays itself.
@@ -1955,13 +1859,19 @@ class GeneTreeManager:
         tcf = self.tcf
         state = {'st_flat': st_flat, 'flats_by_sig': flats_by_sig, 'clade_ids': clade_ids, 'valid_t': valid_t,
                  'group_cap': tcf.group_cap, 'rule': tcf.unit_rule, 'cap_by_work': tcf.cap_by_work,
-                 'use_exact': tcf.use_exact, 'weights': tcf.weights}
+                 'use_exact': tcf.use_exact, 'weights': tcf.weights, 'auto_route': tcf.auto_route}
         donors = [(name, h_id[name]) for name in clade_ids if name in h_id]
  
+        # Under spawn (Windows), skip standing up a fresh pool for tiny filter passes
+        # whose in-process runtime (<1s) is dwarfed by worker spawn (~15s).
+        min_par = (len(donors) + 1
+                   if (not _USE_FORK and self.pool._pool is None
+                       and len(donors) * len(flats_by_sig) < 12000)
+                   else None)
         gt_failures: Dict[int, int] = {}
         for over in self.pool.map_unordered(
                 _sweep_filter_task, donors, state=state, desc="# Filtering ", unit="h1",
-                disable=self.logger.disable_tqdm):
+                disable=self.logger.disable_tqdm, min_parallel=min_par):
             for sig in over:
                 for g_idx in members[sig]:
                     gt_failures[g_idx] = gt_failures.get(g_idx, 0) + 1
@@ -1974,6 +1884,66 @@ class GeneTreeManager:
  
         self.write_filtered_trees(gene_trees, gt_failures, original_count)
         return gt_failures
+
+    def route_by_sweep_work(self, gene_trees: Dict[int, SmrtTree], st_flat: FlatTree,
+                            clade_ids: Dict[str, Set[int]], h_id: Dict[str, int],
+                            valid_t: Dict[str, List[int]], registry: NameRegistry,
+                            n_mts: int) -> Set[int]:
+        """Engine 'auto': the gene trees the pairwise DP scores faster than the sweep, summed
+        over the donor clades (_sweep_route_task) - or none, when the estimated saving does
+        not pay for building the n_mts MUL-trees the DP needs."""
+        step = "Routing gene trees (sweep or DP)"
+        self.logger.report_step(step, "In progress...")
+        flats_by_sig: Dict[bytes, FlatTree] = {}
+        members: Dict[bytes, List[int]] = {}
+        for g_idx, gt in gene_trees.items():
+            gt.make_flat(registry)
+            sig = gt.canon_sig
+            flats_by_sig.setdefault(sig, gt.flat_tree)
+            members.setdefault(sig, []).append(g_idx)
+        tcf = self.tcf
+        state = {'st_flat': st_flat, 'flats_by_sig': flats_by_sig, 'clade_ids': clade_ids, 'valid_t': valid_t,
+                 'rule': tcf.unit_rule, 'use_exact': tcf.use_exact, 'weights': tcf.weights, 'cost': AUTO_COST}
+        donors = [(name, h_id[name]) for name in clade_ids if name in h_id]
+        sweep_ms: Dict[bytes, float] = dict.fromkeys(flats_by_sig, 0.0)
+        dp_ms: Dict[bytes, float] = dict.fromkeys(flats_by_sig, 0.0)
+        min_par = (len(donors) + 1
+                   if (not _USE_FORK and self.pool._pool is None
+                       and len(donors) * len(flats_by_sig) < 12000)
+                   else None)
+        for rows in self.pool.map_unordered(_sweep_route_task, donors, state=state, desc="# Routing   ",
+                                            unit="h1", disable=self.logger.disable_tqdm, min_parallel=min_par):
+            for sig, sw, dp in rows:
+                sweep_ms[sig] += sw
+                dp_ms[sig] += dp
+        # Per distinct gene tree: the sweep and the DP both score a de-duplication class once.
+        heavy_sigs = [sig for sig in flats_by_sig if dp_ms[sig] < sweep_ms[sig]]
+        saving = sum(sweep_ms[sig] - dp_ms[sig] for sig in heavy_sigs)
+        if saving <= AUTO_COST['BUILD_MT'] * n_mts:
+            heavy_sigs = []
+        heavy_sig_set = set(heavy_sigs)
+        heavy: Set[int] = {g for sig in heavy_sigs for g in members[sig]}
+
+        # Record aggregate cost estimates for run_sweep's adaptive high-map-demand check:
+        #   * hybrid_score_ms: sweep on light distinct GTs + (build + collapse + DP-score) on heavy
+        #   * pw_1pass_ms    : build + collapse (deduped) + DP-map (un-deduped, * MAP_OVERHEAD_DP)
+        coll_per_sig = AUTO_COST['COLLAPSE_MT'] * n_mts
+        est_pw_1pass_ms = AUTO_COST['BUILD_MT'] * n_mts
+        for sig, m_list in members.items():
+            dp_only = max(0.0, dp_ms[sig] - coll_per_sig)
+            est_pw_1pass_ms += coll_per_sig + len(m_list) * MAP_OVERHEAD_DP * dp_only
+        est_light_sweep_ms = sum(sweep_ms[sig] for sig in flats_by_sig if sig not in heavy_sig_set)
+        est_heavy_ms = ((AUTO_COST['BUILD_MT'] * n_mts + sum(dp_ms[sig] for sig in heavy_sigs))
+                        if heavy_sigs else 0.0)
+        self.last_route_costs = {
+            'hybrid_score_ms': est_light_sweep_ms + est_heavy_ms,
+            'pw_1pass_ms': est_pw_1pass_ms,
+            'n_mts': float(n_mts),
+        }
+
+        self.logger.report_step(step, f"Success: {len(gene_trees) - len(heavy)} by sweep, {len(heavy)} by DP",
+                                full_update=True)
+        return heavy
 
     def filter_and_check(self, mul_trees: Dict[int, MulTree], gene_trees: Dict[int, SmrtTree],
                          fails_by_mt=None, counts_by_mt=None, reused=()) -> Dict[int, int]:

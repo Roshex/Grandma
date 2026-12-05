@@ -137,11 +137,14 @@ class DatasetGenerator:
 
             skip_next = False
             # Flags we must remove so we can override them
-            override_flags = {'-s', '--species-tree', '-g', '--gene-trees', '-o', '--output-dir', '--generate', '-m', '--mode', '--nesting'}
+            override_flags = {'-s', '--species-tree', '-g', '--gene-trees', '-o', '--output-dir', '--generate', '-m', '--mode', '--nesting',
+                              '--start'}
             
             for arg in sys.argv[1:]:
                 if skip_next:
                     skip_next = False
+                    continue
+                if arg == '--overwrite':           # decided per execution below
                     continue
                 
                 # Handle flag=value syntax
@@ -169,14 +172,22 @@ class DatasetGenerator:
                     if self.skip_finished and run_finished(ds_dir / mode_str):
                         self.logger.log(f"  Finished already, skipped: {ds_dir.name}/{mode_str}", 'i')
                         continue
-                    if self.skip_finished and (ds_dir / mode_str).exists():
-                        self.logger.log(f"  Unfinished, run again in its folder: {ds_dir.name}/{mode_str}", 'w')
+                    # An execution folder that already holds a run: resume it when only the
+                    # unfinished ones are run (skip_finished), otherwise start it over.
+                    start = []
+                    if (ds_dir / mode_str).exists():
+                        if self.skip_finished:
+                            self.logger.log(f"  Unfinished, resumed in its folder: {ds_dir.name}/{mode_str}", 'w')
+                            start = ['--start', 'auto']
+                        else:
+                            start = ['--start', '0']
                     
                     # Inject paths and execution args
                     cmd.extend(['-s', str(ds_dir / "species_tree.tre")])
                     cmd.extend(['-g', str(ds_dir / "gene_trees.tre")])
                     cmd.extend(['-o', str(ds_dir / mode_str)])
                     cmd.extend(exec_args)
+                    cmd.extend(start)
                     
                     self.logger.log(f"  Command: {' '.join(cmd)}", 'i')
                     
@@ -193,6 +204,11 @@ class DatasetGenerator:
     def _generate_dataset(self, name: str, events: List[Tuple[str, str]]):
         ds_dir = self.output_dir / name
         ds_dir.mkdir(parents=True, exist_ok=True)
+
+        # Reproducible: every draw below comes from `random`, seeded from --seed and the dataset's
+        # name (a str seed is hashed with SHA-512, so it does not depend on PYTHONHASHSEED). A
+        # dataset is therefore the same whatever else the plan holds or in which order it runs.
+        random.seed(f"{getattr(self.args, 'seed', 42)}|{name}")
 
         # 1. Build Ground Truth ST (Cumulative)
         # Parse with format=1 to support internal node names
@@ -212,7 +228,7 @@ class DatasetGenerator:
                 # Resolve pure name to find all instances (e.g., SpeciesA, SpeciesA*)
                 # If h2_name is a specific node name (e.g. <3>), get its pure form
                 temp_node = st_wrapper.get_node(h2_name)
-                targets = st_wrapper.match(temp_node.pure)
+                targets = st_wrapper.match(temp_node.pure) if temp_node else []
                 
                 if not h1_node or not targets:
                     self.logger.log(f"  Dataset {name}: Skipping event {k} ({h1_name}->{h2_name}) in ground truth: source or target nodes not found.", 'w')
@@ -254,7 +270,7 @@ class DatasetGenerator:
                 # Targets: Find all matching candidates in current GT structure
                 # We must find matches FIRST, then perturb each one individually
                 temp_node = gt_wrapper.get_node(h2_name)
-                raw_targets = gt_wrapper.match(temp_node.pure)
+                raw_targets = gt_wrapper.match(temp_node.pure) if temp_node else []
                 
                 if not p_h1_node or not raw_targets:
                     self.logger.log(f"  Dataset {name}: Skipping event {k} ({h1_name}->{h2_name}) in gene tree: source or target nodes not found.", 'w')

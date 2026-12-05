@@ -19,7 +19,7 @@ import dataclasses
 from pathlib import Path
 from typing import Optional, Tuple, Dict, Any, List, Union, Set
 
-from .config import InitParser, GlobalContext, TaskConfig
+from .config import InitParser, GlobalContext, TaskConfig, SWEEP_TO_PW_FAST_THRESHOLD
 from .flow import FlowManager
 from .logger import GranLogger, LogInheritance
 from .models import SmrtTree, MulTree, NameRegistry, TaskResult, HistoryType, ConcurrTask, TreeCache
@@ -135,6 +135,23 @@ class Task:
         return tcf.use_sweep and tcf.mode not in ("st-only", "check-nums", "repair", "build-mts") \
             and not (plan is not None and plan.pending(tcf.st))
     
+    @staticmethod
+    def _maps_for_most(tcf: TaskConfig, n_candidates: int) -> bool:
+        """Cheap pre-gene-tree high-map-demand shortcut for engine 'auto'.
+
+        1-pass pairwise beats sweep + map-K-winners iff:
+            (1 - K / M) * T_pw_1pass < T_sweep_all  <=>  K / M > 1 - T_sweep_all / T_pw_1pass.
+        Because TargetSweep avoids building and collapsing all (M - K) unselected MUL-trees,
+        T_sweep_all / T_pw_1pass is typically <= 0.30, placing the break-even at ~0.70-0.75
+        (NOT 0.10). We use SWEEP_TO_PW_FAST_THRESHOLD (0.7) here so obvious "map most/all"
+        requests (e.g. n_best <= -4) skip the sweep setup immediately without needing the
+        more expensive AUTO_COST routing pass; requests below 0.7 enter run_sweep(), where
+        engine 'auto' evaluates the exact cost-model break-even after route_by_sweep_work().
+        """
+        num = n_candidates + (0 if tcf.mode == "no-st" else 1)
+        n_best = num if (tcf.n_best <= -4 or tcf.n_best > num) else tcf.n_best
+        return n_best > num * SWEEP_TO_PW_FAST_THRESHOLD
+
     def execute(self, tcf: TaskConfig) -> Tuple[Optional[TaskResult], Dict[str, Any]]:
 
         # Setup task
@@ -169,6 +186,14 @@ class Task:
                     self.ctx.nesting, self.ctx.strict_max, self.ctx.allow_redun, sweep_mode=True)
                 if not mt_space:
                     return self.logger.end_report(), {}
+                if tcf.auto_route and self._maps_for_most(tcf, len(mt_space[0])):
+                    # Engine auto: when maps are wanted for most MUL-trees, the pairwise path,
+                    # which maps as it scores, does once what the sweep would do twice.
+                    self.logger.log("Engine auto: maps are wanted for most MUL-trees, so they are scored "
+                                    "and mapped in one pairwise pass instead of the sweep.", 'i')
+                    self.mul_trees = {} if tcf.mode == "no-st" else {0: MulTree(mt=self.spec_tree)}
+                    self.mul_mgr.build(mt_space[0], self.mul_trees)
+                    mt_space = None
             else:
                 # Build MUL-Trees
                 self.mul_trees, h1_nodes, h2_nodes, ploidies = self.mul_mgr.index(
@@ -234,23 +259,6 @@ class Task:
             # the spill files.
             self.pool.cleanup()
         
-        # Extract Best Result from StepResult properties: kept_mul_maps is Dict[mul_idx, Dict[g_idx, Maps]]
-        min_idx = step_result.mt_idx()
-        min_data = step_result.mul_trees[min_idx]
-        min_maps = step_result.kept_mul_maps[min_idx]
-        
-        # Orthology (TBD)
-        if self.ctx.orth_opt and min_maps:
-            # OrthologyLabeler expects dict of results. We pass min_maps directly.
-            # NOTE: OrthologyLabeler might need adjustment if it expects a list vs dict, 
-            # but standard dict iteration works for both.
-            # We pass keys as gene_num, values as ReconResult
-            # OrthologyLabeler.run signature: gene_trees, min_maps_dict
-            # But ReconResult wraps maps. Orthology.py uses res[3] (maps) and res[4] (dups)
-            # or attributes if updated. Assuming strict compat, we pass the wrapper.
-            OrthologyLabeler.run(self.gene_trees, min_maps, min_data.mt, 
-                                min_data.h_clade, tcf.output_dir, tcf.run_prefix)
-
         # Final Cleanup and Prep for Next Iteration
         self.gene_mgr.handle_pickles()
 
@@ -284,50 +292,281 @@ class Engine:
 
         # Flow Manager for Iterative Modes, lazy init
         self.flow_mgr = None
+        self._checkpointing = False             # set by run(): save a frontier after every depth
 
-        # Seed Initialization
+        # Seed Initialization: both generators (numpy is always loaded by now, so the old
+        # either/or left Python's random - used by the debug sampler - unseeded)
+        random.seed(self.ctx.seed)
         if 'numpy' in sys.modules:
             import numpy; numpy.random.seed(self.ctx.seed)
-        else:
-            random.seed(self.ctx.seed)
 
     def run(self) -> Dict[str, Union[SmrtTree, HistoryType, Any]]:
 
         run_mode = self.tcf.mode
+        # Print top-level configuration first so Species tree input shows the real input path
+        # (not "Memory object") and any MUL-tree preparation table sits cleanly beneath it.
+        self.flow_logger.start_info(self.ctx, self.tcf)
+
         recovering = self._load_mul_input(run_mode)
         # Init FlowManager for any iterative mode, and single - to return history.
         # Recovering a MUL-tree input is serial, whatever the mode that follows it.
         flow_mode = "full" if recovering and run_mode in ("single", "st-only", "no-st") else run_mode
         if run_mode in ("full", "split", "mixed", "single", "st-only", "no-st") and not self.ctx.norun:
-            self.flow_mgr = FlowManager(self.ctx, flow_mode, self.flow_logger)
+            is_iter_flow = flow_mode in ("full", "split", "mixed")
+            multi_bb = recovering and getattr(self.tcf, 'recovery', None) is not None and len(self.tcf.recovery.backbones) > 1
+            is_beam = is_iter_flow and (self.tcf.n_best != 1 or multi_bb)
+            self.flow_mgr = FlowManager(self.ctx, flow_mode, self.flow_logger, is_beam=is_beam)
 
-        self.flow_logger.start_info(self.ctx, self.tcf)
+        # Frontiers are saved after every depth so that the run can be resumed (--start);
+        # not while recovering a MUL-tree input, whose run cannot be resumed.
+        self._checkpointing = not recovering and run_mode in ("full", "split", "mixed")
+        ckpt = None
+        if self.ctx.resume_from is not None:
+            ckpt = self.flow_mgr.load_checkpoint(self.ctx.resume_from)
+            self.flow_logger.log(f"Resumed the {ckpt['regime']} frontier of depth {ckpt['depth']} "
+                                 f"({len(ckpt['frontier'])} task(s)).", 'i')
 
         final_smtree = None
         if recovering:
             final_smtree = self.run_recovered(run_mode)
         elif run_mode == "mixed":
-            final_smtree = self.run_mixed()
+            final_smtree = self.run_mixed(ckpt)
         elif run_mode == "full":
-            final_smtree = self.run_full()
+            final_smtree = self.run_full(ckpt)
         elif run_mode == "split":
-            final_smtree = self.run_split()
+            final_smtree = self.run_split(ckpt)
         else:
             final_smtree = self.run_noniter()
 
+        assessment = None
         if final_smtree:
             final_smtree.write_forms(self.ctx.root_dir)
+            if self.ctx.orth_opt:
+                self._write_orthologies(final_smtree)
             is_iter = run_mode in ("full", "split", "mixed") or recovering
             task_tree_ascii = self.flow_mgr.create_problem_tree_ascii() if is_iter else None
             # Visualize with reticulate tree's built-in function (requires matplotlib)
             rt = final_smtree.to_rt() if self.ctx.debug else None
-            orig_tree = TreeLoader.spec_tree(self.tcf, GranLogger.dummy()).ete_tree
+            if recovering:
+                # For a recovered MUL-tree input, the winning decomposition may start from
+                # any valid backbone in plan.backbones (not necessarily the standalone best-ST
+                # backbone held in self.tcf.st); check containment against the winning backbone.
+                plan = getattr(self.tcf, 'recovery', None)
+                from .recover import backbone_tree
+                orig_tree = self.tcf.st.ete_tree
+                if plan is not None:
+                    for b in plan.backbones:
+                        cand_bb = SmrtTree(tree_obj=backbone_tree(b)).ete_tree
+                        if final_smtree.contains(cand_bb):
+                            orig_tree = cand_bb
+                            break
+            else:
+                import tempfile
+                with tempfile.TemporaryDirectory() as tmp:       # absorbs the loader's side files
+                    orig_tree = TreeLoader.spec_tree(self.tcf.update(output_dir=Path(tmp)), GranLogger.dummy(),
+                                                     root_str=self.ctx.root_spec).ete_tree
+            if self.ctx.assess_backbone:
+                assessment = self._assess_backbone(final_smtree, orig_tree)
             self.flow_logger.final_report(final_smtree, orig_tree, rt, task_tree_ascii, is_iter, self.ctx.plot)
 
         return {
             'final_tree': final_smtree,
             'history': self.ctx.history,
-            'maps': None # to be supported later
+            'maps': None, # to be supported later
+            'backbone_assessment': assessment,
+        }
+
+    def _write_orthologies(self, final_tree: SmrtTree) -> None:
+        """--orthologies: classify the gene copies of every input gene tree (loaded and repaired
+        exactly as the run's first task did) against the final MUL-tree (grandma.orthology)."""
+        import tempfile
+        step = "Orthology of gene copies"
+        self.flow_logger.report_step(step, "In progress...")
+        quiet = GranLogger.dummy()
+        with tempfile.TemporaryDirectory() as tmp:           # absorbs the loader's side files
+            tcf = self.tcf.update(output_dir=Path(tmp))
+            spec = TreeLoader.spec_tree(tcf, quiet, root_str=self.ctx.root_spec)
+            gene_trees = TreeLoader.gene_trees(tcf, quiet, spec, registry=NameRegistry()) if spec else None
+        if not gene_trees:
+            self.flow_logger.report_step(step, "Skipped: no gene trees to label")
+            return
+        orth_path, _ = OrthologyLabeler.run(gene_trees, final_tree, self.tcf.weights, self.ctx.root_dir,
+                                            self.tcf.run_prefix, self.flow_logger)
+        self.flow_logger.report_step(step, f"Success: {len(gene_trees)} gene trees, see {orth_path.name}")
+
+    def _assess_backbone(self, final_tree: SmrtTree, orig_tree: Any, max_score_backbones: int = 512) -> Optional[Dict[str, Any]]:
+        """--assess-backbone: decompose the final MUL-tree with maximal-only peeling and check
+        whether an alternative singly-labelled backbone explains the same MUL-tree in fewer
+        events or achieves a strictly lower singly-labelled parsimony score than the input ST."""
+        import re
+        import tempfile
+        from .core import PairwiseRecon
+        from .logger import HAS_PSUTIL
+        from .recover import RecoveryError, RecoveryPlan, backbone_tree, leaf_pure, tree_canon
+
+        self.flow_logger.title_banner("Post-run Backbone Assessment")
+        self.flow_logger.report_step("", "", start=True, enable_benchmark=False)
+        border = "=" * (175 if HAS_PSUTIL else 150)
+
+        # Check whether the final tree actually contains polyploidy events
+        pure_leaves = [leaf_pure(l) for l in final_tree.ete_tree.iter_leaves()]
+        if len(pure_leaves) == len(set(pure_leaves)):
+            self.flow_logger.report_step("Decomposing final MUL-tree", "Skipped: 0 events (singly-labelled)")
+            self.flow_logger.log(border, 'i')
+            self.flow_logger.log("Backbone assessment skipped: final tree has no polyploidy events.", 'i')
+            return {'status': 'skipped_singly_labelled'}
+
+        if not self.tcf.gts:
+            self.flow_logger.report_step("Decomposing final MUL-tree", "Skipped: no gene trees provided")
+            self.flow_logger.log(border, 'i')
+            return {'status': 'skipped_no_gene_trees'}
+
+        # Step 1: Decompose final MUL-tree with maximal_only=True (Exact Prime-Block A* + Beam fallback)
+        step_dec = "Decomposing final MUL-tree"
+        self.flow_logger.report_step(step_dec, "In progress...")
+        try:
+            plan = RecoveryPlan.from_tree(final_tree.ete_tree, maximal_only=True)
+        except RecoveryError as e:
+            self.flow_logger.report_step(step_dec, "Failed")
+            self.flow_logger.log(border, 'i')
+            self.flow_logger.log(f"Backbone assessment could not decompose the final MUL-tree: {e}", 'w')
+            return {'status': 'failed', 'error': str(e)}
+
+        lo, hi = plan.n_events
+        ev_str = f"{lo}" if lo == hi else f"{lo}-{hi}"
+        self.flow_logger.report_step(step_dec, f"Success: {ev_str} graft(s), {len(plan.backbones)} backbone(s)")
+        if plan.is_heuristic:
+            self.flow_logger.log("Backbone assessment used bounded Beam-A* fallback on a large interlocked block.", 'w')
+
+        # Count inferred events recorded in the final tree's eNewick
+        try:
+            enewick_str = final_tree.to_enewick()
+            inferred_events = len(set(re.findall(r"#H\d+", enewick_str)))
+        except Exception:
+            inferred_events = lo
+
+        # Step 2: Score candidate backbones (+ input ST) under the exact same gene trees & weights
+        step_sc = "Scoring candidate backbones"
+        self.flow_logger.report_step(step_sc, "In progress...")
+        orig_canon = tree_canon(orig_tree)
+        candidates: List[str] = list(plan.backbones)
+        capped = False
+        if len(candidates) > max_score_backbones:
+            candidates = candidates[:max_score_backbones]
+            capped = True
+        if orig_canon not in candidates:
+            candidates.append(orig_canon)
+
+        quiet = GranLogger.dummy()
+        registry = NameRegistry()
+        spec_ref = SmrtTree(tree_obj=orig_tree.copy())
+        spec_ref.make_lca(registry)
+        with tempfile.TemporaryDirectory() as tmp:
+            tcf_tmp = self.tcf.update(output_dir=Path(tmp), mode='full')
+            gt_dict = TreeLoader.gene_trees(tcf_tmp, quiet, spec_ref, registry=registry)
+        if not gt_dict:
+            self.flow_logger.report_step(step_sc, "Skipped: no gene trees loaded")
+            self.flow_logger.log(border, 'i')
+            return {'status': 'skipped_no_gene_trees'}
+
+        pr = PairwiseRecon(*self.tcf.weights, True)
+        use_q = (self.tcf.quota_gts == 'harmonic')
+        gt_items = []
+        for gt in gt_dict.values():
+            gt.make_flat(registry)
+            gt_items.append((gt.flat_tree, gt.Q if use_q else 1.0))
+
+        scored: List[Tuple[float, str, bool, bool]] = []
+        orig_score: Optional[float] = None
+        for bb_canon in candidates:
+            bb_smrt = SmrtTree(tree_obj=backbone_tree(bb_canon))
+            bb_smrt.make_lca(registry)
+            sc = sum(w * pr.reconcile_sl(gf, bb_smrt.flat_tree, registry=registry)[0] for gf, w in gt_items)
+            is_orig = (bb_canon == orig_canon)
+            in_plan = (bb_canon in plan.backbone_set)
+            if is_orig:
+                orig_score = sc
+            scored.append((sc, bb_canon, is_orig, in_plan))
+
+        # Sort by ascending score, breaking ties in favor of min-event backbones, then input ST, then canonical order
+        scored.sort(key=lambda x: (x[0], 0 if x[3] else 1, 0 if x[2] else 1, x[1]))
+        best_score, best_canon, best_is_orig, best_in_plan = scored[0]
+        plan_scored = [x for x in scored if x[3]]
+        best_plan_score, best_plan_canon, best_plan_is_orig, _ = plan_scored[0]
+        assert orig_score is not None
+
+        event_compressed = (lo < inferred_events)
+        score_improved = (not best_is_orig) and (best_score < orig_score - 1e-9)
+        better_found = score_improved or (event_compressed and not best_plan_is_orig)
+
+        self.flow_logger.report_step(step_sc, f"Success: best {best_score:g} vs input {orig_score:g}")
+        self.flow_logger.log(border, 'i')
+
+        # Write <prefix>-backbone-assessment.txt and (when warranted) <prefix>-alt-backbone.tre
+        report_path = self.ctx.root_dir / f"{self.tcf.run_prefix}-backbone-assessment.txt"
+        alt_path: Optional[Path] = None
+        chosen_alt_canon = best_canon if score_improved else best_plan_canon
+        verdict = "BETTER_BACKBONE_FOUND" if better_found else (
+            "EVENT_COMPRESSION_SAME_BACKBONE" if event_compressed else "INPUT_ST_CONSISTENT"
+        )
+        with open(report_path, 'w') as f:
+            f.write("# GRANDMA Post-run Backbone Assessment (maximal_only=True)\n")
+            f.write(f"# Inferred_events:\t{inferred_events}\n")
+            f.write(f"# Min_maximal_peel_events:\t{lo}\n")
+            f.write(f"# Candidate_backbones:\t{len(plan.backbones)}"
+                    f"{' (scored first ' + str(max_score_backbones) + ')' if capped else ''}\n")
+            f.write(f"# Input_ST_SL_score:\t{orig_score:g}\n")
+            f.write(f"# Input_ST_in_min_event_backbones:\t{orig_canon in plan.backbone_set}\n")
+            f.write(f"# Best_backbone_SL_score:\t{best_score:g}\n")
+            f.write(f"# Heuristic_beam_fallback:\t{plan.is_heuristic}\n")
+            f.write(f"# Verdict:\t{verdict}\n")
+            f.write("Rank\tIs_Input_ST\tIn_Min_Backbones\tSL_Score\tDelta_vs_Input\tNewick\n")
+            for rank, (sc, bb_c, is_orig, in_plan) in enumerate(scored, 1):
+                f.write(f"{rank}\t{'yes' if is_orig else 'no'}\t{'yes' if in_plan else 'no'}\t"
+                        f"{sc:g}\t{sc - orig_score:+g}\t{bb_c};\n")
+
+        if better_found:
+            alt_path = self.ctx.root_dir / f"{self.tcf.run_prefix}-alt-backbone.tre"
+            alt_path.write_text(f"{chosen_alt_canon};\n")
+            reasons = []
+            if score_improved:
+                reasons.append(f"lower SL parsimony score ({best_score:g} vs input {orig_score:g}, delta {best_score - orig_score:+g})")
+            if event_compressed:
+                reasons.append(f"fewer reticulation events ({lo} vs {inferred_events} inferred)")
+            self.flow_logger.log(
+                f"Backbone assessment: an alternative backbone of the final MUL-tree has "
+                f"{' and '.join(reasons)}. Consider re-running GRANDMA with -s {alt_path}",
+                'w',
+            )
+        elif event_compressed:
+            self.flow_logger.log(
+                f"Backbone assessment: the final MUL-tree can be decomposed in {lo} maximal graft(s) "
+                f"(vs {inferred_events} inferred); input ST remains the best-scoring backbone ({orig_score:g}).",
+                'i',
+            )
+        else:
+            self.flow_logger.log(
+                f"Backbone assessment: input ST is consistent with the final MUL-tree "
+                f"({len(plan.backbones)} candidate backbone(s), input score {orig_score:g}, "
+                f"best score {best_score:g}, {lo} event(s)).",
+                'i',
+            )
+        self.flow_logger.log(f"Backbone assessment report written to: {report_path}", 'i')
+
+        return {
+            'status': 'ok',
+            'verdict': verdict,
+            'inferred_events': inferred_events,
+            'min_events': lo,
+            'n_backbones': len(plan.backbones),
+            'input_st_score': orig_score,
+            'input_st_in_min_backbones': orig_canon in plan.backbone_set,
+            'best_backbone_score': best_score,
+            'best_backbone_is_input': best_is_orig,
+            'best_backbone_newick': f"{chosen_alt_canon if better_found else best_canon};",
+            'is_heuristic': plan.is_heuristic,
+            'report_file': report_path,
+            'alt_backbone_file': alt_path,
         }
 
     # ------------------------------------------------------------------------------
@@ -347,11 +586,31 @@ class Engine:
         if self.ctx.start_pt:
             self.flow_logger.log("Resuming a run whose input is a MUL-tree is not supported; run with "
                                  "--start 0 (or remove the output directory).", 'e')
+
+        from .logger import HAS_PSUTIL
+        self.flow_logger.title_banner("Preparing Input MUL-tree / Network")
+        self.flow_logger.report_step("", "", start=True, enable_benchmark=self.ctx.bench)
         st = TreeLoader.spec_tree(self.tcf, self.flow_logger, root_str=self.ctx.root_spec)
         plan = getattr(self.tcf, 'recovery', None)
         if st is None or plan is None:
+            self.flow_logger.log("=" * (175 if HAS_PSUTIL else 150), 'i')
             return False
-        self.tcf = self.tcf.update(st=self._best_backbone(plan, st))
+        best_bb = self._best_backbone(plan, st)
+        self.flow_logger.log("=" * (175 if HAS_PSUTIL else 150), 'i')
+        if self.flow_logger.bench and self.flow_logger.benchmarks:
+            bench_file = self.ctx.root_dir / f"{self.tcf.run_prefix}-prep-benchmarks.txt"
+            try:
+                with open(bench_file, 'w') as f:
+                    f.write("Step\tTime_Seconds\n")
+                    for step_name, elapsed in self.flow_logger.benchmarks:
+                        f.write(f"{step_name}\t{elapsed}\n")
+                self.flow_logger.log(f"Preparation benchmarks saved to: {bench_file}", 'i')
+            except Exception as e:
+                self.flow_logger.log(f"Failed to write preparation benchmarks: {e}", 'w')
+            self.flow_logger.bench = False
+        self.flow_logger.benchmarks = None
+
+        self.tcf = self.tcf.update(st=best_bb)
         return True
 
     def _best_backbone(self, plan, first: SmrtTree) -> SmrtTree:
@@ -363,7 +622,10 @@ class Engine:
         by their final scores). Scored over all gene trees, unweighted, with the
         singly-labelled engine; on any failure the first backbone is kept.
         """
+        step = "Scoring candidate backbones"
+        self.flow_logger.report_step(step, "In progress...")
         if len(plan.backbones) == 1:
+            self.flow_logger.report_step(step, "Success: 1 unique backbone")
             return first
         from .core import PairwiseRecon
         from .recover import backbone_tree
@@ -383,9 +645,11 @@ class Engine:
                 if best_score is None or score < best_score:
                     best, best_score = tree, score
         except Exception as e:
+            self.flow_logger.report_step(step, "Skipped: keeping first backbone")
             self.flow_logger.log(f"Could not score the backbones of the input MUL-tree ({e}); "
                                  f"the first one is the input tree.", 'w')
             return first
+        self.flow_logger.report_step(step, f"Success: best of {len(plan.backbones)} (score {best_score:g})")
         self.flow_logger.log(f"Input tree: the best of {len(plan.backbones)} backbones of the input "
                              f"MUL-tree (score {best_score} over all gene trees).", 'i')
         return best
@@ -461,7 +725,7 @@ class Engine:
         The recovered scores fix each event's maps before the next event (serial regime), so
         they are upper bounds; the gap is what that costs on this input.
         """
-        from .rescore import exact_score
+        from .rescore import exact_score, dp_work_for
         from .recover import backbone_tree
         fm = self.flow_mgr
         nodes = fm.tracker.state['nodes']
@@ -472,14 +736,18 @@ class Engine:
                 ev = fm.navigator._get_hist_node(fm.navigator._parse_task(node['task']), node['parent'], s)
                 if 'score' in ev:
                     recovered.append(float(ev['score']))
+        import tempfile
         try:
             registry = NameRegistry()
-            gts = TreeLoader.gene_trees(self.tcf, GranLogger.dummy(), self.tcf.st, registry=registry)
+            with tempfile.TemporaryDirectory() as tmp:       # absorbs the loader's side files
+                gts = TreeLoader.gene_trees(self.tcf.update(output_dir=Path(tmp)), GranLogger.dummy(),
+                                            self.tcf.st, registry=registry)
             if fm.root_gene_ids is not None:
                 gts = {g: t for g, t in gts.items() if g in fm.root_gene_ids}
             weights = {g: (t.Q if self.tcf.quota_gts == 'harmonic' else 1.0) for g, t in gts.items()}
             score, why = exact_score(SmrtTree(tree_obj=backbone_tree(plan.target)), gts, registry,
-                                     *self.tcf.weights, weights=weights, use_gray=self.tcf.use_gray)
+                                     *self.tcf.weights, weights=weights, use_gray=self.tcf.use_gray,
+                                     dp_work=dp_work_for(self.tcf))
         except Exception as e:
             self.flow_logger.log(f"The exact score of the input MUL-tree could not be computed: {e}", 'w')
             return
@@ -646,7 +914,7 @@ class Engine:
         H1 -> target, chained under the state it corrects, and recorded in the history like
         any event (always accepted). Recording it is what keeps the universe score exact:
         with the fix's own delta in the chain, the deltas telescope to the final score
-        (Prop. 15a), and the next depth's input score is the fix's output.
+        (Prop. 5.3), and the next depth's input score is the fix's output.
 
         Returns the corrected MulTree, its relabelled gene trees, the state id at the end
         of the chain, the (possibly updated) run config, and the chain's end point:
@@ -729,8 +997,8 @@ class Engine:
         """
         fm = self.flow_mgr
         n_best = self.tcf.n_best
-        iter_msg = '(inf mode)' if stop_depth == float('inf') else f'of {int(stop_depth)}'
-        labeller = lambda t: f"Iteration {t[0]} {iter_msg}"
+        iter_msg = '' if stop_depth == float('inf') else f' of {int(stop_depth)}'
+        labeller = lambda t: f"Depth {t[0]}{iter_msg}"
 
         depth = frontier[0][2][0] if frontier else 0
         while frontier:
@@ -781,24 +1049,30 @@ class Engine:
                     next_frontier.append((next_mt.mt, next_gts, (depth + 1, 0), state))
                 rec.iter_logger.end_report(*rec.min_repr)
 
+            if next_frontier and hold is None and self._checkpointing:
+                fm.save_checkpoint(depth + 1, 'serial', next_frontier, perm_tcf)
             if not next_frontier and hold is not None:
                 self.flow_logger.log(f"Every active universe reached the input MUL-tree by depth {depth}.", 'i')
             elif not next_frontier:
-                self.flow_logger.log(f"No valid events passed the cutoff at depth {depth}. "
+                self.flow_logger.log(f"Depth {depth} complete: no valid events passed the cutoff. "
                                      f"Serial search finished.", 'i')
+            else:
+                self.flow_logger.log(f"Depth {depth} complete: {len(next_frontier)} active branch(es) "
+                                     f"advancing to depth {depth + 1}.", 'i')
             frontier = next_frontier
             depth += 1
 
         return [], perm_tcf
 
-    def run_full(self) -> SmrtTree:
-        """Serial ('full') mode: the serial regime to completion, then the best universe."""
+    def run_full(self, ckpt: Optional[Dict[str, Any]] = None) -> SmrtTree:
+        """Serial ('full') mode: the serial regime to completion, then the best universe.
+        ckpt: a saved frontier (FlowManager.load_checkpoint) to resume from."""
         self.flow_logger.title_banner("Starting Fully Sequential Mode")
-        if self.ctx.start_pt:
-            self.flow_logger.log("Resuming serial mode from an intermediate iteration is not supported; "
-                                 "run with --start 0 (or remove the output directory).", 'e')
-        root = (self.tcf.st, self.tcf.gts, (0, 0), "S0")
-        self._run_serial([root], self.ctx.max_iter, self.tcf)
+        if ckpt is not None:
+            frontier, perm_tcf = ckpt['frontier'], ckpt['perm_tcf']
+        else:
+            frontier, perm_tcf = [(self.tcf.st, self.tcf.gts, (0, 0), "S0")], self.tcf
+        self._run_serial(frontier, self.ctx.max_iter, perm_tcf)
         final_tree = self._final_tree(split_root=None)
         self.flow_logger.title_banner("Fully Sequential Mode Finished")
         return final_tree
@@ -842,7 +1116,14 @@ class Engine:
             perm_tcf = self._absorb_updates(perm_tcf, batch, serial=False)
 
             next_tasks = fm.process_depth_batch(batch, depth, self.tcf.n_best)
-            self.flow_logger.log(f"Generated {len(next_tasks)} tasks at Depth {depth}", 'd')
+            if next_tasks and self._checkpointing:
+                fm.save_checkpoint(depth + 1, 'split', next_tasks, perm_tcf)
+            if next_tasks:
+                self.flow_logger.log(f"Depth {depth} complete: spawning {len(next_tasks)} subproblem(s) "
+                                     f"at depth {depth + 1}.", 'i')
+            else:
+                self.flow_logger.log(f"Depth {depth} complete: no new subproblems passed the cutoff. "
+                                     f"Split search finished.", 'i')
             for t in next_tasks:
                 self.flow_logger.log(f"  Task ID: {t[2]}, Number of Species Leaves: {len(t[0].ete_tree)}", 'd')
 
@@ -851,22 +1132,22 @@ class Engine:
 
         return perm_tcf
 
-    def run_split(self) -> SmrtTree:
+    def run_split(self, ckpt: Optional[Dict[str, Any]] = None) -> SmrtTree:
         """
         Binary Split Mode. Folders are 'Depth.Index' (as tracked in 'history').
         Few tasks (< procs): each task gets several cores (low-level parallelism);
         many tasks (> procs): each task gets one core (high-level parallelism).
+        ckpt: a saved frontier (FlowManager.load_checkpoint) to resume from.
         """
         self.flow_logger.title_banner("Starting Binary Split Mode")
 
         root_task_id = (0, 0)
-        current_tasks = [(self.tcf.st, self.tcf.gts, root_task_id, "S0")]
-        if self.ctx.history:
-            # Fast-Forward (Resume): reconstruct the frontier from history and disk.
-            self.flow_logger.log(f"History found ({len(self.ctx.history)} entries). Checking for resume...", 'i')
-            current_tasks = self.flow_mgr.fast_forward_split(current_tasks)
+        if ckpt is not None:
+            current_tasks, perm_tcf = ckpt['frontier'], ckpt['perm_tcf']
+        else:
+            current_tasks, perm_tcf = [(self.tcf.st, self.tcf.gts, root_task_id, "S0")], self.tcf
 
-        self._run_split_loop(current_tasks, root_task_id, self.tcf)
+        self._run_split_loop(current_tasks, root_task_id, perm_tcf)
         final_tree = self._final_tree(split_root=root_task_id)
 
         self.flow_logger.title_banner("Binary Split Mode Finished")
@@ -876,23 +1157,31 @@ class Engine:
     # Mixed regime
     # ------------------------------------------------------------------------------
 
-    def run_mixed(self) -> SmrtTree:
+    def run_mixed(self, ckpt: Optional[Dict[str, Any]] = None) -> SmrtTree:
         """
         Serial regime for depths < switch, then the split regime from every universe that
         is still active at the switch. One task id, (switch, 0), roots the split regime of
         every such universe - they differ by state id, exactly like beam split tasks.
         The global --iter limit applies to the whole run, serial part included.
+        ckpt: a saved frontier (FlowManager.load_checkpoint) to resume from - serial (before
+        the switch, or at it) or split.
         """
         switch = self.ctx.mixed_switch
         self.flow_logger.log(f"Starting Mixed Mode: serial until depth {switch}, then split.", 'i')
-        self.flow_logger.title_banner("Starting Fully Sequential Mode")
-        if self.ctx.start_pt:
-            self.flow_logger.log("Resuming mixed mode from an intermediate iteration is not supported; "
-                                 "run with --start 0 (or remove the output directory).", 'e')
+        if ckpt is not None and ckpt['regime'] == 'split':
+            self.flow_logger.title_banner("Starting Binary Split Mode")
+            self._run_split_loop(ckpt['frontier'], (switch, 0), ckpt['perm_tcf'])
+            final_tree = self._final_tree(split_root=(switch, 0))
+            self.flow_logger.title_banner("Mixed Mode Finished")
+            return final_tree
 
-        root = (self.tcf.st, self.tcf.gts, (0, 0), "S0")
+        self.flow_logger.title_banner("Starting Fully Sequential Mode")
+        if ckpt is not None:
+            frontier, perm_tcf = ckpt['frontier'], ckpt['perm_tcf']
+        else:
+            frontier, perm_tcf = [(self.tcf.st, self.tcf.gts, (0, 0), "S0")], self.tcf
         stop = min(switch, self.ctx.max_iter)
-        frontier, perm_tcf = self._run_serial([root], stop, self.tcf)
+        frontier, perm_tcf = self._run_serial(frontier, stop, perm_tcf)
 
         if frontier and switch < self.ctx.max_iter:
             self.flow_logger.log(f"Switching to Split Mode at depth {switch} with {len(frontier)} "
