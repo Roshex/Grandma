@@ -7,23 +7,52 @@ all 32 `--optim` bitmasks (`optim_0`..`optim_31`) plus `auto` (or any subset of
 configs present), optionally against a previous GRANDMA benchmark directory and/or
 legacy GRAMPA runs (`<old>/<dataset>/grampa/`).
 
-Checks:
-  1. Exact parity vs previous GRANDMA (`optim_*`) and legacy GRAMPA:
-     best score, best MT index, canonical best MUL-tree topology, filtered GT count,
-     and every candidate MT score in `grandma-scores.txt`.
-  2. Internal equivalence across all new configs:
-     - Constant-state class (`optim_0..7, 16..23`): identical scores & topology
-       (and exact MT index across `optim_1..7, 16..23`).
-       [old range `optim_24..31` meant something else than now!]
-     - Exact-state class (`optim_8..15, 24..31, auto`): identical scores, MT index,
-       and topology.
-     - Proposition 2.1(b) invariant: `exact_score <= const_score` on every candidate MT.
-  3. Produces CSV summary tables, a Markdown verification report, and 5 diagnostic
-     PNG figures (taxa & GT scaling, total & core-reconciliation speedups, 33-config
-     heatmap + 5-bit ablation, phase-level breakdown, and exact-vs-const score gaps).
+Compatibility & Aggregation Rules:
+  - Old vs. New comparability: bit 4 (`+16`, i.e., `optim_16..31`) only denotes
+    pairwise DP in the NEW runs; in older scale tests bit 4 had a different meaning.
+    Therefore, all old-vs-new parity checks, speedups, and comparison plots strictly
+    restrict old GRANDMA configs to `optim_0..15` (plus legacy `grampa`).
+  - Dataset aggregation matches `scripts/graph_scaling_grandma.py` identically:
+      * Taxa scaling (fixed GTs): `200 <= GTs <= 300`, binned into
+        `{(10,14): 11, (15,19): 16, (20,29): 20, (30,39): 30, (40,49): 40,
+          (60,69): 60, (80,89): 84}` (mean & std across datasets per bin).
+      * Gene-tree volume scaling: `Taxa < 20`, grouped by exact `GTs` count
+        (mean & std across datasets per GT volume).
+      * Empirical complexity classification via MSLE (`determine_complexity_class`).
+
+Outputs (written to `--out`):
+  - Verification summary (`verification_summary.md`) + CSV tables:
+      * `all_runs_summary.csv`
+      * `exact_vs_const_scores.csv`
+      * `speedup_comparison.csv`
+      * `bit_ablation.csv`
+      * `complexity_and_rankings.csv`
+      * `runtime_matrix_total_s.csv`, `runtime_matrix_recon_s.csv`
+  - Diagnostic plots (`plots/`):
+      1. `new_scaling_all_optims.png`: New runs only — all 32 `optim` bitmasks + `auto`
+         with structured 8-color (DP/Exact/Sweep) x 4-linestyle (Gray/Dedup) encoding
+         and `graph_scaling_grandma.py` binning.
+      2. `new_scaling_engines_vs_grampa.png`: Original GRAMPA 1.4 (from `--old`) + all 5
+         `-e` engine presets (`grampa`, `pw`, `sweep`, `dp`, `auto`) with mean +/- SD
+         ribbons and `graph_scaling_grandma.py` binning.
+      3. `new_engines_step_breakdown_and_memory.png`: New-runs-only phase breakdown and
+         peak RSS memory scaling across the 5 `-e` engines.
+      4. `new_family_comparison_and_speedup_vs_grampa.png`: New-runs-only speedup over
+         GRAMPA across binned taxa/GTs and per-family runtime comparison across all
+         dataset families (`ding`, `keon`, `wise`, `zhao`, `kall`, `mb`, ...).
+      5. `optim_32_heatmap_and_ablation.png`: 33-config runtime heatmap + 5-bit ablation
+         (bit 4 = Pairwise DP in new runs).
+      6. `exact_vs_const_score_diff.png`: Proposition 2.1(b) constant-state over-counts.
+      7. `scaling_old_vs_new_binned.png` (when `--old` is given): Binned scaling comparing
+         old GRANDMA (`optim_0..15` only) vs new GRANDMA + legacy GRAMPA.
+      8. `speedup_new_vs_old_and_grampa.png` (when `--old` is given): Speedup bars/curves
+         for comparable `optim_0..15` and GRAMPA vs `-e auto`.
+      9. `step_breakdown_old_vs_new.png` (when `--old` is given): Phase breakdown on
+         representative datasets (old `optim_0..15` vs new).
 
 Usage:
   python scripts/benchmark_report.py --new scale_test_new --old scale_test_old --out analysis/
+  python scripts/benchmark_report.py --new scale_regression_test --old scale_test --toml scale.toml --out analysis/
   python scripts/benchmark_report.py --new scale_test_new --out analysis/ --strict
 """
 from __future__ import annotations
@@ -33,11 +62,13 @@ import csv
 import json
 import re
 import sys
+from collections import defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
+import matplotlib.lines as mlines
 import matplotlib.pyplot as plt
 from matplotlib.ticker import FixedLocator
 import numpy as np
@@ -45,8 +76,115 @@ import pandas as pd
 from ete3 import Tree
 
 ALL_OPTIM_CONFIGS = [f"optim_{i}" for i in range(32)] + ["auto"]
+OLD_COMPARABLE_MAX_OPTIM = 15  # Only optim_0..15 are comparable to old scale tests (bit 4 != DP in old)
 CONST_CONFIGS = [f"optim_{i}" for i in range(32) if not (i & 8)]
 EXACT_CONFIGS = [f"optim_{i}" for i in range(32) if (i & 8)] + ["auto"]
+
+# Exact dataset binning from scripts/graph_scaling_grandma.py
+TAXA_RANGES: Dict[Tuple[int, int], int] = {
+    (10, 14): 11,  # 12 (ding), 10 (kall, mb)
+    (15, 19): 16,  # 15 (kall, mb, wise), 16 (zhao), 18 (keon)
+    (20, 29): 20,
+    (30, 39): 30,
+    (40, 49): 40,
+    (60, 69): 60,
+    (80, 89): 84,  # 82 (mb), 86 (kall)
+}
+TAXA_SCALING_GT_WINDOW = (200, 300)  # Fixed ~250 GTs buffer
+GT_SCALING_MAX_TAXA = 20             # Keep taxa < 20 (10-19 range) for GT volume averaging
+
+# Mapping of the 5 `-e` engine presets to their exact `--optim` bitmasks (config.py ENGINES)
+ENGINE_SPECS = [
+    # (engine_key, fallback_optim_cfg, display_label, color, linestyle, marker, lw)
+    ("grampa", "optim_3",  "-e grampa (const pw, o3)",     "#8c564b", "--", "^", 2.0),
+    ("pw",     "optim_11", "-e pw (exact pw, o11)",        "#ff7f0e", "-.", "s", 2.0),
+    ("sweep",  "optim_15", "-e sweep (exact sweep, o15)",  "#1f77b4", "-",  "o", 2.2),
+    ("dp",     "optim_27", "-e dp (exact DP, o27)",        "#9467bd", ":",  "P", 2.1),
+    ("auto",   "auto",     "-e auto (exact sweep + DP)",   "#2ca02c", "-",  "*", 2.6),
+]
+
+# Structured 32-optim visual encoding:
+#   Color      <- macro regime (bit4=DP, bit3=Exact, bit2=Sweep) [8 distinct colors]
+#   Line style <- micro bits   (bit1=Gray, bit0=Dedup)           [4 distinct dash patterns]
+MACRO_FAMILY_STYLE: Dict[Tuple[int, int, int], Tuple[str, str]] = {
+    # (dp, exact, sweep): (hex_color, legend_label)
+    (0, 0, 0): ("#8c564b", "o0..3   Const PW"),
+    (0, 0, 1): ("#1f77b4", "o4..7   Const Sweep"),
+    (0, 1, 0): ("#ff7f0e", "o8..11  Exact PW"),
+    (0, 1, 1): ("#17becf", "o12..15 Exact Sweep"),
+    (1, 0, 0): ("#9467bd", "o16..19 Const DP [new]"),
+    (1, 0, 1): ("#393b79", "o20..23 Const Sweep+DP [new]"),
+    (1, 1, 0): ("#e377c2", "o24..27 Exact DP [new]"),
+    (1, 1, 1): ("#2ca02c", "o28..31 Exact Sweep+DP [new]"),
+}
+MICRO_BIT_STYLE: Dict[Tuple[int, int], Tuple[object, float, float, str]] = {
+    # (gray, dedup): (linestyle, linewidth, alpha, legend_label)
+    (0, 0): (":",            1.15, 0.68, "+0  base (no dedup, no Gray)"),
+    (0, 1): ("-.",           1.30, 0.78, "+1  dedup only"),
+    (1, 0): ((0, (5, 2.5)),  1.45, 0.85, "+2  Gray only"),
+    (1, 1): ("-",            1.75, 0.95, "+3  dedup + Gray"),
+}
+
+
+# --------------------------------------------------------------------------------------
+# Helpers & Parsing
+# --------------------------------------------------------------------------------------
+
+def determine_complexity_class(x_vals, y_vals) -> str:
+    """Empirical complexity class fit using Mean Squared Logarithmic Error (MSLE),
+    matching scripts/graph_scaling_grandma.py."""
+    valid = [(x, y) for x, y in zip(x_vals, y_vals) if x > 0 and y > 0 and not np.isnan(y)]
+    if len(valid) < 3:
+        return "N/A (insufficient data)"
+
+    x = np.array([p[0] for p in valid], dtype=float)
+    y = np.array([p[1] for p in valid], dtype=float)
+    log_y = np.log(y)
+    models: Dict[str, float] = {}
+
+    def msle(y_pred) -> float:
+        return float(np.sum((log_y - np.log(np.maximum(y_pred, 1e-10))) ** 2))
+
+    try:
+        a, b = np.polyfit(x, y, 1)
+        models["O(N) [Linear]"] = msle(a * x + b)
+
+        a, b = np.polyfit(np.log(x), y, 1)
+        models["O(logN) [Logarithmic]"] = msle(a * np.log(x) + b)
+
+        xn = x * np.log(x)
+        a, b = np.polyfit(xn, y, 1)
+        models["O(N logN) [Log-Linear]"] = msle(a * xn + b)
+
+        k_poly, loga_poly = np.polyfit(np.log(x), log_y, 1)
+        y_poly = np.exp(loga_poly) * (x ** k_poly)
+        if 1.8 < k_poly < 2.2:
+            pname = "O(N^2) [Quadratic]"
+        elif 2.8 < k_poly < 3.2:
+            pname = "O(N^3) [Cubic]"
+        else:
+            pname = f"O(N^{k_poly:.2f}) [Polynomial]"
+        models[pname] = msle(y_poly)
+
+        k_exp, loga_exp = np.polyfit(x, log_y, 1)
+        models["O(e^N) [Exponential]"] = msle(np.exp(loga_exp) * np.exp(k_exp * x))
+
+        k_ne, loga_ne = np.polyfit(x, np.log(y / x), 1)
+        models["O(N e^N) [N*Exponential]"] = msle(np.exp(loga_ne) * x * np.exp(k_ne * x))
+
+        k_le, loga_le = np.polyfit(x, np.log(y / np.maximum(np.log(x), 1e-10)), 1)
+        models["O(logN e^N) [Log-Exponential]"] = msle(np.exp(loga_le) * np.log(x) * np.exp(k_le * x))
+    except Exception:
+        return "Fit Error"
+
+    return min(models, key=models.get)
+
+
+def map_taxa_bin(taxa: int) -> Optional[int]:
+    for (lo, hi), mid in TAXA_RANGES.items():
+        if lo <= taxa <= hi:
+            return mid
+    return None
 
 
 def canon_newick_file(path: Path) -> Optional[str]:
@@ -75,9 +213,42 @@ def parse_ds_meta(ds: str) -> Tuple[str, int, int]:
     return ds.split("_", 1)[0], 0, 0
 
 
-def discover_datasets(new_root: Path, old_root: Optional[Path] = None) -> List[str]:
-    names = {p.name for p in new_root.iterdir() if p.is_dir()}
-    if old_root and old_root.is_dir():
+def short_label(ds: str) -> str:
+    fam, gts, lvs = parse_ds_meta(ds)
+    if gts == 0 and lvs == 0:
+        return ds
+    # Fixed-250-GT taxa-scaling families (kall, mb) vs fixed-taxa GT-scaling families (ding, keon, wise, zhao)
+    if fam in ("kall", "mb") and gts == 250:
+        return f"{fam}_{lvs}t"
+    return f"{fam}_{gts}g_{lvs}t"
+
+
+def parse_toml_datasets(toml_path: Path) -> List[str]:
+    """Extract dataset directory basenames from a runner TOML without external tomli deps."""
+    txt = toml_path.read_text(encoding="utf-8", errors="replace")
+    try:
+        import tomllib
+        cfg = tomllib.loads(txt)
+        names: List[str] = []
+        for grp in cfg.get("datasets", []):
+            for p in grp.get("paths", []):
+                names.append(Path(p).name)
+        return names
+    except Exception:
+        paths = re.findall(r'["\']([^"\']*_\d+_gts_\d+_lvs)["\']', txt)
+        return [Path(p).name for p in paths]
+
+
+def discover_datasets(new_root: Path, old_root: Optional[Path] = None,
+                      toml_path: Optional[Path] = None) -> List[str]:
+    names = set()
+    if toml_path and toml_path.is_file():
+        names.update(parse_toml_datasets(toml_path))
+    if new_root.is_dir():
+        for p in new_root.iterdir():
+            if p.is_dir() and not p.name.startswith("."):
+                names.add(p.name)
+    if old_root and old_root.is_dir() and not toml_path:
         for p in old_root.iterdir():
             if p.is_dir() and any((p / sub).is_dir() for sub in ("grampa", "optim_0", "optim_7")):
                 names.add(p.name)
@@ -293,32 +464,129 @@ def step_buckets(steps: Dict[str, float]) -> Dict[str, float]:
     }
 
 
-def short_label(ds: str) -> str:
-    return ds.replace("_gts_12_lvs", "").replace("kall_250_gts_", "kall_")
+def _resolve_engine_config(new_data: Dict[Tuple[str, str], dict], ds: str,
+                           engine_key: str, fallback_optim: str) -> Optional[dict]:
+    """Return explicit `<ds>/<engine_key>` run if present, else the exact bitmask `<ds>/<fallback_optim>`."""
+    explicit = new_data.get((ds, f"engine_{engine_key}"))
+    if explicit and explicit["complete"]:
+        return explicit
+    rec = new_data.get((ds, fallback_optim))
+    return rec if (rec and rec["complete"]) else None
 
 
-def generate_report(new_root: Path, out_dir: Path, old_root: Optional[Path] = None,
-                    datasets: Optional[List[str]] = None) -> Dict[str, int]:
+def _aggregate_taxa_bins(sub_df: pd.DataFrame, value_col: str = "total_s") -> Tuple[List[int], np.ndarray, np.ndarray, List[int]]:
+    """Aggregate `value_col` over `graph_scaling_grandma.py` taxa bins (200 <= GTs <= 300)."""
+    filt = sub_df[(sub_df["gts"] >= TAXA_SCALING_GT_WINDOW[0]) &
+                  (sub_df["gts"] <= TAXA_SCALING_GT_WINDOW[1]) &
+                  sub_df[value_col].notna()]
+    bins: Dict[int, List[float]] = defaultdict(list)
+    for _, row in filt.iterrows():
+        b = map_taxa_bin(int(row["taxa"]))
+        if b is not None:
+            bins[b].append(float(row[value_col]))
+    xs = sorted(bins.keys())
+    means = np.array([np.mean(bins[x]) for x in xs], dtype=float)
+    stds = np.array([np.std(bins[x]) for x in xs], dtype=float)
+    counts = [len(bins[x]) for x in xs]
+    return xs, means, stds, counts
+
+
+def _aggregate_gt_bins(sub_df: pd.DataFrame, value_col: str = "total_s") -> Tuple[List[int], np.ndarray, np.ndarray, List[int]]:
+    """Aggregate `value_col` over GT volume for datasets with Taxa < 20 (graph_scaling_grandma.py)."""
+    filt = sub_df[(sub_df["taxa"] < GT_SCALING_MAX_TAXA) &
+                  (sub_df["gts"] > 0) &
+                  sub_df[value_col].notna()]
+    bins: Dict[int, List[float]] = defaultdict(list)
+    for _, row in filt.iterrows():
+        bins[int(row["gts"])].append(float(row[value_col]))
+    xs = sorted(bins.keys())
+    means = np.array([np.mean(bins[x]) for x in xs], dtype=float)
+    stds = np.array([np.std(bins[x]) for x in xs], dtype=float)
+    counts = [len(bins[x]) for x in xs]
+    return xs, means, stds, counts
+
+
+def _apply_human_log_yaxis(ax, y_max: Optional[float] = None, y_min: float = 0.5) -> None:
+    ticks = [0.5, 1, 10, 60, 600, 3600, 36000, 86400, 129600]
+    labels = ["0.5s", "1s", "10s", "1m", "10m", "1h", "10h", "24h", "36h"]
+    ax.set_yscale("log")
+    if y_max is not None and y_max > 0:
+        hi = min(t for t in ticks if t >= y_max) if any(t >= y_max for t in ticks) else y_max * 1.5
+        lo = min(y_min, 1.0)
+        sel = [(t, l) for t, l in zip(ticks, labels) if lo <= t <= hi]
+        if sel:
+            ax.yaxis.set_major_locator(FixedLocator([t for t, _ in sel]))
+            ax.set_yticklabels([l for _, l in sel])
+        ax.set_ylim(lo, hi * 1.15)
+    else:
+        ax.yaxis.set_major_locator(FixedLocator(ticks[1:]))
+        ax.set_yticklabels(labels[1:])
+
+
+def _apply_human_linear_yaxis(ax, y_max: float) -> None:
+    if y_max <= 0 or np.isnan(y_max):
+        return
+    if y_max <= 120:
+        ticks = [0, 15, 30, 60, 90, 120]
+        labels = ["0s", "15s", "30s", "1m", "1.5m", "2m"]
+    elif y_max <= 360:
+        ticks = [0, 30, 60, 120, 180, 240, 300, 360]
+        labels = ["0s", "30s", "1m", "2m", "3m", "4m", "5m", "6m"]
+    elif y_max <= 1200:
+        ticks = [0, 60, 120, 240, 480, 720, 960, 1200]
+        labels = ["0s", "1m", "2m", "4m", "8m", "12m", "16m", "20m"]
+    else:
+        step = max(300, int(np.ceil(y_max / 6 / 300.0) * 300))
+        ticks = list(range(0, int(y_max * 1.15) + step, step))
+        labels = [f"{t}s" if t < 60 else (f"{t // 60}m" if t < 3600 else f"{t / 3600:.1f}h") for t in ticks]
+    sel = [(t, l) for t, l in zip(ticks, labels) if t <= y_max * 1.25]
+    if len(sel) >= 2:
+        ax.yaxis.set_major_locator(FixedLocator([t for t, _ in sel]))
+        ax.set_yticklabels([l for _, l in sel])
+    ax.set_ylim(0, max(y_max * 1.12, 1.0))
+
+
+# --------------------------------------------------------------------------------------
+# Core Report Generation
+# --------------------------------------------------------------------------------------
+
+def generate_report(
+    new_root: Path,
+    out_dir: Path,
+    old_root: Optional[Path] = None,
+    datasets: Optional[List[str]] = None,
+    toml_path: Optional[Path] = None,
+) -> Dict[str, int]:
     """Parse benchmarks, verify parity & Prop. 2.1(b), save CSVs, Markdown summary, and PNG plots.
 
-    Returns counts of mismatches (`old_vs_new`, `const_class`, `exact_class`, `prop21_violations`).
+    Returns counts of mismatches (`old_vs_new`, `grampa`, `const_class`, `exact_class`, `prop21_violations`).
     """
     plots_dir = out_dir / "plots"
     out_dir.mkdir(parents=True, exist_ok=True)
     plots_dir.mkdir(parents=True, exist_ok=True)
 
-    ds_list = datasets or discover_datasets(new_root, old_root)
+    ds_list = datasets or discover_datasets(new_root, old_root, toml_path=toml_path)
     if not ds_list:
         raise ValueError(f"No dataset directories found under {new_root}")
 
+    # Discover old optim configs, STRICTLY restricting to optim_0..15 (bit 4 meant something
+    # else in old scale tests, NOT pairwise DP; optim_16..31 in old_root are incomparable).
     old_optims_set = set()
+    skipped_old_high_optims = set()
     if old_root and old_root.is_dir():
         for ds in ds_list:
             ds_dir = old_root / ds
             if ds_dir.is_dir():
                 for sub in ds_dir.iterdir():
                     if sub.is_dir() and sub.name.startswith("optim_"):
-                        old_optims_set.add(sub.name)
+                        try:
+                            idx = int(sub.name.split("_", 1)[1])
+                        except ValueError:
+                            continue
+                        if 0 <= idx <= OLD_COMPARABLE_MAX_OPTIM:
+                            old_optims_set.add(sub.name)
+                        else:
+                            skipped_old_high_optims.add(sub.name)
     old_optims = sorted(old_optims_set, key=lambda c: int(c.split("_")[1]))
 
     old_data: Dict[Tuple[str, str], dict] = {}
@@ -331,8 +599,15 @@ def generate_report(new_root: Path, out_dir: Path, old_root: Optional[Path] = No
                 old_data[(ds, cfg)] = parse_run(old_root / ds / cfg, is_grampa=False)
         for cfg in ALL_OPTIM_CONFIGS:
             new_data[(ds, cfg)] = parse_run(new_root / ds / cfg, is_grampa=False)
+        # Also detect optional explicit `-e` named folders if present in new_root
+        for ekey, _, _, _, _, _, _ in ENGINE_SPECS:
+            if ekey != "auto":
+                edir = new_root / ds / ekey
+                if edir.is_dir():
+                    new_data[(ds, f"engine_{ekey}")] = parse_run(edir, is_grampa=False)
 
     report_lines: List[str] = []
+
     def log(msg: str = "") -> None:
         print(msg)
         report_lines.append(msg)
@@ -340,24 +615,33 @@ def generate_report(new_root: Path, out_dir: Path, old_root: Optional[Path] = No
     log("# GRANDMA Scaling Benchmark Verification & Analysis Summary")
     log("")
 
-    new_ok = sum(1 for v in new_data.values() if v["complete"])
+    new_core_items = [(k, v) for k, v in new_data.items() if k[1] in ALL_OPTIM_CONFIGS]
+    new_ok = sum(1 for _, v in new_core_items if v["complete"])
     completed_ds = [ds for ds in ds_list if all(new_data[(ds, c)]["complete"] for c in ALL_OPTIM_CONFIGS)]
     active_ds = [ds for ds in ds_list if any(new_data[(ds, c)]["complete"] for c in ALL_OPTIM_CONFIGS)]
-    failed_new = [(k, v["status"]) for k, v in new_data.items() if v["status"] in ("crash", "failed", "error")]
-    pending_new = [(k, v["status"]) for k, v in new_data.items() if not v["complete"] and v["status"] not in ("crash", "failed", "error")]
+    failed_new = [(k, v["status"]) for k, v in new_core_items if v["status"] in ("crash", "failed", "error")]
+    pending_new = [(k, v["status"]) for k, v in new_core_items
+                   if not v["complete"] and v["status"] not in ("crash", "failed", "error")]
 
+    families_present = sorted({parse_ds_meta(ds)[0] for ds in active_ds})
     log("## 1. Run Completion Status")
-    log(f"- New benchmark jobs complete: **{new_ok} / {len(new_data)}**")
+    log(f"- Datasets discovered: **{len(ds_list)}** (active: **{len(active_ds)}**, families: `{', '.join(families_present)}`)")
+    log(f"- New benchmark jobs complete: **{new_ok} / {len(new_core_items)}**")
     log(f"- Fully completed datasets (all {len(ALL_OPTIM_CONFIGS)} configs): **{len(completed_ds)} / {len(ds_list)}**")
     log(f"- Failed/crashed jobs: **{len(failed_new)}** | Pending/running: **{len(pending_new)}**")
+    if old_root:
+        log(f"- Comparable old GRANDMA configs (`optim_0..15` only): **{len(old_optims)}** (`{', '.join(old_optims)}`)")
+        if skipped_old_high_optims:
+            log(f"- Skipped **{len(skipped_old_high_optims)}** old `optim_16..31` config(s) in `--old` "
+                f"(bit 4 had a different meaning in old runs; DP bit 4 applies to new runs only).")
 
-    # --- 2. New vs Old & GRAMPA ---
+    # --- 2. Exact Parity: New vs Old (optim_0..15 ONLY) & Legacy GRAMPA ---
     old_vs_new_mismatches = []
     old_vs_new_checked = 0
     grampa_mismatches = []
     grampa_checked = 0
     if old_root:
-        log("\n## 2. Exact Parity: New vs Old & GRAMPA")
+        log("\n## 2. Exact Parity: New vs Old (`optim_0..15`) & GRAMPA")
         for ds in ds_list:
             for cfg in old_optims:
                 o, n = old_data[(ds, cfg)], new_data[(ds, cfg)]
@@ -377,12 +661,14 @@ def generate_report(new_root: Path, out_dir: Path, old_root: Optional[Path] = No
                     if set(o["scores_table"]) != set(n["scores_table"]):
                         errs.append(f"MT count diff old={len(o['scores_table'])} vs new={len(n['scores_table'])}")
                     else:
-                        sc_diffs = [k for k in o["scores_table"] if abs(o["scores_table"][k][2] - n["scores_table"][k][2]) > 1e-6]
+                        sc_diffs = [k for k in o["scores_table"]
+                                    if abs(o["scores_table"][k][2] - n["scores_table"][k][2]) > 1e-6]
                         if sc_diffs:
                             errs.append(f"{len(sc_diffs)} candidate MT score diffs")
                 if errs:
                     old_vs_new_mismatches.append((ds, cfg, "; ".join(errs)))
-        log(f"- Checked **{old_vs_new_checked}** `(dataset, optim)` pairs vs old GRANDMA: **{len(old_vs_new_mismatches)}** mismatches")
+        log(f"- Checked **{old_vs_new_checked}** `(dataset, optim_0..15)` pairs vs old GRANDMA: "
+            f"**{len(old_vs_new_mismatches)}** mismatches")
         for m in old_vs_new_mismatches[:20]:
             log(f"  - MISMATCH {m[0]} / {m[1]}: {m[2]}")
 
@@ -395,16 +681,16 @@ def generate_report(new_root: Path, out_dir: Path, old_root: Optional[Path] = No
             if abs(g["best_score"] - n0["best_score"]) > 1e-6:
                 errs.append(f"score grampa={g['best_score']} vs optim_0={n0['best_score']}")
             if g["best_mt_idx"] != n0["best_mt_idx"]:
-                # Distinguish true mismatch from deterministic tie-breaking on equal score
                 sc_at_g = n0["scores_table"].get(g["best_mt_idx"], (None, None, np.nan))[2]
-                if abs(sc_at_g - n0["best_score"]) > 1e-6:
+                if np.isnan(sc_at_g) or abs(sc_at_g - n0["best_score"]) > 1e-6:
                     errs.append(f"mt_idx grampa={g['best_mt_idx']} vs optim_0={n0['best_mt_idx']}")
             if errs:
                 grampa_mismatches.append((ds, "; ".join(errs)))
-        log(f"- Checked **{grampa_checked}** datasets `new optim_0` vs legacy `GRAMPA`: **{len(grampa_mismatches)}** score mismatches")
+        log(f"- Checked **{grampa_checked}** datasets `new optim_0` vs legacy `GRAMPA`: "
+            f"**{len(grampa_mismatches)}** score mismatches")
 
-    # --- 3. Internal consistency across all 33 new configs ---
-    log("\n## 3. Internal Consistency Across All 32 `optim` Modes + `auto`")
+    # --- 3. Internal Consistency Across All 33 New Configs (bit 4 = DP in new runs) ---
+    log("\n## 3. Internal Consistency Across All 32 New `optim` Modes (`0..31`, bit 4 = DP) + `auto`")
     const_mismatches, exact_mismatches, exact_gt_const_violations, score_diff_rows = [], [], [], []
     for ds in ds_list:
         ref_c = new_data[(ds, "optim_1")]
@@ -424,7 +710,8 @@ def generate_report(new_root: Path, out_dir: Path, old_root: Optional[Path] = No
                 if cur["best_mt_idx"] != ref_c["best_mt_idx"]:
                     errs.append(f"best_mt_idx={cur['best_mt_idx']} != {ref_c['best_mt_idx']}")
                 sc_diffs = [k for k in ref_c["scores_table"]
-                            if k not in cur["scores_table"] or abs(cur["scores_table"][k][2] - ref_c["scores_table"][k][2]) > 1e-6]
+                            if k not in cur["scores_table"]
+                            or abs(cur["scores_table"][k][2] - ref_c["scores_table"][k][2]) > 1e-6]
                 if sc_diffs or len(cur["scores_table"]) != len(ref_c["scores_table"]):
                     errs.append(f"{len(sc_diffs)} MT score diffs vs optim_1")
             if errs:
@@ -444,7 +731,8 @@ def generate_report(new_root: Path, out_dir: Path, old_root: Optional[Path] = No
             if cur["n_gts_filtered"] != ref_e["n_gts_filtered"]:
                 errs.append(f"filtered_gts={cur['n_gts_filtered']} != {ref_e['n_gts_filtered']}")
             sc_diffs = [k for k in ref_e["scores_table"]
-                        if k not in cur["scores_table"] or abs(cur["scores_table"][k][2] - ref_e["scores_table"][k][2]) > 1e-6]
+                        if k not in cur["scores_table"]
+                        or abs(cur["scores_table"][k][2] - ref_e["scores_table"][k][2]) > 1e-6]
             if sc_diffs or len(cur["scores_table"]) != len(ref_e["scores_table"]):
                 errs.append(f"{len(sc_diffs)} MT score diffs vs optim_8")
             if errs:
@@ -479,10 +767,11 @@ def generate_report(new_root: Path, out_dir: Path, old_root: Optional[Path] = No
     log(f"- Exact-state class (`optim_8..15, 24..31, auto`): **{len(exact_mismatches)}** mismatches")
     log(f"- Proposition 2.1(b) (`exact <= const` on every candidate MT): **{len(exact_gt_const_violations)}** violations")
 
-    # --- 4. Save master DataFrames & CSVs ---
+    # --- 4. Master DataFrames & CSVs ---
     rows = []
     for ds in ds_list:
         fam, gts, lvs = parse_ds_meta(ds)
+        tbin = map_taxa_bin(lvs)
         if old_root:
             for label, is_g in [("grampa", True)] + [(c, False) for c in old_optims]:
                 r = old_data[(ds, label)]
@@ -491,8 +780,8 @@ def generate_report(new_root: Path, out_dir: Path, old_root: Optional[Path] = No
                 b = step_buckets(r["steps"])
                 rows.append({
                     "version": "grampa" if is_g else "old", "dataset": ds, "family": fam,
-                    "gts": gts, "taxa": lvs, "config": label, "complete": r["complete"],
-                    "total_s": r["total_s"], "wall_s": r["wall_s"],
+                    "gts": gts, "taxa": lvs, "taxa_bin": tbin, "config": label,
+                    "complete": r["complete"], "total_s": r["total_s"], "wall_s": r["wall_s"],
                     "best_score": r["best_score"], "best_mt_idx": r["best_mt_idx"],
                     "peak_rss_mb": r["peak_rss_mb"], **b,
                     "compute_s": b["build_s"] + b["collapse_filter_s"] + b["recon_sweep_s"],
@@ -504,9 +793,10 @@ def generate_report(new_root: Path, out_dir: Path, old_root: Optional[Path] = No
             b = step_buckets(r["steps"])
             rows.append({
                 "version": "new", "dataset": ds, "family": fam, "gts": gts, "taxa": lvs,
-                "config": cfg, "complete": r["complete"], "total_s": r["total_s"],
-                "wall_s": r["wall_s"], "best_score": r["best_score"],
-                "best_mt_idx": r["best_mt_idx"], "peak_rss_mb": r["peak_rss_mb"], **b,
+                "taxa_bin": tbin, "config": cfg, "complete": r["complete"],
+                "total_s": r["total_s"], "wall_s": r["wall_s"],
+                "best_score": r["best_score"], "best_mt_idx": r["best_mt_idx"],
+                "peak_rss_mb": r["peak_rss_mb"], **b,
                 "compute_s": b["build_s"] + b["collapse_filter_s"] + b["recon_sweep_s"],
             })
 
@@ -515,10 +805,11 @@ def generate_report(new_root: Path, out_dir: Path, old_root: Optional[Path] = No
     df_diff = pd.DataFrame(score_diff_rows)
     df_diff.to_csv(out_dir / "exact_vs_const_scores.csv", index=False)
 
+    # Speedup table (strictly old optim_0..15 + legacy GRAMPA)
     speed_rows = []
     for ds in ds_list:
         fam, gts, lvs = parse_ds_meta(ds)
-        row = {"dataset": ds, "family": fam, "gts": gts, "taxa": lvs}
+        row = {"dataset": ds, "family": fam, "gts": gts, "taxa": lvs, "taxa_bin": map_taxa_bin(lvs)}
         g = old_data.get((ds, "grampa")) if old_root else None
         row["grampa_s"] = g["total_s"] if (g and g["complete"]) else np.nan
         for cfg in old_optims:
@@ -528,28 +819,31 @@ def generate_report(new_root: Path, out_dir: Path, old_root: Optional[Path] = No
             row[f"speedup_{cfg}"] = (o["total_s"] / n["total_s"]) if (o["complete"] and n["complete"] and n["total_s"] > 0) else np.nan
             row[f"old_{cfg}_recon_s"] = step_buckets(o["steps"])["recon_sweep_s"] if o["complete"] else np.nan
             row[f"new_{cfg}_recon_s"] = step_buckets(n["steps"])["recon_sweep_s"] if n["complete"] else np.nan
-        for cfg in ("optim_15", "optim_27", "optim_31", "auto"):
+        for cfg in ("optim_3", "optim_11", "optim_15", "optim_27", "optim_31", "auto"):
             n = new_data[(ds, cfg)]
             row[f"new_{cfg}_s"] = n["total_s"] if n["complete"] else np.nan
             row[f"new_{cfg}_recon_s"] = step_buckets(n["steps"])["recon_sweep_s"] if n["complete"] else np.nan
         if g and g["complete"] and new_data[(ds, "auto")]["complete"]:
             row["speedup_grampa_vs_auto"] = g["total_s"] / new_data[(ds, "auto")]["total_s"]
+        if g and g["complete"] and new_data[(ds, "optim_15")]["complete"]:
+            row["speedup_grampa_vs_sweep"] = g["total_s"] / new_data[(ds, "optim_15")]["total_s"]
         if g and g["complete"] and new_data[(ds, "optim_7")]["complete"]:
             row["speedup_grampa_vs_optim7"] = g["total_s"] / new_data[(ds, "optim_7")]["total_s"]
         speed_rows.append(row)
     df_speed = pd.DataFrame(speed_rows)
     df_speed.to_csv(out_dir / "speedup_comparison.csv", index=False)
 
-    df_new = df[(df["version"] == "new") & (df["complete"])]
+    df_new = df[(df["version"] == "new") & (df["complete"])] if not df.empty else pd.DataFrame()
     piv_total = df_new.pivot(index="dataset", columns="config", values="total_s") if not df_new.empty else pd.DataFrame()
     piv_recon = df_new.pivot(index="dataset", columns="config", values="recon_sweep_s") if not df_new.empty else pd.DataFrame()
 
+    # 5-bit ablation on NEW runs (bit 4 = Pairwise DP)
     bits = [
-        (0, 1, "Bit 0 (+1): GT De-duplication"),
-        (1, 2, "Bit 1 (+2): Gray-code Enumeration"),
-        (2, 4, "Bit 2 (+4): Target Sweep"),
-        (3, 8, "Bit 3 (+8): Exact Unit States"),
-        (4, 16, "Bit 4 (+16): Pairwise DP Scores"),
+        (0, 1,  "Bit 0 (+1): GT De-duplication"),
+        (1, 2,  "Bit 1 (+2): Gray-code Enumeration"),
+        (2, 4,  "Bit 2 (+4): Target Sweep"),
+        (3, 8,  "Bit 3 (+8): Exact Unit States"),
+        (4, 16, "Bit 4 (+16): Pairwise DP [new]"),
     ]
     ablation_rows = []
     for _, mask, label in bits:
@@ -559,13 +853,13 @@ def generate_report(new_root: Path, out_dir: Path, old_root: Optional[Path] = No
                 continue
             c_off, c_on = f"optim_{i}", f"optim_{i | mask}"
             if c_off in piv_total.columns and c_on in piv_total.columns:
-                rt = (piv_total[c_off] / piv_total[c_on]).dropna()
+                rt = (piv_total[c_off] / piv_total[c_on]).replace([np.inf, -np.inf], np.nan).dropna()
                 rr = (piv_recon[c_off] / piv_recon[c_on]).replace([np.inf, -np.inf], np.nan).dropna()
-                tot_r.extend(rt.tolist())
-                rec_r.extend(rr.tolist())
+                tot_r.extend(rt[rt > 0].tolist())
+                rec_r.extend(rr[rr > 0].tolist())
                 if not (i & 4):
-                    tot_ns.extend(rt.tolist())
-                    rec_ns.extend(rr.tolist())
+                    tot_ns.extend(rt[rt > 0].tolist())
+                    rec_ns.extend(rr[rr > 0].tolist())
         ablation_rows.append({
             "bit": label,
             "median_total_speedup_all": float(np.median(tot_r)) if tot_r else np.nan,
@@ -581,9 +875,22 @@ def generate_report(new_root: Path, out_dir: Path, old_root: Optional[Path] = No
         piv_total.reindex(index=ds_list, columns=ALL_OPTIM_CONFIGS).round(2).to_csv(out_dir / "runtime_matrix_total_s.csv")
         piv_recon.reindex(index=ds_list, columns=ALL_OPTIM_CONFIGS).round(2).to_csv(out_dir / "runtime_matrix_recon_s.csv")
 
-    # --- 5. Plots ---
+    # --- 5. Empirical Complexity & Bin-Mean Rankings (graph_scaling_grandma.py style) ---
+    comp_rows = _compute_complexity_and_rankings(df, new_data, old_root is not None)
+    df_comp = pd.DataFrame(comp_rows)
+    df_comp.to_csv(out_dir / "complexity_and_rankings.csv", index=False)
+    if not df_comp.empty:
+        log("\n## 4. Empirical Scaling Complexity & Binned Mean Runtime (Engines & GRAMPA)")
+        log("| Tool / Engine | Taxa Avg/Bin (s) | Taxa Complexity | GT-Vol Avg/Bin (s) | GT-Vol Complexity |")
+        log("| :--- | ---: | :--- | ---: | :--- |")
+        for _, r in df_comp[df_comp["group"] == "engine"].iterrows():
+            ta = f"{r['taxa_avg_bin_s']:.2f}" if pd.notna(r["taxa_avg_bin_s"]) else "—"
+            ga = f"{r['gt_avg_bin_s']:.2f}" if pd.notna(r["gt_avg_bin_s"]) else "—"
+            log(f"| `{r['label']}` | {ta} | {r['taxa_complexity']} | {ga} | {r['gt_complexity']} |")
+
+    # --- 6. Generate Plots ---
     _make_plots(df, df_speed, df_ablation, df_diff, piv_total, old_data, new_data,
-                ds_list, active_ds, completed_ds, old_optims, plots_dir)
+                ds_list, active_ds, completed_ds, old_optims, plots_dir, has_old=old_root is not None)
 
     (out_dir / "verification_summary.md").write_text("\n".join(report_lines), encoding="utf-8")
     return {
@@ -595,96 +902,342 @@ def generate_report(new_root: Path, out_dir: Path, old_root: Optional[Path] = No
     }
 
 
-def _make_plots(df, df_speed, df_ablation, df_diff, piv_total, old_data, new_data,
-                ds_list, active_ds, completed_ds, old_optims, plots_dir: Path) -> None:
+def _compute_complexity_and_rankings(df: pd.DataFrame, new_data: Dict[Tuple[str, str], dict],
+                                     has_old: bool) -> List[dict]:
+    rows = []
+    if df.empty:
+        return rows
+    df_c = df[df["complete"]]
+
+    # Engine summary rows (legacy GRAMPA + 5 -e engines)
+    engine_entries: List[Tuple[str, str, pd.DataFrame]] = []
+    if has_old:
+        sub_g = df_c[(df_c["version"] == "grampa") & (df_c["config"] == "grampa")]
+        if not sub_g.empty:
+            engine_entries.append(("engine", "GRAMPA 1.4 (original)", sub_g))
+    for ekey, fb_cfg, lbl, *_ in ENGINE_SPECS:
+        sub = df_c[(df_c["version"] == "new") & (df_c["config"] == fb_cfg)]
+        if not sub.empty:
+            engine_entries.append(("engine", lbl, sub))
+
+    # All 33 new optim configs
+    for cfg in ALL_OPTIM_CONFIGS:
+        sub = df_c[(df_c["version"] == "new") & (df_c["config"] == cfg)]
+        if not sub.empty:
+            engine_entries.append(("all_new", cfg, sub))
+
+    for grp, lbl, sub in engine_entries:
+        tx, tm, _, _ = _aggregate_taxa_bins(sub, "total_s")
+        gx, gm, _, _ = _aggregate_gt_bins(sub, "total_s")
+        rows.append({
+            "group": grp,
+            "label": lbl,
+            "taxa_bins_n": len(tx),
+            "taxa_avg_bin_s": float(np.mean(tm)) if len(tm) else np.nan,
+            "taxa_complexity": determine_complexity_class(tx, tm),
+            "gt_bins_n": len(gx),
+            "gt_avg_bin_s": float(np.mean(gm)) if len(gm) else np.nan,
+            "gt_complexity": determine_complexity_class(gx, gm),
+        })
+    return rows
+
+
+# --------------------------------------------------------------------------------------
+# Plotting Suite
+# --------------------------------------------------------------------------------------
+
+def _make_plots(
+    df: pd.DataFrame,
+    df_speed: pd.DataFrame,
+    df_ablation: pd.DataFrame,
+    df_diff: pd.DataFrame,
+    piv_total: pd.DataFrame,
+    old_data: Dict[Tuple[str, str], dict],
+    new_data: Dict[Tuple[str, str], dict],
+    ds_list: List[str],
+    active_ds: List[str],
+    completed_ds: List[str],
+    old_optims: List[str],
+    plots_dir: Path,
+    has_old: bool,
+) -> None:
     plt.rcParams.update({"font.size": 10, "axes.titlesize": 11, "axes.labelsize": 10})
     plot_ds = active_ds if active_ds else ds_list
     ds_short = [short_label(d) for d in plot_ds]
+    df_c = df[df["complete"]] if not df.empty else pd.DataFrame()
+    df_new_c = df_c[df_c["version"] == "new"] if not df_c.empty else pd.DataFrame()
 
-    # Plot 1: Taxa & GT volume scaling
-    series = [
-        ("grampa", "grampa", "GRAMPA 1.4 (legacy)", "#d62728", "-", "s", 2.2),
-        ("old", "optim_0", "Old GRANDMA optim_0", "#ff7f0e", "--", "^", 1.8),
-        ("old", "optim_7", "Old GRANDMA optim_7 (sweep)", "#9467bd", "--", "v", 2.0),
-        ("new", "optim_0", "New GRANDMA optim_0", "#8c564b", ":", "o", 1.6),
-        ("new", "optim_7", "New GRANDMA optim_7 (const sweep)", "#1f77b4", "-", "o", 2.0),
-        ("new", "optim_15", "New GRANDMA optim_15 (exact sweep)", "#17becf", "-.", "D", 1.8),
-        ("new", "optim_27", "New GRANDMA optim_27 (exact DP)", "#bcbd22", ":", "P", 1.8),
-        ("new", "auto", "New GRANDMA -e auto (exact)", "#2ca02c", "-", "*", 2.4),
-    ]
-    df_kall = df[(df["family"] == "kall") & (df["complete"])] if not df.empty else pd.DataFrame()
-    df_ding = df[(df["family"] == "ding") & (df["complete"])] if not df.empty else pd.DataFrame()
-    if not df_kall.empty or not df_ding.empty:
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 6))
-        for ver, cfg, lbl, col, ls, mk, lw in series:
-            sub = df_kall[(df_kall["version"] == ver) & (df_kall["config"] == cfg)].sort_values("taxa")
-            if not sub.empty:
-                ax1.plot(sub["taxa"], sub["total_s"], label=lbl, color=col, linestyle=ls, marker=mk, linewidth=lw, markersize=6)
-        ax1.set_yscale("log")
-        ax1.yaxis.set_major_locator(FixedLocator([1, 10, 60, 300, 1800, 3600, 21600]))
-        ax1.set_yticklabels(["1s", "10s", "1m", "5m", "30m", "1h", "6h"])
-        ax1.set_xlabel("Species Tree Taxa (kall, 250 GTs)", fontweight="bold")
-        ax1.set_ylabel("Total Execution Time (log scale)", fontweight="bold")
-        ax1.set_title("Taxa Scaling: GRAMPA vs Old GRANDMA vs New GRANDMA")
+    # ==================================================================================
+    # PLOT 1 (NEW ONLY — ALL 32 OPTIMS + AUTO): graph_scaling_grandma.py binning +
+    # structured 8-color (DP, Exact, Sweep) x 4-linestyle (Gray, Dedup) scheme
+    # ==================================================================================
+    if not df_new_c.empty:
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(17.5, 6.8))
+        ymax_t, ymax_g = 0.0, 0.0
+
+        for i in range(32):
+            cfg = f"optim_{i}"
+            sub = df_new_c[df_new_c["config"] == cfg]
+            if sub.empty:
+                continue
+            dp_b, ex_b, sw_b = (i >> 4) & 1, (i >> 3) & 1, (i >> 2) & 1
+            gr_b, dd_b = (i >> 1) & 1, i & 1
+            col, _ = MACRO_FAMILY_STYLE[(dp_b, ex_b, sw_b)]
+            ls, lw, alpha, _ = MICRO_BIT_STYLE[(gr_b, dd_b)]
+
+            tx, tm, _, _ = _aggregate_taxa_bins(sub, "total_s")
+            if tx:
+                ax1.plot(tx, tm, color=col, linestyle=ls, linewidth=lw, alpha=alpha,
+                         marker="o" if (gr_b and dd_b) else None, markersize=3.8)
+                ymax_t = max(ymax_t, float(np.max(tm)))
+
+            gx, gm, _, _ = _aggregate_gt_bins(sub, "total_s")
+            if gx:
+                ax2.plot(gx, gm, color=col, linestyle=ls, linewidth=lw, alpha=alpha,
+                         marker="o" if (gr_b and dd_b) else None, markersize=3.8)
+                ymax_g = max(ymax_g, float(np.max(gm)))
+
+        # Overlay `-e auto` boldly on top
+        sub_auto = df_new_c[df_new_c["config"] == "auto"]
+        if not sub_auto.empty:
+            tx, tm, _, _ = _aggregate_taxa_bins(sub_auto, "total_s")
+            if tx:
+                ax1.plot(tx, tm, color="#111111", linestyle="-", linewidth=2.5,
+                         marker="*", markersize=8.5, zorder=10, label="-e auto")
+                ymax_t = max(ymax_t, float(np.max(tm)))
+            gx, gm, _, _ = _aggregate_gt_bins(sub_auto, "total_s")
+            if gx:
+                ax2.plot(gx, gm, color="#111111", linestyle="-", linewidth=2.5,
+                         marker="*", markersize=8.5, zorder=10, label="-e auto")
+                ymax_g = max(ymax_g, float(np.max(gm)))
+
+        _apply_human_log_yaxis(ax1, y_max=ymax_t if ymax_t > 0 else None)
+        ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)", fontweight="bold")
+        ax1.set_ylabel("Mean Total Time [Log Scale]", fontweight="bold")
+        ax1.set_title("New GRANDMA (All 32 optims + auto): Taxa Scaling")
         ax1.grid(True, which="both", ls="--", alpha=0.4)
+
+        _apply_human_linear_yaxis(ax2, y_max=ymax_g)
+        ax2.set_xlabel("Number of Gene Trees (averaged over Taxa < 20)", fontweight="bold")
+        ax2.set_ylabel("Mean Total Time [Linear Scale]", fontweight="bold")
+        ax2.set_title("New GRANDMA (All 32 optims + auto): Gene-Tree Volume Scaling")
+        ax2.grid(True, which="both", ls="--", alpha=0.4)
+
+        # Dual structured legend outside right edge (8 macro colors + auto, 4 micro dash styles)
+        fam_handles = [
+            mlines.Line2D([], [], color=col, linestyle="-", linewidth=2.2, label=lbl)
+            for _, (col, lbl) in MACRO_FAMILY_STYLE.items()
+        ]
+        fam_handles.append(
+            mlines.Line2D([], [], color="#111111", linestyle="-", linewidth=2.5,
+                          marker="*", markersize=8, label="-e auto (exact sweep + DP)")
+        )
+        micro_handles = [
+            mlines.Line2D([], [], color="#333333", linestyle=ls, linewidth=lw, alpha=alpha,
+                          marker="o" if (k == (1, 1)) else None, markersize=4, label=lbl)
+            for k, (ls, lw, alpha, lbl) in MICRO_BIT_STYLE.items()
+        ]
+        leg1 = ax2.legend(handles=fam_handles, title="Color = Bits [DP, Exact, Sweep]",
+                          fontsize=8, title_fontsize=8.5, loc="upper left", bbox_to_anchor=(1.02, 1.0))
+        ax2.add_artist(leg1)
+        leg2 = ax2.legend(handles=micro_handles, title="Dashing = Bits [Gray, Dedup]",
+                          fontsize=8, title_fontsize=8.5, loc="upper left", bbox_to_anchor=(1.02, 0.42))
+
+        plt.tight_layout()
+        plt.savefig(plots_dir / "new_scaling_all_optims.png", dpi=240,
+                    bbox_inches="tight", bbox_extra_artists=(leg1, leg2))
+        plt.close()
+
+    # ==================================================================================
+    # PLOT 2 (ENGINES ONLY): Original GRAMPA 1.4 (from --old) + all 5 `-e` engines
+    # Mean +/- SD ribbons using graph_scaling_grandma.py exact binning
+    # ==================================================================================
+    if not df_c.empty:
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.5, 6.2))
+        ymax_t, ymax_g = 0.0, 0.0
+        engine_series = []
+        if has_old:
+            sub_g = df_c[(df_c["version"] == "grampa") & (df_c["config"] == "grampa")]
+            if not sub_g.empty:
+                engine_series.append(("GRAMPA 1.4 (original)", "#d62728", "-", "D", 2.3, sub_g))
+        for ekey, fb_cfg, lbl, col, ls, mk, lw in ENGINE_SPECS:
+            sub = df_new_c[df_new_c["config"] == fb_cfg]
+            if not sub.empty:
+                engine_series.append((lbl, col, ls, mk, lw, sub))
+
+        taxa_fams_n = len(df_c[(df_c["gts"] >= 200) & (df_c["gts"] <= 300)]["family"].unique())
+        gt_fams_n = len(df_c[df_c["taxa"] < GT_SCALING_MAX_TAXA]["family"].unique())
+
+        for lbl, col, ls, mk, lw, sub in engine_series:
+            tx, tm, ts, _ = _aggregate_taxa_bins(sub, "total_s")
+            if tx:
+                law = determine_complexity_class(tx, tm)
+                t_lbl = f"{lbl}  [{law.split(' [')[0]}]" if law != "N/A (insufficient data)" else lbl
+                ax1.plot(tx, tm, color=col, linestyle=ls, marker=mk, linewidth=lw, markersize=6, label=t_lbl)
+                ax1.fill_between(tx, np.maximum(tm - ts, 1e-2), tm + ts, color=col, alpha=0.14)
+                ymax_t = max(ymax_t, float(np.max(tm + ts)))
+
+            gx, gm, gs, _ = _aggregate_gt_bins(sub, "total_s")
+            if gx:
+                law_g = determine_complexity_class(gx, gm)
+                g_lbl = f"{lbl}  [{law_g.split(' [')[0]}]" if law_g != "N/A (insufficient data)" else lbl
+                ax2.plot(gx, gm, color=col, linestyle=ls, marker=mk, linewidth=lw, markersize=6, label=g_lbl)
+                ax2.fill_between(gx, np.maximum(gm - gs, 0.0), gm + gs, color=col, alpha=0.14)
+                ymax_g = max(ymax_g, float(np.max(gm + gs)))
+
+        _apply_human_log_yaxis(ax1, y_max=ymax_t if ymax_t > 0 else None)
+        ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)", fontweight="bold")
+        ax1.set_ylabel("Total Elapsed Time [Log Scale, Mean +/- SD]", fontweight="bold")
+        ax1.set_title(f"Engines vs. Original GRAMPA: Taxa Scaling ({taxa_fams_n} dataset families)")
+        ax1.grid(True, which="both", ls="--", alpha=0.45)
         ax1.legend(fontsize=8, loc="upper left")
 
-        for ver, cfg, lbl, col, ls, mk, lw in series:
-            sub = df_ding[(df_ding["version"] == ver) & (df_ding["config"] == cfg)].sort_values("gts")
-            if not sub.empty:
-                ax2.plot(sub["gts"], sub["total_s"], label=lbl, color=col, linestyle=ls, marker=mk, linewidth=lw, markersize=6)
-        ax2.set_yscale("log")
-        ax2.yaxis.set_major_locator(FixedLocator([1, 10, 30, 60, 180, 600, 1200]))
-        ax2.set_yticklabels(["1s", "10s", "30s", "1m", "3m", "10m", "20m"])
-        ax2.set_xlabel("Number of Gene Trees (ding, 12 Taxa)", fontweight="bold")
-        ax2.set_ylabel("Total Execution Time (log scale)", fontweight="bold")
-        ax2.set_title("Gene-Tree Volume Scaling: GRAMPA vs Old vs New GRANDMA")
-        ax2.grid(True, which="both", ls="--", alpha=0.4)
+        _apply_human_linear_yaxis(ax2, y_max=ymax_g)
+        ax2.set_xlabel("Number of Gene Trees (averaged over Taxa < 20)", fontweight="bold")
+        ax2.set_ylabel("Total Elapsed Time [Linear Scale, Mean +/- SD]", fontweight="bold")
+        ax2.set_title(f"Engines vs. Original GRAMPA: GT Volume Scaling ({gt_fams_n} dataset families)")
+        ax2.grid(True, which="both", ls="--", alpha=0.45)
         ax2.legend(fontsize=8, loc="upper left")
+
         plt.tight_layout()
-        plt.savefig(plots_dir / "scaling_taxa_vs_gts_old_vs_new.png", dpi=220, bbox_inches="tight")
+        plt.savefig(plots_dir / "new_scaling_engines_vs_grampa.png", dpi=240, bbox_inches="tight")
         plt.close()
 
-    # Plot 2: Speedup vs Old & GRAMPA
-    if old_optims and not df_speed.empty:
-        df_sp = df_speed[df_speed["dataset"].isin(plot_ds)].reset_index(drop=True)
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
-        x = np.arange(len(plot_ds))
-        palette = ["#8c564b", "#ff7f0e", "#9467bd", "#17becf", "#1f77b4", "#2ca02c"]
-        width = 0.8 / max(1, len(old_optims))
-        for idx_c, cfg in enumerate(old_optims):
-            vals = df_sp[f"speedup_{cfg}"].values
-            offset = (idx_c - (len(old_optims) - 1) / 2.0) * width
-            ax1.bar(x + offset, np.nan_to_num(vals, nan=0.0), width=width, label=cfg, color=palette[idx_c % len(palette)])
-        ax1.axhline(1.0, color="black", linestyle="--", linewidth=1.2, label="Parity (1.0x)")
-        ax1.set_xticks(x)
-        ax1.set_xticklabels(ds_short, rotation=45, ha="right", fontsize=8)
-        ax1.set_ylabel("Speedup Ratio (Old Time / New Time)", fontweight="bold")
-        ax1.set_title("New vs Old GRANDMA Total-Time Speedup (>1 = New Faster)")
-        ax1.grid(axis="y", ls="--", alpha=0.4)
-        ax1.legend(fontsize=8)
+    # ==================================================================================
+    # PLOT 3 (NEW ONLY — EXTRA INFORMATIVE): Engine Phase Breakdown & Peak RSS Memory
+    # ==================================================================================
+    if not df_new_c.empty:
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.5, 5.8))
+        # Left: Mean runtime breakdown across the 5 -e engines over all active datasets
+        e_labels, b_build, b_cf, b_rec, b_io = [], [], [], [], []
+        for ekey, fb_cfg, lbl, *_ in ENGINE_SPECS:
+            sub = df_new_c[df_new_c["config"] == fb_cfg]
+            if sub.empty:
+                continue
+            e_labels.append(f"-e {ekey}\n({fb_cfg})")
+            b_build.append(float(sub["build_s"].mean()))
+            b_cf.append(float(sub["collapse_filter_s"].mean()))
+            b_rec.append(float(sub["recon_sweep_s"].mean()))
+            b_io.append(float(sub["io_other_s"].mean()))
+        if e_labels:
+            xb = np.arange(len(e_labels))
+            b_build, b_cf, b_rec, b_io = map(np.array, (b_build, b_cf, b_rec, b_io))
+            ax1.bar(xb, b_build, label="Build MTs", color="#8c564b")
+            ax1.bar(xb, b_cf, bottom=b_build, label="Collapse/Filter/Route", color="#ff7f0e")
+            ax1.bar(xb, b_rec, bottom=b_build + b_cf, label="Reconcile/Sweep", color="#1f77b4")
+            ax1.bar(xb, b_io, bottom=b_build + b_cf + b_rec, label="Map/I/O/Plot/Archive", color="#7f7f7f")
+            ax1.set_xticks(xb)
+            ax1.set_xticklabels(e_labels, fontsize=9)
+            ax1.set_ylabel("Mean Step Time Across Datasets (s)", fontweight="bold")
+            ax1.set_title("New GRANDMA Engines: Mean Phase Breakdown")
+            ax1.grid(axis="y", ls="--", alpha=0.4)
+            ax1.legend(fontsize=8)
 
-        for cfg, col, mk in [("optim_0", "#8c564b", "o"), ("optim_3", "#17becf", "s"), ("optim_7", "#1f77b4", "^")]:
-            if f"old_{cfg}_recon_s" in df_sp.columns:
-                ratio = df_sp[f"old_{cfg}_recon_s"] / df_sp[f"new_{cfg}_recon_s"].replace(0, np.nan)
-                ax2.plot(x, ratio, marker=mk, color=col, label=f"Old/New {cfg} (Recon/Sweep only)", linewidth=1.8)
-        if "speedup_grampa_vs_auto" in df_sp.columns:
-            ax2.plot(x, df_sp["speedup_grampa_vs_auto"], marker="*", color="#2ca02c", linewidth=2.2, markersize=8, label="GRAMPA / New auto (Total)")
-        ax2.axhline(1.0, color="black", linestyle="--", linewidth=1.0)
-        ax2.set_yscale("log")
-        ax2.set_xticks(x)
-        ax2.set_xticklabels(ds_short, rotation=45, ha="right", fontsize=8)
-        ax2.set_ylabel("Speedup Ratio (log scale)", fontweight="bold")
-        ax2.set_title("Core Reconciliation Speedup & GRAMPA vs New Auto")
-        ax2.grid(True, which="both", ls="--", alpha=0.4)
-        ax2.legend(fontsize=8, loc="upper left")
+        # Right: Peak RSS Memory vs. Taxa Bins across the 5 -e engines
+        has_mem = False
+        for ekey, fb_cfg, lbl, col, ls, mk, lw in ENGINE_SPECS:
+            sub = df_new_c[df_new_c["config"] == fb_cfg]
+            tx, tm, ts, _ = _aggregate_taxa_bins(sub, "peak_rss_mb")
+            if tx:
+                has_mem = True
+                ax2.plot(tx, tm, color=col, linestyle=ls, marker=mk, linewidth=lw, markersize=6, label=lbl)
+                ax2.fill_between(tx, np.maximum(tm - ts, 0.0), tm + ts, color=col, alpha=0.14)
+        ax2.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)", fontweight="bold")
+        ax2.set_ylabel("Peak RSS Memory (MB, Mean +/- SD)", fontweight="bold")
+        ax2.set_title("New GRANDMA Engines: Peak Memory Scaling vs. Taxa")
+        ax2.grid(True, ls="--", alpha=0.4)
+        if has_mem:
+            ax2.legend(fontsize=8, loc="upper left")
+
         plt.tight_layout()
-        plt.savefig(plots_dir / "speedup_new_vs_old_and_grampa.png", dpi=220, bbox_inches="tight")
+        plt.savefig(plots_dir / "new_engines_step_breakdown_and_memory.png", dpi=220, bbox_inches="tight")
         plt.close()
 
-    # Plot 3: Heatmap + 5-Bit Ablation
+    # ==================================================================================
+    # PLOT 4 (NEW ONLY — EXTRA INFORMATIVE): Speedup vs GRAMPA (Binned) & Family Comparison
+    # ==================================================================================
+    if not df_new_c.empty:
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.5, 5.8))
+
+        # Left: Binned speedup over legacy GRAMPA vs Taxa (for all 5 -e engines)
+        sub_g = df_c[(df_c["version"] == "grampa") & (df_c["config"] == "grampa")] if has_old else pd.DataFrame()
+        has_sp = False
+        if not sub_g.empty:
+            g_map = sub_g.set_index("dataset")["total_s"].to_dict()
+            for ekey, fb_cfg, lbl, col, ls, mk, lw in ENGINE_SPECS:
+                sub = df_new_c[df_new_c["config"] == fb_cfg].copy()
+                if sub.empty:
+                    continue
+                sub["sp_vs_grampa"] = sub.apply(
+                    lambda r: g_map[r["dataset"]] / r["total_s"]
+                    if (r["dataset"] in g_map and r["total_s"] > 0) else np.nan, axis=1
+                )
+                tx, tm, _, _ = _aggregate_taxa_bins(sub, "sp_vs_grampa")
+                if tx:
+                    has_sp = True
+                    ax1.plot(tx, tm, color=col, linestyle=ls, marker=mk, linewidth=lw, markersize=6, label=lbl)
+            ax1.axhline(1.0, color="black", linestyle="--", linewidth=1.0, label="Parity (1x)")
+            ax1.set_yscale("log")
+            ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)", fontweight="bold")
+            ax1.set_ylabel("Speedup Over GRAMPA 1.4 (log scale)", fontweight="bold")
+            ax1.set_title("Engine Speedup Over Original GRAMPA vs. Taxa")
+            ax1.grid(True, which="both", ls="--", alpha=0.4)
+            if has_sp:
+                ax1.legend(fontsize=8, loc="upper left")
+        else:
+            # No --old GRAMPA: show speedup of engines over baseline optim_0 instead
+            o0_map = df_new_c[df_new_c["config"] == "optim_0"].set_index("dataset")["total_s"].to_dict()
+            for ekey, fb_cfg, lbl, col, ls, mk, lw in ENGINE_SPECS:
+                sub = df_new_c[df_new_c["config"] == fb_cfg].copy()
+                if sub.empty:
+                    continue
+                sub["sp_vs_o0"] = sub.apply(
+                    lambda r: o0_map[r["dataset"]] / r["total_s"]
+                    if (r["dataset"] in o0_map and r["total_s"] > 0) else np.nan, axis=1
+                )
+                tx, tm, _, _ = _aggregate_taxa_bins(sub, "sp_vs_o0")
+                if tx:
+                    has_sp = True
+                    ax1.plot(tx, tm, color=col, linestyle=ls, marker=mk, linewidth=lw, markersize=6, label=lbl)
+            ax1.axhline(1.0, color="black", linestyle="--", linewidth=1.0)
+            ax1.set_yscale("log")
+            ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)", fontweight="bold")
+            ax1.set_ylabel("Speedup Over optim_0 (log scale)", fontweight="bold")
+            ax1.set_title("Engine Speedup Over Unoptimized optim_0 vs. Taxa")
+            ax1.grid(True, which="both", ls="--", alpha=0.4)
+            if has_sp:
+                ax1.legend(fontsize=8, loc="upper left")
+
+        # Right: Per-family mean runtime comparison across dataset families
+        fams = sorted(df_new_c["family"].unique())
+        if fams:
+            xf = np.arange(len(fams))
+            bar_specs = [(ekey, fb_cfg, col) for ekey, fb_cfg, _, col, *_ in ENGINE_SPECS]
+            w = 0.8 / max(1, len(bar_specs))
+            for idx_e, (ekey, fb_cfg, col) in enumerate(bar_specs):
+                sub = df_new_c[df_new_c["config"] == fb_cfg]
+                vals = [float(sub[sub["family"] == f]["total_s"].mean()) if not sub[sub["family"] == f].empty else 0.0
+                        for f in fams]
+                offset = (idx_e - (len(bar_specs) - 1) / 2.0) * w
+                ax2.bar(xf + offset, vals, width=w, label=f"-e {ekey}", color=col)
+            ax2.set_yscale("log")
+            ax2.set_xticks(xf)
+            ax2.set_xticklabels(fams, fontsize=9, fontweight="bold")
+            ax2.set_ylabel("Mean Total Time per Family [s, log scale]", fontweight="bold")
+            ax2.set_title("Per-Dataset-Family Mean Runtime Across Engines")
+            ax2.grid(axis="y", which="both", ls="--", alpha=0.4)
+            ax2.legend(fontsize=8)
+
+        plt.tight_layout()
+        plt.savefig(plots_dir / "new_family_comparison_and_speedup_vs_grampa.png", dpi=220, bbox_inches="tight")
+        plt.close()
+
+    # ==================================================================================
+    # PLOT 5: 33-Config Runtime Heatmap + 5-Bit Optimization Ablation (scales to 50 datasets)
+    # ==================================================================================
     if not piv_total.empty:
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 7), gridspec_kw={"width_ratios": [2.2, 1.0]})
+        fig_h = max(6.8, min(18.0, 0.28 * len(plot_ds) + 3.0))
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(18.5, fig_h), gridspec_kw={"width_ratios": [2.2, 1.0]})
         mat = piv_total.reindex(index=plot_ds, columns=ALL_OPTIM_CONFIGS).values
         log_mat = np.log10(np.maximum(mat, 0.1))
         cmap_hm = plt.cm.viridis_r.copy()
@@ -693,82 +1246,39 @@ def _make_plots(df, df_speed, df_ablation, df_diff, piv_total, old_data, new_dat
         ax1.set_xticks(np.arange(len(ALL_OPTIM_CONFIGS)))
         ax1.set_xticklabels([c.replace("optim_", "") for c in ALL_OPTIM_CONFIGS], rotation=60, ha="right", fontsize=8)
         ax1.set_yticks(np.arange(len(plot_ds)))
-        ax1.set_yticklabels(ds_short, fontsize=8)
-        ax1.set_xlabel("Configuration (`optim` bitmask 0..31 & `auto`)", fontweight="bold")
-        ax1.set_title(f"Total Runtime Heatmap (log10 s) Across {len(plot_ds)} Datasets x 33 Configs")
+        ax1.set_yticklabels(ds_short, fontsize=7.5 if len(plot_ds) > 25 else 8.5)
+        ax1.set_xlabel("Configuration (`optim` bitmask 0..31 [16..31 = DP] & `auto`)", fontweight="bold")
+        ax1.set_title(f"New GRANDMA Runtime Heatmap (log10 s): {len(plot_ds)} Datasets x 33 Configs")
         fig.colorbar(im, ax=ax1, shrink=0.85, label="log10(Total Time [s])")
 
         y_pos = np.arange(len(df_ablation))
-        ax2.barh(y_pos - 0.18, df_ablation["median_total_speedup_all"].fillna(0), height=0.35, label="Median Total Speedup (all pairs)", color="#1f77b4")
-        ax2.barh(y_pos + 0.18, df_ablation["median_recon_speedup_nonsweep"].fillna(0), height=0.35, label="Median Recon Speedup (non-sweep)", color="#2ca02c")
+        ax2.barh(y_pos - 0.18, df_ablation["median_total_speedup_all"].fillna(0), height=0.35,
+                 label="Median Total Speedup (all pairs)", color="#1f77b4")
+        ax2.barh(y_pos + 0.18, df_ablation["median_recon_speedup_nonsweep"].fillna(0), height=0.35,
+                 label="Median Recon Speedup (non-sweep)", color="#2ca02c")
         ax2.axvline(1.0, color="black", linestyle="--", linewidth=1.0)
         ax2.set_yticks(y_pos)
-        ax2.set_yticklabels(df_ablation["bit"], fontsize=8)
+        ax2.set_yticklabels(df_ablation["bit"], fontsize=8.5)
         ax2.set_xlabel("Speedup Factor (>1 = faster when bit ON)", fontweight="bold")
-        ax2.set_title("5-Bit Optimization Ablation")
+        ax2.set_title("5-Bit Optimization Ablation (New Runs)")
         ax2.grid(axis="x", ls="--", alpha=0.4)
         ax2.legend(fontsize=8, loc="lower right")
         plt.tight_layout()
         plt.savefig(plots_dir / "optim_32_heatmap_and_ablation.png", dpi=220, bbox_inches="tight")
         plt.close()
 
-    # Plot 4: Phase-level breakdown on up to 5 representative datasets
-    rep_pool = completed_ds if completed_ds else plot_ds
-    if rep_pool:
-        if len(rep_pool) <= 5:
-            rep_ds = rep_pool
-        else:
-            idxs = np.linspace(0, len(rep_pool) - 1, 5, dtype=int)
-            rep_ds = [rep_pool[i] for i in idxs]
-        fig, axes = plt.subplots(1, len(rep_ds), figsize=(3.6 * len(rep_ds), 5), sharey=False)
-        if len(rep_ds) == 1:
-            axes = [axes]
-        cfgs_bar = [
-            ("old", "optim_0", "Old o0"), ("new", "optim_0", "New o0"),
-            ("old", "optim_7", "Old o7"), ("new", "optim_7", "New o7"),
-            ("new", "optim_15", "New o15"), ("new", "optim_27", "New o27"),
-            ("new", "auto", "New auto"),
-        ]
-        for ax, ds in zip(axes, rep_ds):
-            labels_b, b_build, b_cf, b_rec, b_io = [], [], [], [], []
-            for ver, cfg, lbl in cfgs_bar:
-                src = old_data.get((ds, cfg)) if ver == "old" else new_data.get((ds, cfg))
-                if not src or not src["complete"]:
-                    continue
-                bk = step_buckets(src["steps"])
-                labels_b.append(lbl)
-                b_build.append(bk["build_s"])
-                b_cf.append(bk["collapse_filter_s"])
-                b_rec.append(bk["recon_sweep_s"])
-                b_io.append(bk["io_other_s"])
-            if not labels_b:
-                continue
-            xb = np.arange(len(labels_b))
-            b_build, b_cf, b_rec, b_io = map(np.array, (b_build, b_cf, b_rec, b_io))
-            ax.bar(xb, b_build, label="Build MTs", color="#8c564b")
-            ax.bar(xb, b_cf, bottom=b_build, label="Collapse/Filter (+spawn)", color="#ff7f0e")
-            ax.bar(xb, b_rec, bottom=b_build + b_cf, label="Reconcile/Sweep", color="#1f77b4")
-            ax.bar(xb, b_io, bottom=b_build + b_cf + b_rec, label="Map/I/O/Archive", color="#7f7f7f")
-            ax.set_xticks(xb)
-            ax.set_xticklabels(labels_b, rotation=45, ha="right", fontsize=8)
-            ax.set_title(short_label(ds), fontsize=10)
-            ax.set_ylabel("Seconds")
-            ax.grid(axis="y", ls="--", alpha=0.4)
-        axes[0].legend(fontsize=7, loc="upper right")
-        fig.suptitle("Phase-Level Runtime Breakdown: Old vs New GRANDMA", fontweight="bold")
-        plt.tight_layout()
-        plt.savefig(plots_dir / "step_breakdown_old_vs_new.png", dpi=220, bbox_inches="tight")
-        plt.close()
-
-    # Plot 5: Exact vs Const Score Differences
+    # ==================================================================================
+    # PLOT 6: Exact vs Constant Score Differences (Prop. 2.1(b))
+    # ==================================================================================
     if not df_diff.empty:
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 5))
+        fig_w = max(15.0, min(28.0, 0.42 * len(df_diff) + 5.0))
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(fig_w, 5.4))
         xd = np.arange(len(df_diff))
         dlabels = [short_label(d) for d in df_diff["dataset"]]
         colors_bar = ["#2ca02c" if s else "#d62728" for s in df_diff["same_best_mt"]]
         ax1.bar(xd, df_diff["best_score_gap"], color=colors_bar)
         ax1.set_xticks(xd)
-        ax1.set_xticklabels(dlabels, rotation=45, ha="right", fontsize=8)
+        ax1.set_xticklabels(dlabels, rotation=55, ha="right", fontsize=7.5 if len(df_diff) > 25 else 8.5)
         ax1.set_ylabel("Best Score Reduction (Const - Exact)", fontweight="bold")
         ax1.set_title("Best-MT Score Over-Estimation by Constant States (Red = Best MT Changed)")
         ax1.grid(axis="y", ls="--", alpha=0.4)
@@ -776,7 +1286,7 @@ def _make_plots(df, df_speed, df_ablation, df_diff, piv_total, old_data, new_dat
         pct_lower = 100.0 * df_diff["mts_exact_lt_const"] / df_diff["n_mts"].replace(0, np.nan)
         ax2.bar(xd, pct_lower, color="#1f77b4")
         ax2.set_xticks(xd)
-        ax2.set_xticklabels(dlabels, rotation=45, ha="right", fontsize=8)
+        ax2.set_xticklabels(dlabels, rotation=55, ha="right", fontsize=7.5 if len(df_diff) > 25 else 8.5)
         ax2.set_ylabel("% of Candidate MTs with Exact < Constant", fontweight="bold")
         ax2.set_title("Fraction of Candidate MUL-Trees Where GRAMPA Over-Counts (Prop. 2.1)")
         ax2.grid(axis="y", ls="--", alpha=0.4)
@@ -784,17 +1294,159 @@ def _make_plots(df, df_speed, df_ablation, df_diff, piv_total, old_data, new_dat
         plt.savefig(plots_dir / "exact_vs_const_score_diff.png", dpi=220, bbox_inches="tight")
         plt.close()
 
+    # ==================================================================================
+    # OLD vs NEW COMPARISON PLOTS (strictly old optim_0..15 + legacy GRAMPA, same binning!)
+    # ==================================================================================
+    if has_old and not df_c.empty:
+        # Plot 7: Old vs New Binned Scaling (graph_scaling_grandma.py aggregation!)
+        old_vs_new_series = [
+            ("grampa", "grampa",   "GRAMPA 1.4 (legacy)",           "#d62728", "-",  "s", 2.2),
+            ("old",    "optim_0",  "Old GRANDMA o0",                "#ff7f0e", "--", "^", 1.7),
+            ("old",    "optim_7",  "Old GRANDMA o7 (const sweep)",  "#9467bd", "--", "v", 1.9),
+            ("old",    "optim_15", "Old GRANDMA o15 (exact sweep)", "#e377c2", "--", "d", 1.9),
+            ("new",    "optim_0",  "New GRANDMA o0",                "#8c564b", ":",  "o", 1.6),
+            ("new",    "optim_7",  "New GRANDMA o7 (const sweep)",  "#1f77b4", "-",  "o", 2.0),
+            ("new",    "optim_15", "New GRANDMA o15 (exact sweep)", "#17becf", "-.", "D", 1.9),
+            ("new",    "optim_27", "New GRANDMA o27 (exact DP)",    "#bcbd22", ":",  "P", 1.9),
+            ("new",    "auto",     "New GRANDMA -e auto (exact)",   "#2ca02c", "-",  "*", 2.4),
+        ]
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.5, 6.2))
+        ymax_t, ymax_g = 0.0, 0.0
+        for ver, cfg, lbl, col, ls, mk, lw in old_vs_new_series:
+            sub = df_c[(df_c["version"] == ver) & (df_c["config"] == cfg)]
+            if sub.empty:
+                continue
+            tx, tm, _, _ = _aggregate_taxa_bins(sub, "total_s")
+            if tx:
+                ax1.plot(tx, tm, label=lbl, color=col, linestyle=ls, marker=mk, linewidth=lw, markersize=5.5)
+                ymax_t = max(ymax_t, float(np.max(tm)))
+            gx, gm, _, _ = _aggregate_gt_bins(sub, "total_s")
+            if gx:
+                ax2.plot(gx, gm, label=lbl, color=col, linestyle=ls, marker=mk, linewidth=lw, markersize=5.5)
+                ymax_g = max(ymax_g, float(np.max(gm)))
+
+        _apply_human_log_yaxis(ax1, y_max=ymax_t if ymax_t > 0 else None)
+        ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)", fontweight="bold")
+        ax1.set_ylabel("Mean Total Time [Log Scale]", fontweight="bold")
+        ax1.set_title("Old (o0..15) vs. New GRANDMA & GRAMPA: Taxa Scaling")
+        ax1.grid(True, which="both", ls="--", alpha=0.4)
+        ax1.legend(fontsize=8, loc="upper left")
+
+        _apply_human_linear_yaxis(ax2, y_max=ymax_g)
+        ax2.set_xlabel("Number of Gene Trees (averaged over Taxa < 20)", fontweight="bold")
+        ax2.set_ylabel("Mean Total Time [Linear Scale]", fontweight="bold")
+        ax2.set_title("Old (o0..15) vs. New GRANDMA & GRAMPA: GT Volume Scaling")
+        ax2.grid(True, which="both", ls="--", alpha=0.4)
+        ax2.legend(fontsize=8, loc="upper left")
+        plt.tight_layout()
+        plt.savefig(plots_dir / "scaling_old_vs_new_binned.png", dpi=220, bbox_inches="tight")
+        plt.close()
+
+        # Plot 8: Speedup vs Old (strictly optim_0..15) & GRAMPA
+        if old_optims and not df_speed.empty:
+            df_sp = df_speed[df_speed["dataset"].isin(plot_ds)].reset_index(drop=True)
+            fig_w = max(16.0, min(28.0, 0.45 * len(plot_ds) + 6.0))
+            fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(fig_w, 6.0))
+            x = np.arange(len(plot_ds))
+            # Pick up to 6 key comparable old optims if there are many (so bars stay readable)
+            key_old = [c for c in ("optim_0", "optim_1", "optim_3", "optim_7", "optim_11", "optim_15") if c in old_optims]
+            bar_optims = key_old if len(old_optims) > 6 and key_old else old_optims[:6]
+            palette = ["#8c564b", "#ff7f0e", "#9467bd", "#17becf", "#1f77b4", "#2ca02c"]
+            width = 0.8 / max(1, len(bar_optims))
+            for idx_c, cfg in enumerate(bar_optims):
+                vals = df_sp[f"speedup_{cfg}"].values
+                offset = (idx_c - (len(bar_optims) - 1) / 2.0) * width
+                ax1.bar(x + offset, np.nan_to_num(vals, nan=0.0), width=width, label=cfg,
+                        color=palette[idx_c % len(palette)])
+            ax1.axhline(1.0, color="black", linestyle="--", linewidth=1.2, label="Parity (1.0x)")
+            ax1.set_xticks(x)
+            ax1.set_xticklabels(ds_short, rotation=55, ha="right", fontsize=7.5 if len(plot_ds) > 25 else 8.5)
+            ax1.set_ylabel("Speedup Ratio (Old Time / New Time)", fontweight="bold")
+            ax1.set_title("New vs. Old GRANDMA (optim_0..15) Total-Time Speedup (>1 = New Faster)")
+            ax1.grid(axis="y", ls="--", alpha=0.4)
+            ax1.legend(fontsize=8)
+
+            for cfg, col, mk in [("optim_0", "#8c564b", "o"), ("optim_3", "#ff7f0e", "s"),
+                                 ("optim_7", "#1f77b4", "^"), ("optim_15", "#17becf", "D")]:
+                if f"old_{cfg}_recon_s" in df_sp.columns:
+                    ratio = df_sp[f"old_{cfg}_recon_s"] / df_sp[f"new_{cfg}_recon_s"].replace(0, np.nan)
+                    if ratio.notna().any():
+                        ax2.plot(x, ratio, marker=mk, color=col, label=f"Old/New {cfg} (Recon/Sweep only)", linewidth=1.8)
+            if "speedup_grampa_vs_auto" in df_sp.columns and df_sp["speedup_grampa_vs_auto"].notna().any():
+                ax2.plot(x, df_sp["speedup_grampa_vs_auto"], marker="*", color="#2ca02c",
+                         linewidth=2.2, markersize=8, label="GRAMPA / New -e auto (Total)")
+            ax2.axhline(1.0, color="black", linestyle="--", linewidth=1.0)
+            ax2.set_yscale("log")
+            ax2.set_xticks(x)
+            ax2.set_xticklabels(ds_short, rotation=55, ha="right", fontsize=7.5 if len(plot_ds) > 25 else 8.5)
+            ax2.set_ylabel("Speedup Ratio (log scale)", fontweight="bold")
+            ax2.set_title("Core Reconciliation Speedup (optim_0..15) & GRAMPA vs. New Auto")
+            ax2.grid(True, which="both", ls="--", alpha=0.4)
+            ax2.legend(fontsize=8, loc="upper left")
+            plt.tight_layout()
+            plt.savefig(plots_dir / "speedup_new_vs_old_and_grampa.png", dpi=220, bbox_inches="tight")
+            plt.close()
+
+        # Plot 9: Phase-level breakdown on up to 6 representative datasets
+        rep_pool = completed_ds if completed_ds else plot_ds
+        if rep_pool:
+            if len(rep_pool) <= 6:
+                rep_ds = rep_pool
+            else:
+                idxs = np.linspace(0, len(rep_pool) - 1, 6, dtype=int)
+                rep_ds = [rep_pool[i] for i in idxs]
+            fig, axes = plt.subplots(1, len(rep_ds), figsize=(3.5 * len(rep_ds), 5.0), sharey=False)
+            if len(rep_ds) == 1:
+                axes = [axes]
+            cfgs_bar = [
+                ("old", "optim_0",  "Old o0"),  ("new", "optim_0",  "New o0"),
+                ("old", "optim_7",  "Old o7"),  ("new", "optim_7",  "New o7"),
+                ("old", "optim_15", "Old o15"), ("new", "optim_15", "New o15"),
+                ("new", "optim_27", "New o27"), ("new", "auto",     "New auto"),
+            ]
+            for ax, ds in zip(axes, rep_ds):
+                labels_b, b_build, b_cf, b_rec, b_io = [], [], [], [], []
+                for ver, cfg, lbl in cfgs_bar:
+                    src = old_data.get((ds, cfg)) if ver == "old" else new_data.get((ds, cfg))
+                    if not src or not src["complete"]:
+                        continue
+                    bk = step_buckets(src["steps"])
+                    labels_b.append(lbl)
+                    b_build.append(bk["build_s"])
+                    b_cf.append(bk["collapse_filter_s"])
+                    b_rec.append(bk["recon_sweep_s"])
+                    b_io.append(bk["io_other_s"])
+                if not labels_b:
+                    continue
+                xb = np.arange(len(labels_b))
+                b_build, b_cf, b_rec, b_io = map(np.array, (b_build, b_cf, b_rec, b_io))
+                ax.bar(xb, b_build, label="Build MTs", color="#8c564b")
+                ax.bar(xb, b_cf, bottom=b_build, label="Collapse/Filter/Route", color="#ff7f0e")
+                ax.bar(xb, b_rec, bottom=b_build + b_cf, label="Reconcile/Sweep", color="#1f77b4")
+                ax.bar(xb, b_io, bottom=b_build + b_cf + b_rec, label="Map/I/O/Archive", color="#7f7f7f")
+                ax.set_xticks(xb)
+                ax.set_xticklabels(labels_b, rotation=45, ha="right", fontsize=8)
+                ax.set_title(short_label(ds), fontsize=9.5)
+                ax.set_ylabel("Seconds")
+                ax.grid(axis="y", ls="--", alpha=0.4)
+            axes[0].legend(fontsize=7, loc="upper right")
+            fig.suptitle("Phase-Level Runtime Breakdown: Old (o0..15) vs. New GRANDMA", fontweight="bold")
+            plt.tight_layout()
+            plt.savefig(plots_dir / "step_breakdown_old_vs_new.png", dpi=220, bbox_inches="tight")
+            plt.close()
+
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Verify, compare, and plot GRANDMA scaling benchmarks.")
     parser.add_argument("--new", required=True, type=Path, help="Directory with new GRANDMA runs (<dataset>/<config>/)")
-    parser.add_argument("--old", default=None, type=Path, help="Optional directory with old GRANDMA / GRAMPA runs")
+    parser.add_argument("--old", default=None, type=Path, help="Optional directory with old GRANDMA (optim_0..15) / GRAMPA runs")
+    parser.add_argument("--toml", default=None, type=Path, help="Optional runner TOML specifying the expected dataset list")
     parser.add_argument("--out", default=Path("benchmark_report_out"), type=Path, help="Output directory for CSVs, report, and plots")
     parser.add_argument("--datasets", nargs="*", default=None, help="Optional subset of dataset names to include")
     parser.add_argument("--strict", action="store_true", help="Exit non-zero if any parity or Prop. 2.1(b) mismatch occurs")
     args = parser.parse_args(argv)
 
-    counts = generate_report(args.new, args.out, old_root=args.old, datasets=args.datasets)
+    counts = generate_report(args.new, args.out, old_root=args.old, datasets=args.datasets, toml_path=args.toml)
     print(f"\nReport complete -> {args.out}")
     if args.strict and any(counts.values()):
         print(f"STRICT CHECK FAILED: {counts}", file=sys.stderr)
