@@ -18,9 +18,10 @@ By using flattened array-based tree structures and O(1) lowest-common-ancestor l
 * **Tunable parsimony scoring:** duplication and loss weights (`-w`), and options to weigh ('q'/'quota') the effect of each gene tree, or node in it, by its support values.
 * **Biologically constrained:** a ploidy file (`-x`) bounds the number of genome copies per species, pruning the search space and preventing impossible reticulations.
 * **Scalability:** GRANDMA handles large genomic datasets natively and needs little to no gene-tree culling ('cap' step).
-* **MUL-tree and network input:** a species tree given as a MUL-tree, or as a network in extended Newick (e.g. `((A,(B)#H1),((C,#H1),D));`), has its events recovered first (the best-scoring order of grafts is kept); the search can then go on from it in any mode, or `-m st-only` just scores it.
-* **Input repair:** GRANDMA can repair inputs into a valid format (`-r`, or `-m repair` to only export the repaired trees): bifurcating trees, rooting, valid tip names, polytomy resolution.
-* **Simulation:** `--generate` simulates datasets (species tree with events, gene trees with error rates) and runs GRANDMA configurations on them. To continue an interrupted batch, set `"task": "e"` and `"skip_finished": true` in its JSON and rerun the same command: finished executions are skipped. [Testing stage only - simulated "true_multree" is NOT guaranteed to fit the GT set exactly]
+* **MUL-tree and network I/O:** a species tree given as a MUL-tree, or as a network in extended Newick (e.g. `((A,(B)#H1),((C,#H1),D));`), is decomposed via exact prime-block A\* peeling over maximal repeated clades; its events are recovered first, after which the search can continue in any mode or stop at `-m st-only` to score it. Every run also exports an ST-compliant extended Newick (`final_enriched_newick.tre`) whose backbone matches the input species tree and round-trips directly back into `-s`.
+* **Input repair:** GRANDMA can repair inputs into a valid format (`-r`, or `-m repair` to only export the repaired trees): bifurcating trees, valid tip names, and exact joint rooting + $O(d^2)$ polytomy resolution via PolytomySolver (`grandma/polsolver.py`, following Lafond et al. 2012/2015, Zheng & Zhang 2014, and ProfileNJ / Noutahi et al. 2016).
+* **Post-run diagnostics (`--orthologies`, `--assess-backbone`):** classify every pair of gene copies per gene tree as paralog, homeolog or ohnolog against the final MUL-tree (`--orthologies`), and test whether an alternative maximal-clade backbone explains the final MUL-tree in fewer reticulations or with a lower singly-labelled parsimony score than the input species tree (`--assess-backbone`).
+* **Simulation:** `--generate` simulates datasets (species tree with events, gene trees with error rates) and runs GRANDMA configurations on them. To continue an interrupted batch, set `"task": "e"` and `"skip_finished": true` in its JSON and rerun the same command: finished executions are skipped. [TESTING ONLY - simulated "true_multree" is NOT guaranteed to fit the GT set exactly]
 * **History tracking and resumption:** GRANDMA logs its iterative history and tree states, so analyses can be paused, resumed or branched from intermediate checkpoints.
 * **HPC-friendly I/O:** intermediate state files (pickles) are compressed into a single `.tar.gz` archive by default and unpacked on the fly when resuming; runs can also be "clean", erasing intermediate files.
 * **Command line and Python:** run from the command line, or import it into notebooks and pipelines.
@@ -81,25 +82,44 @@ grandma -s data/example/notw/species_tree.tre -g data/example/notw/gene_trees.tr
 | `-o DIR` | Output folder (default `grandma_out_<timestamp>`) |
 | `-p N` | Processes (non-positive: all cores) |
 | `-w DUP LOSS` | Duplication and loss weights (default `1 1`) |
-| `-c N` | Gene-tree group cap (default 15) |
-| `-x FILE` | Ploidy constraints: one `species n` per line, n diploid subgenomes at most (`A 1`: A is at most diploid) |
+| `-q {equal,harmonic}` | Gene-tree weighting by topology/support harmonic mean (default `equal`) |
+| `-e ENGINE` | How MUL-trees are scored (default `auto`, see below) |
+| `-c N` | Gene-tree group cap (default 15 for the `grampa`, `pw` and `sweep` engines; none for `auto` and `dp`) |
+| `-x FILE` | Ploidy constraints: one `species n` per line, n diploid subgenomes at most (`A 1`: A is at most diploid); the same text can be given directly, e.g. `-x 'A 1'` |
 | `-h1`, `-h2` | Restrict the parental lineages searched |
 | `--nesting {model,rectify,strict_rectify,ignore}` | Nested events in serial and mixed modes (default `model`) |
 | `-i N` | Maximum number of iterations (depth) |
 | `-n`, `-l`, `-b` | MUL-trees kept per depth, lookahead, maximum active paths |
 | `--rescore K` | Re-rank the best K universes by exact score (split, mixed) |
 | `--cutoff ...` | Which MUL-trees pass at each depth (default: better than the input) |
-| `-r [fast,best]` | Repair the inputs |
+| `-r [fast,best]` | Repair the inputs (`best`: exact PolytomySolver rooting & polytomy resolution) |
+| `--root NODE` | Root the species tree on the specified node/leaf or comma-separated clade |
+| `--start {auto,N,0}` | A previous run in `-o`: `auto` resumes it from its last saved frontier, `N` redoes it from depth N, `0` (or `--overwrite`) starts over. Without `--start`, a previous run in `-o` stops the program. A resumed run uses the original settings, read from its log |
+| `--assess-backbone` | Post-run check of the final MUL-tree for alternative backbones with fewer events or lower SL parsimony score than the input ST |
 | `--plot`, `--maps`, `--orthologies`, `--bench`, `--debug` | Extra outputs |
+
+**Engines** (`-e`)
+
+| Engine | Scores | Cap | Maps per gene tree in `grandma-detailed.txt` |
+|---|---|---|---|
+| `auto` (default) | Exact. Each piece of work goes to the faster exact algorithm: per gene tree the target sweep or dynamic programming, per gene tree and MUL-tree enumeration or dynamic programming; when most MUL-trees are to be mapped, one pass that scores and maps | None | Canonical optimal map and the number of ties |
+| `dp` | Exact, pairwise dynamic programming (polynomial in the gene-tree size) | None | As `auto` |
+| `sweep` | Exact, target sweep (one pass scores every target of a donor clade) | 15 | Every tied map |
+| `pw` | Exact, pairwise enumeration | 15 | Every tied map |
+| `grampa` | GRAMPA equivalent (constant unit states, ca. 4% overscore bias against autopolyploid) | 15 | Every tied map |
+
+All engines but `grampa` give the same scores on the gene trees they keep, and `auto` and `dp` the same outputs. De-duplication of identical gene trees and Gray-code enumeration are always on where they apply. `--optim BITS` (developer) replaces `-e` with an explicit combination of the algorithms: 1 de-duplication, 2 Gray code, 4 target sweep, 8 exact unit states, 16 dynamic programming for pairwise scores and canonical maps (the cap applies; without bit 16 every tied map is listed, with bit 16 the canonical map and tie count are reported).
 
 **Outputs** (in `-o`)
 
-* `final_multree.tre`: the inferred MUL-tree; `final_single_label_form.tre`: the same with each copy labelled (`y|0.1`; `y*` in single mode) and named internal nodes;
-* `grandma.log`: options, every step, the scores and the final tree;
-* iterative modes: `history.json` and `best_history.json` (the accepted events), one folder per depth or subproblem (`0.0`, `1.0`, `1.1`, ...), `beam_tracker.json`;
-* single mode: `grandma-scores.txt`, `grandma-detailed.txt`, `grandma-dup-counts.txt`, `grandma-trees-filtered.txt`.
+* `final_multree.tre`: the inferred MUL-tree; `final_single_label_form.tre`: the same with each copy labelled (`y|0.1`; `y*` in single mode) and named internal nodes; `final_enriched_newick.tre`: ST-compliant extended Newick (`#H1`, `#H2`, ...) preserving the input species tree as backbone;
+* `grandma.log`: options, every step, the scores and the final tree (plus a formatted `PREPARING INPUT MUL-TREE / NETWORK` step table and `<prefix>-prep-benchmarks.txt` under `--bench` when starting from a MUL-tree or eNewick input);
+* iterative modes: `history.json` (the accepted events), one folder per depth or subproblem (`0.0`, `1.0`, `1.1`, ...), and `checkpoints/` (the frontier saved after each depth, for `--start`); when beam search is active (`-n != 1`, or multi-backbone MUL-tree recovery), also `beam_tracker.json`, `best_history.json`, and `multiverse_*.png`;
+* single mode: `grandma-scores.txt`, `grandma-detailed.txt`, `grandma-dup-counts.txt`, `grandma-trees-filtered.txt`;
+* `--orthologies`: `grandma-orthologies.txt` (every pair of gene copies of one species, per gene tree: paralog, homeolog or ohnolog against the final MUL-tree, over all optimal maps) and `grandma-labeled-trees.txt` (each gene leaf with the copy it maps to);
+* `--assess-backbone`: `grandma-backbone-assessment.txt` (ranked table of maximal-clade backbones, SL parsimony scores, event count vs. inferred events, and verdict) and, when an alternative backbone improves on the input species tree, `grandma-alt-backbone.tre` ready to pass to `-s`.
 
-To run as GRAMPA does: `-m single -c 8 --pickles keep --allow-redundant-mts` (lower cap, pickle files kept as they are, redundant MUL-trees not filtered).
+To run as GRAMPA does: `-m single -e grampa -c 8 --pickles keep --allow-redundant-mts` (GRAMPA's scores, lower cap, pickle files kept as they are, redundant MUL-trees not filtered).
 
 ## 🐍 Python API
 
@@ -113,9 +133,12 @@ results = main(["-s", "species_tree.tre", "-g", "gene_trees.tre", "-o", "out", "
 
 final_tree = results["final_tree"]                 # SmrtTree
 print(final_tree.to_mult_str(internals=False))     # the MUL-tree, species labels only
+print(final_tree.to_enewick())                     # ST-compliant extended Newick (#H)
 print(final_tree.ete_tree.write(format=9))         # with copy labels (ETE3 tree)
 network = final_tree.to_rt()                       # multree ReticulateTree
 print(network.get_reticulation_count())
+if results.get("backbone_assessment"):             # populated when --assess-backbone is set
+    print(results["backbone_assessment"]["verdict"])
 for task, record in results["history"].items():    # as history.json, by (depth, index)
     print(task, list(record))
 ```
@@ -172,7 +195,7 @@ The resources can also live in the file's `[slurm]` table (`partition`, `account
 ```
 grandma/           the package (command line: grandma.main:main)
 data/example/      five small simulated datasets (data/example/generate.json)
-scripts/           runner.py (experiments, SLURM), exe_compare.py (diff two output folders), scaling benchmark
+scripts/           runner.py (experiments, SLURM), benchmark_report.py (parity checks, tables & scaling plots), exe_compare.py (diff two output folders), legacy scaling scripts
 tests/             pytest suite and the proof-check scripts (tests/README.md)
 runs/, results/    experiment outputs and tables (not tracked)
 ```
@@ -185,6 +208,12 @@ If you use GRANDMA in your research, please cite:
 
 * *Shtein, R., Ulanovski, T., Huchon, D., Pupko, T., Mayrose, I. (202X). GRANDMA [Software]*
 * *Thomas, G.W.C., Ather, S.H., & Hahn, M.W. (2017). Gene-tree reconciliation with MUL-trees to resolve polyploid events. Systematic Biology 66(6): 1007-1018. https://doi.org/10.1093/sysbio/syx044*
+
+Reconciliation-guided polytomy resolution (`-r best`, `grandma/polsolver.py`) implements the exact compressed-species-tree dynamic programming algorithm of PolytomySolver / ProfileNJ:
+
+* *Lafond, M., Swenson, K.M., & El-Mabrouk, N. (2012). An optimal reconciliation algorithm for gene trees with polytomies. BMC Bioinformatics 13(Suppl 19): S10.*
+* *Zheng, Y., & Zhang, L. (2014). Reconciliation with non-binary gene trees revisited. Journal of Computational Biology 21(3): 229-238.*
+* *Noutahi, E., Semeria, M., Lafond, M., Seguin, J., Boussau, B., Guéguen, L., El-Mabrouk, N., & Tannier, E. (2016). Efficient Gene Tree Correction Guided by Genome Evolution (ProfileNJ). PLoS ONE 11(8): e0159559.*
 
 ## License
 
