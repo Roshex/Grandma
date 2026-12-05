@@ -1214,5 +1214,16 @@ def main(args_list: Optional[List[str]] = None, return_results: bool = False) ->
         # --- CLI PATH ---
         sys.exit(0)
 
+if __name__ != "__main__":
+    import types as _types
+
+    class _CallableMainModule(_types.ModuleType):
+        """Allows `from grandma import main; main(...)` to remain callable even after
+        `grandma.main` is imported (which binds the submodule onto `grandma.main`)."""
+        def __call__(self, args_list: Optional[List[str]] = None, return_results: bool = False) -> Optional[dict]:
+            return main(args_list, return_results)
+
+    sys.modules[__name__].__class__ = _CallableMainModule
+
 if __name__ == "__main__":
     main()
