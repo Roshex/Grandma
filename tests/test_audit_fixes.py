@@ -1272,7 +1272,7 @@ def test_benchmark_report_micro_bits_ablation_and_plus3_plot():
     import importlib.util
     import pandas as pd
 
-    mod_path = Path(__file__).resolve().parent.parent / "scripts" / "benchmark_report.py"
+    mod_path = Path(__file__).resolve().parent.parent / "scripts" / "engine_regression_report.py"
     spec = importlib.util.spec_from_file_location("benchmark_report", mod_path)
     br = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(br)
