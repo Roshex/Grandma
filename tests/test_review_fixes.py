@@ -294,18 +294,18 @@ def _scores(path):
 
 
 def test_engines_agree(tmp_path):
-    """auto, dp, sw-dp, sw-pw and pw give the same scores, auto, dp and sw-dp the same maps
-    (alpha* and the count), and grampa is --optim 3, GRAMPA's pathway."""
+    """default (=mswdp), routed, dp, sw-dp, sw-pw and pw give the same scores; default/mswdp, routed,
+    dp and sw-dp give the same maps (alpha* and the count), and grampa is --optim 3, GRAMPA's pathway."""
     d = EXAMPLE / "full"
-    for name, opts in (("auto", []), ("dp", ["-e", "dp"]), ("sw-dp", ["-e", "sw-dp"]),
-                       ("sw-pw", ["-e", "sw-pw"]), ("pw", ["-e", "pw"]),
-                       ("grampa", ["-e", "grampa"]), ("o3", ["--optim", "3"])):
+    for name, opts in (("default", []), ("mswdp", ["-e", "mswdp"]), ("routed", ["-e", "routed"]),
+                       ("dp", ["-e", "dp"]), ("sw-dp", ["-e", "sw-dp"]), ("sw-pw", ["-e", "sw-pw"]),
+                       ("pw", ["-e", "pw"]), ("grampa", ["-e", "grampa"]), ("o3", ["--optim", "3"])):
         grandma("-s", d / "species_tree.tre", "-g", d / "gene_trees.tre", "-o", tmp_path / name,
                 "-m", "single", "-v", "0", *opts)
-    for name in ("dp", "sw-dp", "sw-pw", "pw"):
-        assert _scores(tmp_path / name) == _scores(tmp_path / "auto"), name
+    for name in ("mswdp", "routed", "dp", "sw-dp", "sw-pw", "pw"):
+        assert _scores(tmp_path / name) == _scores(tmp_path / "default"), name
     det = lambda n: (tmp_path / n / "grandma-detailed.txt").read_text()
-    assert det("auto") == det("dp") == det("sw-dp")
+    assert det("default") == det("mswdp") == det("routed") == det("dp") == det("sw-dp")
     for f in ("grandma-scores.txt", "grandma-detailed.txt"):
         assert (tmp_path / "grampa" / f).read_text() == (tmp_path / "o3" / f).read_text()
 
@@ -326,10 +326,11 @@ main(sys.argv[3:])
 
 @pytest.mark.parametrize("route, enum", [("odd", 5.0), ("all", -1.0), ("all", 1e9)])
 def test_auto_routing_is_exact(tmp_path, route, enum):
-    """Engine auto writes the same scores and maps however its gene trees are split between the
+    """Engine routed writes the same scores and maps however its gene trees are split between the
     sweep and the DP, and however its pairs are split between enumeration and the DP."""
     d = "semi"
-    args = ["-s", EXAMPLE / d / "species_tree.tre", "-g", EXAMPLE / d / "gene_trees.tre", "-m", "single", "-v", "0"]
+    args = ["-s", EXAMPLE / d / "species_tree.tre", "-g", EXAMPLE / d / "gene_trees.tre",
+            "-m", "single", "-e", "routed", "-v", "0"]
     grandma(*args, "-o", tmp_path / "ref")
     run([sys.executable, "-c", _PATCHED_RUN, route, enum, *args, "-o", tmp_path / "patched"])
     log = (tmp_path / "patched" / "grandma.log").read_text()

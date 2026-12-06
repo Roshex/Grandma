@@ -95,7 +95,7 @@ optim_28 = "--optim 28"
 optim_29 = "--optim 29"
 optim_30 = "--optim 30"
 optim_31 = "--optim 31"
-auto = "-e auto"
+routed = "-e routed"
 mswdp = "-e mswdp"
 
 [report]

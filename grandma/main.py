@@ -118,14 +118,16 @@ class Task:
              
     def reconciler_uses_sweep(self, tcf: TaskConfig) -> bool:
         """
-        The sweep models ONE graft of a donor clade above ONE target, on a species tree
-        that is singly labelled in name space. Every task the iterative modes create
-        satisfies that: serial relabelling renames each copy (A -> A|i.k) and split
-        partitioning trims copies, so no task's input carries two leaves of one name.
-        Candidates that do need several simultaneous grafts (multi-target MTs, nesting
-        'model') are never swept: run_sweep routes them to PairwiseRecon in the same index
-        space. A raw multi-labelled input is rejected inside run_sweep, and predefined
-        reticulations (MUL-tree input) take the standard path here.
+        The sweep path scores single-target (TargetSweep) or both single- and multi-target
+        (MultiTargetSweepDP / engine 'mswdp') placements on a species tree that is singly
+        labelled in name space. Every task the iterative modes create satisfies that: serial
+        relabelling renames each copy (A -> A|i.k) and split partitioning trims copies, so no
+        task's input carries two leaves of one name. Under legacy TargetSweep (sw-pw, sw-dp,
+        routed), multi-target MTs (nesting 'model') are routed to PairwiseRecon in the same
+        index space; under default engine 'mswdp', both single- and multi-target candidates
+        are scored directly via MultiTargetSweepDP with delayed MT construction. A raw
+        multi-labelled input is rejected inside run_sweep/run_mswdp, and predefined
+        reticulations (MUL-tree input) take the standard recovery path here.
         """
         plan = getattr(tcf, 'recovery', None)
         return tcf.use_sweep and tcf.mode not in ("st-only", "check-nums", "repair", "build-mts") \
@@ -133,16 +135,16 @@ class Task:
     
     @staticmethod
     def _maps_for_most(tcf: TaskConfig, n_candidates: int) -> bool:
-        """Cheap pre-gene-tree high-map-demand shortcut for engine 'auto'.
+        """Cheap pre-gene-tree high-map-demand shortcut for engines 'mswdp' and 'routed'.
 
         1-pass pairwise beats sweep + map-K-winners iff:
             (1 - K / M) * T_pw_1pass < T_sweep_all  <=>  K / M > 1 - T_sweep_all / T_pw_1pass.
-        Because TargetSweep avoids building and collapsing all (M - K) unselected MUL-trees,
+        Because target sweeping avoids building and collapsing all (M - K) unselected MUL-trees,
         T_sweep_all / T_pw_1pass is typically <= 0.30, placing the break-even at ~0.70-0.75
         (NOT 0.10). We use SWEEP_TO_PW_FAST_THRESHOLD (0.7) here so obvious "map most/all"
         requests (e.g. n_best <= -4) skip the sweep setup immediately without needing the
-        more expensive AUTO_COST routing pass; requests below 0.7 enter run_sweep(), where
-        engine 'auto' evaluates the exact cost-model break-even after route_by_sweep_work().
+        more expensive AUTO_COST routing pass; requests below 0.7 enter run_mswdp() or
+        run_sweep() (where engine 'routed' evaluates the exact cost-model break-even).
         """
         num = n_candidates + (0 if tcf.mode == "no-st" else 1)
         n_best = num if (tcf.n_best <= -4 or tcf.n_best > num) else tcf.n_best
@@ -183,7 +185,7 @@ class Task:
                 if not mt_space:
                     return self.logger.end_report(), {}
                 if (tcf.auto_route or tcf.engine == 'mswdp') and self._maps_for_most(tcf, len(mt_space[0])):
-                    # Engine auto / mswdp: when maps are wanted for most MUL-trees, the pairwise path,
+                    # Engines mswdp / routed: when maps are wanted for most MUL-trees, the pairwise path,
                     # which maps as it scores, does once what the sweep would do twice.
                     self.logger.log(f"Engine {tcf.engine}: maps are wanted for most MUL-trees, so they are scored "
                                     "and mapped in one pairwise pass instead of the sweep.", 'i')

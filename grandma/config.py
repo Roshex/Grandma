@@ -198,7 +198,7 @@ class TaskConfig:
     unit_rule: int = 1 # 0=Strict, 1=Engine, 2=Maximal
     group_cap: int = 15                    # NO_CAP: no gene tree is filtered by its unit count
     engine: str = 'custom'                 # the --engine preset ('custom': a developer --optim)
-    auto_route: bool = False               # engine auto: per gene tree, the sweep or the DP (sweep path),
+    auto_route: bool = False               # engine routed: per gene tree, the sweep or the DP (sweep path),
                                            # and per gene tree and MUL-tree, enumeration or DP (pairwise)
     cap_by_work: bool = False
     quota_gts: str = "equal"
@@ -260,7 +260,7 @@ class TaskConfig:
             GRAMPA 1.4 format).
           * use_dp=True (DP): reports the single canonical optimal map alpha* (least under
             map_order_key) plus the count of tied optimal maps, avoiding exponential tie
-            enumeration on uncapped/deep inputs. Under auto_route=True (-e auto), small pairs
+            enumeration on uncapped/deep inputs. Under auto_route=True (-e routed), small pairs
             (<= 2^AUTO_ENUM_WORK) still enumerate via Gray code for speed and reduce their
             tied maps to (alpha*, n_maps) so output format matches DP identically."""
         return bool(self.optim & 16)
@@ -306,16 +306,17 @@ class TaskConfig:
 # enumeration ceiling).
 DEFAULT_CAP = 15
 NO_CAP = 10 ** 9           # a cap no gene tree reaches
+DEFAULT_ENGINE = 'mswdp'
 ENGINES: Dict[str, Tuple[int, bool, bool]] = {
     'grampa': (1 | 2, True, False),
     'pw':     (1 | 2 | 8, True, False),
     'sw-pw':  (1 | 2 | 4 | 8, True, False),
     'dp':     (1 | 2 | 8 | 16, False, False),
     'sw-dp':  (1 | 2 | 4 | 8 | 16, True, False),
+    'routed': (1 | 2 | 4 | 8 | 16, False, True),
     'mswdp':  (1 | 4 | 8 | 16, False, False),
-    'auto':   (1 | 2 | 4 | 8 | 16, False, True),
 }
-# Engine auto picks, for each piece of work, the faster of two exact algorithms. Both give
+# Engine routed picks, for each piece of work, the faster of two exact algorithms. Both give
 # the same score and the same canonical map, so these numbers set the speed only; they were
 # measured on the 'hard' and 'two' benchmark sets (GRANDMA 2.6.5 review, section 9).
 #   Pairwise path: one gene tree against one MUL-tree is enumerated (Gray code) when it has
@@ -335,10 +336,10 @@ AUTO_COST = dict(SWEEP_PAIR=0.6, SWEEP_COMB=0.012, DP_MT=0.03, DP_UNIT=0.04, COL
 # enumeration) plus canonical backtracking under DP (~2.2x in reconcile_dp_map).
 MAP_OVERHEAD_ENUM = 1.4
 MAP_OVERHEAD_DP = 2.2
-# Cheap pre-gene-tree shortcut in main.py for engine 'auto': switching from TargetSweep
-# to 1-pass pairwise beats sweep+map only when (1 - K/M) * T_pw_1pass < T_sweep_all,
+# Cheap pre-gene-tree shortcut in main.py for engines 'mswdp' and 'routed': switching from
+# target sweep to 1-pass pairwise beats sweep+map only when (1 - K/M) * T_pw_1pass < T_sweep_all,
 # which empirically sits near 0.70-0.75 (since sweep avoids building & collapsing all
-# unselected MTs). Below 0.7, engine 'auto' stays on run_sweep() and evaluates the exact
+# unselected MTs). Below 0.7, engine 'routed' stays on run_sweep() and evaluates the exact
 # AUTO_COST break-even once route_by_sweep_work() has measured T_sweep and T_pw_1pass.
 SWEEP_TO_PW_FAST_THRESHOLD = 0.7
 
@@ -470,7 +471,7 @@ class InitParser:
         g_algo.add_argument("-c", "--cap", type=int, default=None,
             help="The maximum number of groups with polyploid species a gene tree is allowed to have given a MUL-tree. "
                  "A GT with more than --cap groups for at least one MT, will be skipped entirely. Default: 15 for the "
-                 "grampa, pw, sw-pw and sw-dp engines; no cap for auto, mswdp and dp, which do not need one.")
+                 "grampa, pw, sw-pw and sw-dp engines; no cap for mswdp, routed and dp, which do not need one.")
         g_algo.add_argument("-q", "--quota-gts", dest="quota_gts", type=str, choices=['equal', 'e', 'harmonic', 'h', 'per-clade', 'p'], default='equal',
             help="Method for balancing the influence of gene trees during reconciliation. "
                  "(e)qual: No balancing; all GTs contribute equally to the parsimony score [default]. "
@@ -502,20 +503,21 @@ class InitParser:
                  "reproduction of legacy-GRAMPA output, but is not recommended for general use due to increased runtime and algorithmic " 
                  "incompatibility with full/mixed modes.")
         
-        g_algo.add_argument('-e', '--engine', dest='engine', type=str, default='auto',
-            choices=['auto', 'mswdp', 'dp', 'pw', 'sw-dp', 'sw-pw', 'grampa'],
-            help="How MUL-trees are scored. 'auto' [default]: exact scores, no cap; each piece of work goes to the "
-                 "faster exact algorithm (target sweep, Gray-code enumeration or dynamic programming). 'mswdp': exact, "
-                 "polynomial multi-graft target-swept DP for BOTH single-target (c=2) and multi-target (c>=3) "
-                 "candidates with delayed MT construction and canonical DP maps, no cap (optional -c only); deviates "
-                 "to 1-pass pairwise DP only when maps are requested for >70%% of all MTs. 'dp': exact, "
-                 "pairwise dynamic programming (polynomial), no cap. 'sw-dp': exact, target sweep for single-target "
-                 "candidates plus DP for multi-target candidates and canonical maps, with the cap (-c). 'sw-pw': "
-                 "exact, target sweep for single-target candidates plus pairwise enumeration for multi-target "
-                 "candidates and all-tied maps, with the cap (-c). 'pw': exact, pairwise enumeration, with the cap. "
-                 "'grampa': GRAMPA's scores (constant unit states, the cap). All but 'grampa' give the same scores "
-                 "on the gene trees they keep. Maps: 'auto', 'mswdp', 'dp' and 'sw-dp' report each gene tree's canonical "
-                 "optimal map and the number of tied maps; 'sw-pw', 'pw' and 'grampa' list every tied map.")
+        g_algo.add_argument('-e', '--engine', dest='engine', type=str, default=DEFAULT_ENGINE,
+            choices=['mswdp', 'routed', 'dp', 'sw-dp', 'sw-pw', 'pw', 'grampa'],
+            help="How MUL-trees are scored. 'mswdp' [default]: exact, polynomial multi-graft target-swept DP "
+                 "(TS-DP) for BOTH single-target (c=2) and multi-target (c>=3) candidates with delayed MT "
+                 "construction and canonical DP maps, no cap (optional -c only); deviates to 1-pass pairwise DP "
+                 "only when maps are requested for >70%% of all MTs. 'routed': exact, no cap; 2-step router that "
+                 "splits each gene tree between single-target enumeration sweep and pairwise DP, and each pair "
+                 "between Gray-code enumeration and DP. 'dp': exact, pairwise dynamic programming (polynomial), "
+                 "no cap. 'sw-dp': exact, target sweep for single-target candidates plus DP for multi-target "
+                 "candidates and canonical maps, with the cap (-c). 'sw-pw': exact, target sweep for single-target "
+                 "candidates plus pairwise enumeration for multi-target candidates and all-tied maps, with the "
+                 "cap (-c). 'pw': exact, pairwise enumeration, with the cap. 'grampa': GRAMPA's scores (constant "
+                 "unit states, the cap). All but 'grampa' give the same scores on the gene trees they keep. "
+                 "Maps: 'mswdp', 'routed', 'dp' and 'sw-dp' report each gene tree's canonical optimal map and "
+                 "the number of tied maps; 'sw-pw', 'pw' and 'grampa' list every tied map.")
         g_algo.add_argument('--optim', dest='optim', type=int, default=None,
             help="Developer option, replaces --engine: a bitmask of the algorithms, for testing. 1 = de-duplicate "
                  "gene trees, 2 = Gray-code enumeration, 4 = target sweep, 8 = exact unit states (without it: "
@@ -1038,7 +1040,7 @@ class InitParser:
         if args.optim is not None:
             optim, engine, auto_route = args.optim, 'custom', False
             use_cap = True
-            if args.engine != 'auto':
+            if args.engine != DEFAULT_ENGINE:
                 self.logger.log(f"--optim {optim} replaces --engine {args.engine}.", 'w')
         else:
             engine = args.engine

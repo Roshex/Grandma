@@ -77,10 +77,11 @@ import numpy as np
 import pandas as pd
 from ete3 import Tree
 
-ALL_OPTIM_CONFIGS = [f"optim_{i}" for i in range(32)] + ["auto", "mswdp"]
+ALL_OPTIM_CONFIGS = [f"optim_{i}" for i in range(32)] + ["routed", "mswdp"]
 OLD_COMPARABLE_MAX_OPTIM = 15  # Only optim_0..15 are comparable to old scale tests (bit 4 != DP in old)
 CONST_CONFIGS = [f"optim_{i}" for i in range(32) if not (i & 8)]
-EXACT_CONFIGS = [f"optim_{i}" for i in range(32) if (i & 8)] + ["auto", "mswdp"]
+EXACT_CONFIGS = [f"optim_{i}" for i in range(32) if (i & 8)] + ["routed", "mswdp"]
+ENGINE_DIR_ALIASES = {"routed": ("routed", "auto")}
 
 # Exact dataset binning from scripts/graph_scaling_grandma.py
 TAXA_RANGES: Dict[Tuple[int, int], int] = {
@@ -95,7 +96,7 @@ TAXA_RANGES: Dict[Tuple[int, int], int] = {
 TAXA_SCALING_GT_WINDOW = (200, 300)  # Fixed ~250 GTs buffer
 GT_SCALING_MAX_TAXA = 20             # Keep taxa < 20 (10-19 range) for GT volume averaging
 
-# Mapping of the 6 `-e` engine presets to their exact `--optim` bitmasks (config.py ENGINES)
+# Mapping of the 7 `-e` engine presets to their exact `--optim` bitmasks (config.py ENGINES)
 ENGINE_SPECS = [
     # (engine_key, fallback_optim_cfg, display_label, color, linestyle, marker, lw)
     ("grampa", "optim_3",  "-e grampa (const pw, o3)",       "#8c564b", "--", "^", 2.0),
@@ -103,8 +104,8 @@ ENGINE_SPECS = [
     ("sw-pw",  "optim_15", "-e sw-pw (exact sweep+pw, o15)", "#1f77b4", "-",  "o", 2.2),
     ("dp",     "optim_27", "-e dp (exact DP, o27)",          "#9467bd", ":",  "P", 2.1),
     ("sw-dp",  "optim_31", "-e sw-dp (exact sweep+DP, o31)", "#17becf", "-.", "D", 2.1),
-    ("auto",   "auto",     "-e auto (exact sweep + DP)",     "#2ca02c", "-",  "*", 2.6),
-    ("mswdp",  "mswdp",    "-e mswdp (multi-graft TS-DP)",   "#e31a1c", "-",  "X", 2.7),
+    ("routed", "routed",   "-e routed (exact sweep + DP)",   "#2ca02c", "-",  "*", 2.5),
+    ("mswdp",  "mswdp",    "-e mswdp (default TS-DP)",       "#e31a1c", "-",  "X", 2.7),
 ]
 
 # Structured 32-optim visual encoding:
@@ -602,10 +603,16 @@ def generate_report(
             for cfg in old_optims:
                 old_data[(ds, cfg)] = parse_run(old_root / ds / cfg, is_grampa=False)
         for cfg in ALL_OPTIM_CONFIGS:
-            new_data[(ds, cfg)] = parse_run(new_root / ds / cfg, is_grampa=False)
+            cdir = new_root / ds / cfg
+            if not cdir.is_dir():
+                for alias in ENGINE_DIR_ALIASES.get(cfg, ()):
+                    if (new_root / ds / alias).is_dir():
+                        cdir = new_root / ds / alias
+                        break
+            new_data[(ds, cfg)] = parse_run(cdir, is_grampa=False)
         # Also detect optional explicit `-e` named folders if present in new_root
         for ekey, _, _, _, _, _, _ in ENGINE_SPECS:
-            if ekey not in ("auto", "mswdp"):
+            if ekey not in ("routed", "mswdp"):
                 edir = new_root / ds / ekey
                 if edir.is_dir():
                     new_data[(ds, f"engine_{ekey}")] = parse_run(edir, is_grampa=False)
@@ -763,12 +770,12 @@ def generate_report(
                 "best_score_gap": ref_c["best_score"] - ref_e["best_score"],
                 "same_best_mt": ref_c["best_mt_idx"] == ref_e["best_mt_idx"],
                 "mts_exact_lt_const": n_strictly_lower, "max_mt_gap": max_gap,
-                "auto_sweep_gts": new_data[(ds, "auto")]["auto_sweep_gts"],
-                "auto_dp_gts": new_data[(ds, "auto")]["auto_dp_gts"],
+                "routed_sweep_gts": new_data[(ds, "routed")]["auto_sweep_gts"],
+                "routed_dp_gts": new_data[(ds, "routed")]["auto_dp_gts"],
             })
 
     log(f"- Constant-state class (`optim_0..7, 16..23`): **{len(const_mismatches)}** mismatches")
-    log(f"- Exact-state class (`optim_8..15, 24..31, auto`): **{len(exact_mismatches)}** mismatches")
+    log(f"- Exact-state class (`optim_8..15, 24..31, routed, mswdp`): **{len(exact_mismatches)}** mismatches")
     log(f"- Proposition 2.1(b) (`exact <= const` on every candidate MT): **{len(exact_gt_const_violations)}** violations")
 
     # --- 4. Master DataFrames & CSVs ---
@@ -823,12 +830,14 @@ def generate_report(
             row[f"speedup_{cfg}"] = (o["total_s"] / n["total_s"]) if (o["complete"] and n["complete"] and n["total_s"] > 0) else np.nan
             row[f"old_{cfg}_recon_s"] = step_buckets(o["steps"])["recon_sweep_s"] if o["complete"] else np.nan
             row[f"new_{cfg}_recon_s"] = step_buckets(n["steps"])["recon_sweep_s"] if n["complete"] else np.nan
-        for cfg in ("optim_3", "optim_11", "optim_15", "optim_27", "optim_31", "auto"):
+        for cfg in ("optim_3", "optim_11", "optim_15", "optim_27", "optim_31", "routed", "mswdp"):
             n = new_data[(ds, cfg)]
             row[f"new_{cfg}_s"] = n["total_s"] if n["complete"] else np.nan
             row[f"new_{cfg}_recon_s"] = step_buckets(n["steps"])["recon_sweep_s"] if n["complete"] else np.nan
-        if g and g["complete"] and new_data[(ds, "auto")]["complete"]:
-            row["speedup_grampa_vs_auto"] = g["total_s"] / new_data[(ds, "auto")]["total_s"]
+        if g and g["complete"] and new_data[(ds, "routed")]["complete"]:
+            row["speedup_grampa_vs_routed"] = g["total_s"] / new_data[(ds, "routed")]["total_s"]
+        if g and g["complete"] and new_data[(ds, "mswdp")]["complete"]:
+            row["speedup_grampa_vs_mswdp"] = g["total_s"] / new_data[(ds, "mswdp")]["total_s"]
         if g and g["complete"] and new_data[(ds, "optim_15")]["complete"]:
             row["speedup_grampa_vs_sweep"] = g["total_s"] / new_data[(ds, "optim_15")]["total_s"]
         if g and g["complete"] and new_data[(ds, "optim_7")]["complete"]:
@@ -1098,41 +1107,59 @@ def _make_plots(
                          marker="o" if (gr_b and dd_b) else None, markersize=3.8)
                 ymax_g = max(ymax_g, float(np.max(gm)))
 
-        # Overlay `-e auto` boldly on top
-        sub_auto = df_new_c[df_new_c["config"] == "auto"]
-        if not sub_auto.empty:
-            tx, tm, _, _ = _aggregate_taxa_bins(sub_auto, "total_s")
+        # Overlay `-e routed` and `-e mswdp` boldly on top
+        sub_routed = df_new_c[df_new_c["config"] == "routed"]
+        if not sub_routed.empty:
+            tx, tm, _, _ = _aggregate_taxa_bins(sub_routed, "total_s")
             if tx:
-                ax1.plot(tx, tm, color="#111111", linestyle="-", linewidth=2.5,
-                         marker="*", markersize=8.5, zorder=10, label="-e auto")
+                ax1.plot(tx, tm, color="#111111", linestyle="-", linewidth=2.4,
+                         marker="*", markersize=8.5, zorder=10, label="-e routed")
                 ymax_t = max(ymax_t, float(np.max(tm)))
-            gx, gm, _, _ = _aggregate_gt_bins(sub_auto, "total_s")
+            gx, gm, _, _ = _aggregate_gt_bins(sub_routed, "total_s")
             if gx:
-                ax2.plot(gx, gm, color="#111111", linestyle="-", linewidth=2.5,
-                         marker="*", markersize=8.5, zorder=10, label="-e auto")
+                ax2.plot(gx, gm, color="#111111", linestyle="-", linewidth=2.4,
+                         marker="*", markersize=8.5, zorder=10, label="-e routed")
+                ymax_g = max(ymax_g, float(np.max(gm)))
+        sub_mswdp = df_new_c[df_new_c["config"] == "mswdp"]
+        if not sub_mswdp.empty:
+            tx, tm, _, _ = _aggregate_taxa_bins(sub_mswdp, "total_s")
+            if tx:
+                ax1.plot(tx, tm, color="#e31a1c", linestyle="-", linewidth=2.6,
+                         marker="X", markersize=8.0, zorder=11, label="-e mswdp")
+                ymax_t = max(ymax_t, float(np.max(tm)))
+            gx, gm, _, _ = _aggregate_gt_bins(sub_mswdp, "total_s")
+            if gx:
+                ax2.plot(gx, gm, color="#e31a1c", linestyle="-", linewidth=2.6,
+                         marker="X", markersize=8.0, zorder=11, label="-e mswdp")
                 ymax_g = max(ymax_g, float(np.max(gm)))
 
         _apply_human_log_yaxis(ax1, y_max=ymax_t if ymax_t > 0 else None)
         ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)", fontweight="bold")
         ax1.set_ylabel("Mean Total Time [Log Scale]", fontweight="bold")
-        ax1.set_title("New GRANDMA (All 32 optims + auto): Taxa Scaling")
+        ax1.set_title("New GRANDMA (All 32 optims + routed/mswdp): Taxa Scaling")
         ax1.grid(True, which="both", ls="--", alpha=0.4)
 
         _apply_human_linear_yaxis(ax2, y_max=ymax_g)
         ax2.set_xlabel("Number of Gene Trees (averaged over Taxa < 20)", fontweight="bold")
         ax2.set_ylabel("Mean Total Time [Linear Scale]", fontweight="bold")
-        ax2.set_title("New GRANDMA (All 32 optims + auto): Gene-Tree Volume Scaling")
+        ax2.set_title("New GRANDMA (All 32 optims + routed/mswdp): Gene-Tree Volume Scaling")
         ax2.grid(True, which="both", ls="--", alpha=0.4)
 
-        # Dual structured legend outside right edge (8 macro colors + auto, 4 micro dash styles)
+        # Dual structured legend outside right edge (8 macro colors + routed/mswdp, 4 micro dash styles)
         fam_handles = [
             mlines.Line2D([], [], color=col, linestyle="-", linewidth=2.2, label=lbl)
             for _, (col, lbl) in MACRO_FAMILY_STYLE.items()
         ]
-        fam_handles.append(
-            mlines.Line2D([], [], color="#111111", linestyle="-", linewidth=2.5,
-                          marker="*", markersize=8, label="-e auto (exact sweep + DP)")
-        )
+        if not sub_routed.empty:
+            fam_handles.append(
+                mlines.Line2D([], [], color="#111111", linestyle="-", linewidth=2.4,
+                              marker="*", markersize=8, label="-e routed (exact sweep + DP)")
+            )
+        if not sub_mswdp.empty:
+            fam_handles.append(
+                mlines.Line2D([], [], color="#e31a1c", linestyle="-", linewidth=2.6,
+                              marker="X", markersize=8, label="-e mswdp (default TS-DP)")
+            )
         micro_handles = [
             mlines.Line2D([], [], color="#333333", linestyle=ls, linewidth=lw, alpha=alpha,
                           marker="o" if (k == (1, 1)) else None, markersize=4, label=lbl)
@@ -1184,32 +1211,47 @@ def _make_plots(
                               marker=mk, markersize=5.5, label=short_lbl)
             )
 
-        if not sub_auto.empty:
-            tx, tm, _, _ = _aggregate_taxa_bins(sub_auto, "total_s")
+        if not sub_routed.empty:
+            tx, tm, _, _ = _aggregate_taxa_bins(sub_routed, "total_s")
             if tx:
-                ax1.plot(tx, tm, color="#111111", linestyle="-", linewidth=2.6,
-                         marker="*", markersize=9.0, zorder=10, label="-e auto")
+                ax1.plot(tx, tm, color="#111111", linestyle="-", linewidth=2.5,
+                         marker="*", markersize=9.0, zorder=10, label="-e routed")
                 ymax_t = max(ymax_t, float(np.max(tm)))
-            gx, gm, _, _ = _aggregate_gt_bins(sub_auto, "total_s")
+            gx, gm, _, _ = _aggregate_gt_bins(sub_routed, "total_s")
             if gx:
-                ax2.plot(gx, gm, color="#111111", linestyle="-", linewidth=2.6,
-                         marker="*", markersize=9.0, zorder=10, label="-e auto")
+                ax2.plot(gx, gm, color="#111111", linestyle="-", linewidth=2.5,
+                         marker="*", markersize=9.0, zorder=10, label="-e routed")
                 ymax_g = max(ymax_g, float(np.max(gm)))
             fam_handles_3.append(
-                mlines.Line2D([], [], color="#111111", linestyle="-", linewidth=2.6,
-                              marker="*", markersize=8.5, label="-e auto (exact sweep + DP)")
+                mlines.Line2D([], [], color="#111111", linestyle="-", linewidth=2.5,
+                              marker="*", markersize=8.5, label="-e routed (exact sweep + DP)")
+            )
+        if not sub_mswdp.empty:
+            tx, tm, _, _ = _aggregate_taxa_bins(sub_mswdp, "total_s")
+            if tx:
+                ax1.plot(tx, tm, color="#e31a1c", linestyle="-", linewidth=2.7,
+                         marker="X", markersize=8.5, zorder=11, label="-e mswdp")
+                ymax_t = max(ymax_t, float(np.max(tm)))
+            gx, gm, _, _ = _aggregate_gt_bins(sub_mswdp, "total_s")
+            if gx:
+                ax2.plot(gx, gm, color="#e31a1c", linestyle="-", linewidth=2.7,
+                         marker="X", markersize=8.5, zorder=11, label="-e mswdp")
+                ymax_g = max(ymax_g, float(np.max(gm)))
+            fam_handles_3.append(
+                mlines.Line2D([], [], color="#e31a1c", linestyle="-", linewidth=2.7,
+                              marker="X", markersize=8.5, label="-e mswdp (default TS-DP)")
             )
 
         _apply_human_log_yaxis(ax1, y_max=ymax_t if ymax_t > 0 else None)
         ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)", fontweight="bold")
         ax1.set_ylabel("Mean Total Time [Log Scale]", fontweight="bold")
-        ax1.set_title("New GRANDMA (Bits [Gray, Dedup] = 3 + auto): Taxa Scaling")
+        ax1.set_title("New GRANDMA (Bits [Gray, Dedup] = 3 + routed/mswdp): Taxa Scaling")
         ax1.grid(True, which="both", ls="--", alpha=0.4)
 
         _apply_human_linear_yaxis(ax2, y_max=ymax_g)
         ax2.set_xlabel("Number of Gene Trees (averaged over Taxa < 20)", fontweight="bold")
         ax2.set_ylabel("Mean Total Time [Linear Scale]", fontweight="bold")
-        ax2.set_title("New GRANDMA (Bits [Gray, Dedup] = 3 + auto): Gene-Tree Volume Scaling")
+        ax2.set_title("New GRANDMA (Bits [Gray, Dedup] = 3 + routed/mswdp): Gene-Tree Volume Scaling")
         ax2.grid(True, which="both", ls="--", alpha=0.4)
 
         leg3 = ax2.legend(handles=fam_handles_3, title="Macro Family (Gray=1, Dedup=1)",
@@ -1480,7 +1522,8 @@ def _make_plots(
             ("new",    "optim_7",  "New GRANDMA o7 (const sweep)",  "#1f77b4", "-",  "o", 2.0),
             ("new",    "optim_15", "New GRANDMA o15 (exact sweep)", "#17becf", "-.", "D", 1.9),
             ("new",    "optim_27", "New GRANDMA o27 (exact DP)",    "#bcbd22", ":",  "P", 1.9),
-            ("new",    "auto",     "New GRANDMA -e auto (exact)",   "#2ca02c", "-",  "*", 2.4),
+            ("new",    "routed",   "New GRANDMA -e routed (exact)", "#2ca02c", "-",  "*", 2.4),
+            ("new",    "mswdp",    "New GRANDMA -e mswdp (default)", "#e31a1c", "-", "X", 2.6),
         ]
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.5, 6.2))
         ymax_t, ymax_g = 0.0, 0.0
@@ -1544,15 +1587,18 @@ def _make_plots(
                     ratio = df_sp[f"old_{cfg}_recon_s"] / df_sp[f"new_{cfg}_recon_s"].replace(0, np.nan)
                     if ratio.notna().any():
                         ax2.plot(x, ratio, marker=mk, color=col, label=f"Old/New {cfg} (Recon/Sweep only)", linewidth=1.8)
-            if "speedup_grampa_vs_auto" in df_sp.columns and df_sp["speedup_grampa_vs_auto"].notna().any():
-                ax2.plot(x, df_sp["speedup_grampa_vs_auto"], marker="*", color="#2ca02c",
-                         linewidth=2.2, markersize=8, label="GRAMPA / New -e auto (Total)")
+            if "speedup_grampa_vs_routed" in df_sp.columns and df_sp["speedup_grampa_vs_routed"].notna().any():
+                ax2.plot(x, df_sp["speedup_grampa_vs_routed"], marker="*", color="#2ca02c",
+                         linewidth=2.2, markersize=8, label="GRAMPA / New -e routed (Total)")
+            if "speedup_grampa_vs_mswdp" in df_sp.columns and df_sp["speedup_grampa_vs_mswdp"].notna().any():
+                ax2.plot(x, df_sp["speedup_grampa_vs_mswdp"], marker="X", color="#e31a1c",
+                         linewidth=2.3, markersize=8, label="GRAMPA / New -e mswdp (Total)")
             ax2.axhline(1.0, color="black", linestyle="--", linewidth=1.0)
             ax2.set_yscale("log")
             ax2.set_xticks(x)
             ax2.set_xticklabels(ds_short, rotation=55, ha="right", fontsize=7.5 if len(plot_ds) > 25 else 8.5)
             ax2.set_ylabel("Speedup Ratio (log scale)", fontweight="bold")
-            ax2.set_title("Core Reconciliation Speedup (optim_0..15) & GRAMPA vs. New Auto")
+            ax2.set_title("Core Reconciliation Speedup (optim_0..15) & GRAMPA vs. New Routed/MSWDP")
             ax2.grid(True, which="both", ls="--", alpha=0.4)
             ax2.legend(fontsize=8, loc="upper left")
             plt.tight_layout()
@@ -1574,7 +1620,8 @@ def _make_plots(
                 ("old", "optim_0",  "Old o0"),  ("new", "optim_0",  "New o0"),
                 ("old", "optim_7",  "Old o7"),  ("new", "optim_7",  "New o7"),
                 ("old", "optim_15", "Old o15"), ("new", "optim_15", "New o15"),
-                ("new", "optim_27", "New o27"), ("new", "auto",     "New auto"),
+                ("new", "optim_27", "New o27"), ("new", "routed",   "New routed"),
+                ("new", "mswdp",    "New mswdp"),
             ]
             for ax, ds in zip(axes, rep_ds):
                 labels_b, b_build, b_cf, b_rec, b_io = [], [], [], [], []

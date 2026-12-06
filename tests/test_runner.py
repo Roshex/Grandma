@@ -71,7 +71,7 @@ def test_dataset_group_prefix_and_args(tmp_path):
         f'args = "-n -4"\n'
         f'paths = ["{ds_path}"]\n\n'
         f'[configs]\n'
-        f'auto = "-e auto"\n'
+        f'mswdp = "-e mswdp"\n'
         f'pw = "-e pw"\n',
         encoding="utf-8",
     )
@@ -79,9 +79,9 @@ def test_dataset_group_prefix_and_args(tmp_path):
     assert "4 jobs (4 selected, 4 to run)" in out, out
     man = json.loads((tmp_path / "runs" / "regdemo" / "manifest.json").read_text(encoding="utf-8"))
     by_id = {j["id"]: j["args"] for j in man["jobs"]}
-    assert set(by_id) == {"r1__notw/auto", "r1__notw/pw", "r5b__notw/auto", "r5b__notw/pw"}
-    assert by_id["r1__notw/auto"][-2:] == ["-n", "1"]
-    assert by_id["r5b__notw/auto"][-2:] == ["-n", "-4"]
+    assert set(by_id) == {"r1__notw/mswdp", "r1__notw/pw", "r5b__notw/mswdp", "r5b__notw/pw"}
+    assert by_id["r1__notw/mswdp"][-2:] == ["-n", "1"]
+    assert by_id["r5b__notw/mswdp"][-2:] == ["-n", "-4"]
     assert by_id["r5b__notw/pw"][-2:] == ["-n", "-4"]
 
 
@@ -111,7 +111,7 @@ def test_post_run_report_script(tmp_path):
         f'common = "-m single -v 0"\n'
         f'datasets = ["{ds_path}"]\n\n'
         f'[configs]\n'
-        f'auto = "-e auto"\n\n'
+        f'mswdp = "-e mswdp"\n\n'
         f'[report]\n'
         f'script = "{fake_script.as_posix()}"\n'
         f'args = "--out {{runs}}/toml_out --strict"\n',

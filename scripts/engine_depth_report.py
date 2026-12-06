@@ -3,22 +3,23 @@
 GRANDMA Iterative Depth (-m full) Engine Benchmark Verification & Reporting Script
 ==================================================================================
 
-Parses `-m full` (serial) experiment runs across all 6 `-e` engines
-(`grampa`, `pw`, `sw-pw`, `dp`, `sw-dp`, `auto`), extracts per-depth timings,
-single- vs multi-target (`c >= 3`) MUL-tree counts, auto routing splits, memory,
+Parses `-m full` (serial) experiment runs across all 7 `-e` engines
+(`grampa`, `pw`, `sw-pw`, `dp`, `sw-dp`, `routed`, `mswdp`), extracts per-depth timings,
+single- vs multi-target (`c >= 3`) MUL-tree counts, routing splits, memory,
 and exact score parity across depths d = 0, 1, 2, ...
+(Legacy `<dataset>/auto/` folders from older runs are automatically read as `routed`.)
 
 Outputs (in `--out`):
   - `depth_verification.md`: Parity checks, per-depth engine rankings, and confirmation
-    of whether `-e auto` stays best at depths d >= 2 (exponent > 2 / c >= 3 regimes).
+    of whether default `-e mswdp` stays best at depths d >= 1 (exponent > 2 / c >= 3 regimes).
   - `depth_summary.csv`: Per-(dataset, engine, depth) metrics and phase breakdowns.
   - `engine_totals.csv`: Run-level totals (wall time, max depth, final score, peak RSS).
   - `plots/depth_runtime_4bins.png`: 2x2 grid (Taxa Low, Taxa High, GT Low, GT High)
-    plotting per-depth runtime vs depth for all 6 engines.
+    plotting per-depth runtime vs depth for all engines.
   - `plots/depth_cumulative_and_multimt.png`: Cumulative runtime vs depth + single-MT
     vs multi-MT (`c >= 3`) growth across depths.
-  - `plots/depth_phase_breakdown_and_auto_ratio.png`: Stacked per-depth phase breakdown
-    and runtime ratio relative to `-e auto` (>1 = auto faster).
+  - `plots/depth_phase_breakdown_and_ratio.png`: Stacked per-depth phase breakdown
+    and runtime ratio relative to `-e mswdp` (fallback `-e routed`; >1 = faster).
 
 Usage:
   python scripts/depth_benchmark_report.py \
@@ -54,10 +55,11 @@ ENGINE_SPECS = [
     ("sw-pw",  "-e sw-pw (sweep + pw)",     "#1f77b4", "-",  "o", 2.2),
     ("dp",     "-e dp (exact DP)",          "#9467bd", ":",  "P", 2.1),
     ("sw-dp",  "-e sw-dp (sweep + DP)",     "#17becf", "-.", "D", 2.2),
-    ("auto",   "-e auto (sweep + DP)",      "#2ca02c", "-",  "*", 2.6),
-    ("mswdp",  "-e mswdp (multi-TS-DP)",    "#e31a1c", "-",  "X", 2.7),
+    ("routed", "-e routed (2-step)",        "#2ca02c", "-",  "*", 2.5),
+    ("mswdp",  "-e mswdp (default TS-DP)",  "#e31a1c", "-",  "X", 2.8),
 ]
-EXACT_ENGINES = ("pw", "sw-pw", "dp", "sw-dp", "auto", "mswdp")
+EXACT_ENGINES = ("pw", "sw-pw", "dp", "sw-dp", "routed", "mswdp")
+ENGINE_DIR_ALIASES = {"routed": ("routed", "auto")}
 
 
 def load_toml_datasets(toml_path: Optional[Path]) -> Tuple[List[str], List[str]]:
@@ -70,7 +72,7 @@ def load_toml_datasets(toml_path: Optional[Path]) -> Tuple[List[str], List[str]]
             name = Path(p.replace("\\", "/")).name
             if name and name not in ds:
                 ds.append(name)
-    cfgs = list(data.get("configs", {}).keys())
+    cfgs = ["routed" if c == "auto" else c for c in data.get("configs", {}).keys()]
     return ds, cfgs
 
 
@@ -116,12 +118,17 @@ def bucket_steps(steps: Dict[str, float]) -> Dict[str, float]:
         + steps.get("Building eager MUL-trees", 0.0)
         + steps.get("Building selected MUL-trees", 0.0)
         + steps.get("Building heavy MUL-trees", 0.0)
+        + steps.get("Building auto MUL-trees", 0.0)
+        + steps.get("Building routed MUL-trees", 0.0)
     )
     coll_filt_route = (
-        steps.get("Collapsing gene tree groupings", 0.0)
+        steps.get("Indexing MUL-tree components", 0.0)
+        + steps.get("Collapsing gene tree groupings", 0.0)
         + steps.get("Filtering gene trees over group cap", 0.0)
         + steps.get("Collapsing selected gene tree groupings", 0.0)
         + steps.get("Collapsing heavy gene tree groupings", 0.0)
+        + steps.get("Collapsing auto gene tree groupings", 0.0)
+        + steps.get("Collapsing routed gene tree groupings", 0.0)
         + steps.get("Routing gene trees (sweep or DP)", 0.0)
     )
     sweep = steps.get("Sweeping candidate placements", 0.0)
@@ -177,6 +184,8 @@ def parse_depth_task(task_out_dir: Path) -> dict:
         rec["task_total_s"] = sum(steps.values())
 
     m_sm = re.search(r"Success:\s+(\d+)\s+single-\s*&\s*(\d+)\s+multi-MTs", txt)
+    if not m_sm:
+        m_sm = re.search(r"scoring\s+(\d+)\s+single-target\s+and\s+(\d+)\s+multi-target\s+candidates", txt)
     if m_sm:
         rec["n_single_mts"] = int(m_sm.group(1))
         rec["n_multi_mts"] = int(m_sm.group(2))
@@ -356,8 +365,8 @@ def _make_plots(df_depth: pd.DataFrame, df_runs: pd.DataFrame, plots_dir: Path) 
             grp = se.groupby("depth")["depth_s"].agg(["mean", "std"]).reset_index()
             lbl, col, ls, mk, lw = spec_map[eng]
             ax.plot(grp["depth"], grp["mean"], label=lbl, color=col, linestyle=ls,
-                    marker=mk, linewidth=lw, markersize=6.5 if eng == "auto" else 5.0,
-                    zorder=10 if eng == "auto" else 4)
+                    marker=mk, linewidth=lw, markersize=6.8 if eng in ("mswdp", "routed") else 5.0,
+                    zorder=11 if eng == "mswdp" else (10 if eng == "routed" else 4))
             if grp["std"].notna().any() and (grp["std"].fillna(0) > 0).any():
                 lo = np.maximum(1e-3, grp["mean"] - grp["std"].fillna(0))
                 hi = grp["mean"] + grp["std"].fillna(0)
@@ -390,8 +399,8 @@ def _make_plots(df_depth: pd.DataFrame, df_runs: pd.DataFrame, plots_dir: Path) 
         grp = se.groupby("depth")["cum_s"].mean().reset_index()
         lbl, col, ls, mk, lw = spec_map[eng]
         ax1.plot(grp["depth"], grp["cum_s"], label=lbl, color=col, linestyle=ls,
-                 marker=mk, linewidth=lw, markersize=7.0 if eng == "auto" else 5.2,
-                 zorder=10 if eng == "auto" else 4)
+                 marker=mk, linewidth=lw, markersize=7.2 if eng == "mswdp" else (6.5 if eng == "routed" else 5.2),
+                 zorder=11 if eng == "mswdp" else (10 if eng == "routed" else 4))
     ax1.set_yscale("log")
     ax1.set_xticks(sorted(df_depth["depth"].unique()))
     ax1.set_xlabel("Iteration Depth d", fontweight="bold")
@@ -400,8 +409,8 @@ def _make_plots(df_depth: pd.DataFrame, df_runs: pd.DataFrame, plots_dir: Path) 
     ax1.grid(True, which="both", ls="--", alpha=0.4)
     ax1.legend(fontsize=8.5, loc="upper left")
 
-    # Right: Single-target vs Multi-target (c >= 3) candidate MTs from `-e auto` (or first exact engine)
-    ref_eng = "auto" if "auto" in engines_present else engines_present[0]
+    # Right: Single-target vs Multi-target (c >= 3) candidate MTs from `-e mswdp` (or `routed` / first engine)
+    ref_eng = "mswdp" if "mswdp" in engines_present else ("routed" if "routed" in engines_present else engines_present[0])
     s_ref = df_depth[df_depth["engine"] == ref_eng]
     mt_grp = s_ref.groupby("depth")[["n_single_mts", "n_multi_mts"]].mean().reset_index()
     xd = np.arange(len(mt_grp))
@@ -447,26 +456,27 @@ def _make_plots(df_depth: pd.DataFrame, df_runs: pd.DataFrame, plots_dir: Path) 
     ax1.grid(axis="y", ls="--", alpha=0.4)
     ax1.legend(fontsize=8)
 
-    if "auto" in engines_present:
+    prim = "mswdp" if "mswdp" in engines_present else ("routed" if "routed" in engines_present else None)
+    if prim is not None:
         piv = df_depth.pivot_table(index=["dataset", "depth"], columns="engine", values="depth_s", aggfunc="mean")
-        if "auto" in piv.columns:
+        if prim in piv.columns:
             for eng in engines_present:
-                if eng == "auto" or eng not in piv.columns:
+                if eng == prim or eng not in piv.columns:
                     continue
-                ratio = (piv[eng] / piv["auto"].replace(0, np.nan)).dropna()
+                ratio = (piv[eng] / piv[prim].replace(0, np.nan)).dropna()
                 by_d = ratio.groupby("depth").median().reset_index(name="ratio")
                 lbl, col, ls, mk, lw = spec_map[eng]
-                ax2.plot(by_d["depth"], by_d["ratio"], label=f"{eng} / auto", color=col,
+                ax2.plot(by_d["depth"], by_d["ratio"], label=f"{eng} / {prim}", color=col,
                          linestyle=ls, marker=mk, linewidth=lw, markersize=5.5)
-            ax2.axhline(1.0, color="#111111", linestyle="--", linewidth=1.3, label="Parity with -e auto (1.0x)")
+            ax2.axhline(1.0, color="#111111", linestyle="--", linewidth=1.3, label=f"Parity with -e {prim} (1.0x)")
             ax2.set_xticks(sorted(df_depth["depth"].unique()))
             ax2.set_xlabel("Iteration Depth d", fontweight="bold")
-            ax2.set_ylabel("Median Speedup of -e auto (Engine / Auto)", fontweight="bold")
-            ax2.set_title("Runtime Ratio Relative to -e auto Across Depths (>1 = auto Faster)")
+            ax2.set_ylabel(f"Median Speedup of -e {prim} (Engine / {prim})", fontweight="bold")
+            ax2.set_title(f"Runtime Ratio Relative to -e {prim} Across Depths (>1 = {prim} Faster)")
             ax2.grid(True, which="both", ls="--", alpha=0.4)
             ax2.legend(fontsize=8, loc="upper left")
     plt.tight_layout()
-    plt.savefig(plots_dir / "depth_phase_breakdown_and_auto_ratio.png", dpi=240, bbox_inches="tight")
+    plt.savefig(plots_dir / "depth_phase_breakdown_and_ratio.png", dpi=240, bbox_inches="tight")
     plt.close()
 
 
@@ -483,7 +493,13 @@ def generate_depth_report(runs_root: Path, out_dir: Path, toml_path: Optional[Pa
     depth_rows: List[dict] = []
     for ds in ds_list:
         for eng in eng_list:
-            rinfo, drows = parse_full_run(runs_root / ds / eng, ds, eng)
+            cand_dir = runs_root / ds / eng
+            if not cand_dir.is_dir():
+                for alias in ENGINE_DIR_ALIASES.get(eng, ()):
+                    if (runs_root / ds / alias).is_dir():
+                        cand_dir = runs_root / ds / alias
+                        break
+            rinfo, drows = parse_full_run(cand_dir, ds, eng)
             if rinfo["status"] != "missing" or toml_ds:
                 run_rows.append(rinfo)
                 depth_rows.extend(drows)
@@ -515,7 +531,8 @@ def generate_depth_report(runs_root: Path, out_dir: Path, toml_path: Optional[Pa
     # Per-depth mean runtime table across engines
     if not df_depth.empty:
         piv = df_depth.pivot_table(index="depth", columns="engine", values="depth_s", aggfunc="mean")
-        mt_piv = df_depth[df_depth["engine"] == ("auto" if "auto" in piv.columns else piv.columns[0])].groupby("depth")[["n_single_mts", "n_multi_mts"]].mean()
+        ref_col = "mswdp" if "mswdp" in piv.columns else ("routed" if "routed" in piv.columns else piv.columns[0])
+        mt_piv = df_depth[df_depth["engine"] == ref_col].groupby("depth")[["n_single_mts", "n_multi_mts"]].mean()
         ordered_cols = [k for k, *_ in ENGINE_SPECS if k in piv.columns]
         lines.append("\n## Mean Per-Depth Runtime (s) & Multi-Copy MT Counts")
         hdr = "| Depth | Single MTs | Multi MTs (c>=3) | " + " | ".join(f"`-e {c}`" for c in ordered_cols) + " | Fastest Exact |"

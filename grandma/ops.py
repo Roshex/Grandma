@@ -1291,7 +1291,7 @@ def check_workload(work: float) -> None:
     if work > MAX_LG_COMB:
         raise RuntimeError(
             f"2^{work:.1f} allele assignments for this gene tree are above 'MAX_LG_COMB' \
-            ({MAX_LG_COMB}). Use --engine auto or dp (no enumeration limit), or lower --cap.")
+            ({MAX_LG_COMB}). Use --engine mswdp, routed, or dp (no enumeration limit), or lower --cap.")
 
 def _collapse_task(state: Dict[str, Any], payload: Tuple[int, MulTree]
                    ) -> Tuple[int, List[int], Optional[Dict[int, Tuple[int, int, float]]]]:
@@ -1384,7 +1384,7 @@ def _collapse_task(state: Dict[str, Any], payload: Tuple[int, MulTree]
 
         # ---- the FILTER metric: what decides the dataset ---------------------
         if cap >= NO_CAP:
-            metric = 0                           # no cap (engines auto, dp): nothing to measure
+            metric = 0                           # no cap (engines mswdp, routed, dp): nothing to measure
         elif cap_by_work:
             metric = work
         elif rule == ENGINE_RULE:
@@ -1535,7 +1535,7 @@ def _sweep_filter_task(state: Dict[str, Any], h_item: Tuple[str, int]) -> List[b
 
 def _sweep_route_task(state: Dict[str, Any], h_item: Tuple[str, int]) -> List[Tuple[bytes, float, float]]:
     """
-    Engine 'auto', for ONE donor clade: (signature, sweep cost, DP cost) per gene tree, in
+    Engine 'routed', for ONE donor clade: (signature, sweep cost, DP cost) per gene tree, in
     milliseconds, by the cost model of config.AUTO_COST.
     When state['use_pins'] is False (Phase 1), computes the exact unpinned upper bound
     sweep_ub >= sweep_exact without calling pin_states_; Phase 2 refines ONLY the rare
@@ -1904,7 +1904,7 @@ class GeneTreeManager:
                             clade_ids: Dict[str, Set[int]], h_id: Dict[str, int],
                             valid_t: Dict[str, List[int]], registry: NameRegistry,
                             n_mts: int) -> Set[int]:
-        """Engine 'auto': the gene trees the pairwise DP scores faster than the sweep, summed
+        """Engine 'routed': the gene trees the pairwise DP scores faster than the sweep, summed
         over the donor clades (_sweep_route_task) - or none, when the estimated saving does
         not pay for building the n_mts MUL-trees the DP needs."""
         step = "Routing gene trees (sweep or DP)"

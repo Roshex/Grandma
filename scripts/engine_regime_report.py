@@ -4,23 +4,24 @@ GRANDMA Regime-by-Regime Engine Benchmark Verification & Reporting Script
 =========================================================================
 
 Parses `-m single` experiment runs from `scripts/examples/regime_engine_benchmark.toml`
-across all 6 `-e` engines (`grampa`, `pw`, `sw-pw`, `dp`, `sw-dp`, `auto`) and the
-6 operational regimes (`1`, `2`, `3`, `4`, `5a`, `5b`), verifies exact-engine score
-parity, confirms `-e auto` routing decisions and performance across every regime,
-and generates diagnostic tables and plots.
+across all 7 `-e` engines (`grampa`, `pw`, `sw-pw`, `dp`, `sw-dp`, `routed`, `mswdp`)
+and the 6 operational regimes (`1`, `2`, `3`, `4`, `5a`, `5b`), verifies exact-engine score
+parity, confirms default `-e mswdp` (and legacy 2-step `-e routed`) performance across
+every regime, and generates diagnostic tables and plots.
+(Legacy `<dataset>/auto/` folders from older runs are automatically read as `routed`.)
 
 Outputs (in `--out`):
-  - `regime_verification.md`: Per-regime winner summary, auto-routing diagnostics,
-    exact-engine parity verification, and per-dataset breakdown.
+  - `regime_verification.md`: Per-regime winner summary, primary-engine & routing
+    diagnostics, exact-engine parity verification, and per-dataset breakdown.
   - `regime_summary.csv`: Full per-(regime, dataset, engine) runtimes, phase buckets,
     kept/filtered GTs, routing split, scores, and peak RSS.
-  - `regime_winners.csv`: Per-regime and per-dataset engine rankings & auto ratios.
+  - `regime_winners.csv`: Per-regime and per-dataset engine rankings & primary-engine ratios.
   - `plots/regime_runtime_comparison.png`: 2x3 faceted bar+dot chart comparing wall
-    time across all 6 engines for Regimes 1, 2, 3, 4, 5a, and 5b.
-  - `plots/regime_auto_ratio_and_rank_heatmap.png`: Left: `Engine / Auto` runtime ratio
-    across regimes (>1 = auto faster); Right: Regime x Engine rank & relative-time heatmap.
+    time across all engines for Regimes 1, 2, 3, 4, 5a, and 5b.
+  - `plots/regime_ratio_and_rank_heatmap.png`: Left: `Engine / mswdp` runtime ratio
+    across regimes (>1 = primary engine faster); Right: Regime x Engine rank & relative-time heatmap.
   - `plots/regime_phase_breakdown.png`: 2x3 faceted stacked phase breakdown for exact
-    engines (`pw`, `sw-pw`, `dp`, `sw-dp`, `auto`) exposing how `auto` adapts per regime.
+    engines (`pw`, `sw-pw`, `dp`, `sw-dp`, `routed`, `mswdp`).
 
 Usage:
   python scripts/regime_engine_benchmark.py \
@@ -56,11 +57,23 @@ ENGINE_SPECS = [
     ("sw-pw",  "sw-pw",  "-e sw-pw (sweep+pw)",       "#1f77b4"),
     ("dp",     "dp",     "-e dp (exact DP)",          "#9467bd"),
     ("sw-dp",  "sw-dp",  "-e sw-dp (sweep+DP)",       "#17becf"),
-    ("auto",   "auto",   "-e auto (2-step)",          "#2ca02c"),
-    ("mswdp",  "mswdp",  "-e mswdp (multi-TS-DP)",    "#e31a1c"),
+    ("routed", "routed", "-e routed (2-step)",        "#2ca02c"),
+    ("mswdp",  "mswdp",  "-e mswdp (default TS-DP)",  "#e31a1c"),
 ]
 ENGINE_ORDER = [e[0] for e in ENGINE_SPECS]
-EXACT_ENGINES = ("pw", "sw-pw", "dp", "sw-dp", "auto", "mswdp")
+EXACT_ENGINES = ("pw", "sw-pw", "dp", "sw-dp", "routed", "mswdp")
+ENGINE_DIR_ALIASES = {"routed": ("routed", "auto")}
+
+def primary_engine(df: pd.DataFrame) -> str:
+    present = set(df[df["status"] == "ok"]["engine"]) if not df.empty else set()
+    if "mswdp" in present:
+        return "mswdp"
+    if "routed" in present:
+        return "routed"
+    for e in reversed(EXACT_ENGINES):
+        if e in present:
+            return e
+    return "mswdp"
 
 REGIME_META = [
     # (key, short_title, full_title, expected_auto_behavior)
@@ -100,7 +113,7 @@ def load_toml_order(toml_path: Optional[Path]) -> Tuple[List[str], List[str]]:
             full = f"{prefix}{base}"
             if full and full not in ds_list:
                 ds_list.append(full)
-    cfgs = list(data.get("configs", {}).keys())
+    cfgs = ["routed" if c == "auto" else c for c in data.get("configs", {}).keys()]
     return ds_list, cfgs
 
 
@@ -125,13 +138,16 @@ def bucket_steps(steps: Dict[str, float]) -> Dict[str, float]:
         + steps.get("Building selected MUL-trees", 0.0)
         + steps.get("Building heavy MUL-trees", 0.0)
         + steps.get("Building auto MUL-trees", 0.0)
+        + steps.get("Building routed MUL-trees", 0.0)
     )
     coll_filt_route = (
-        steps.get("Collapsing gene tree groupings", 0.0)
+        steps.get("Indexing MUL-tree components", 0.0)
+        + steps.get("Collapsing gene tree groupings", 0.0)
         + steps.get("Filtering gene trees over group cap", 0.0)
         + steps.get("Collapsing selected gene tree groupings", 0.0)
         + steps.get("Collapsing heavy gene tree groupings", 0.0)
         + steps.get("Collapsing auto gene tree groupings", 0.0)
+        + steps.get("Collapsing routed gene tree groupings", 0.0)
         + steps.get("Routing gene trees (sweep or DP)", 0.0)
     )
     sweep = steps.get("Sweeping candidate placements", 0.0)
@@ -219,13 +235,16 @@ def find_output_dir(run_dir: Path) -> Path:
     return sub if sub.is_dir() else run_dir
 
 
-def classify_auto_mode(row: pd.Series) -> str:
-    if row["engine"] != "auto":
+def classify_engine_mode(row: pd.Series) -> str:
+    eng = row["engine"]
+    if eng not in ("routed", "mswdp"):
         return ""
     if row["status"] != "ok":
         return str(row["status"])
-    if bool(row["auto_1pass_pw"]):
+    if bool(row["auto_1pass_pw"]) or bool(row["pw_high_demand"]):
         return "1-pass pairwise (high map demand)"
+    if eng == "mswdp":
+        return "unified TS-DP (delayed MT)"
     sw = row["auto_sweep_gts"]
     dp = row["auto_dp_gts"]
     if pd.notna(sw) and pd.notna(dp):
@@ -264,8 +283,13 @@ def collect_runs(runs_dir: Path, toml_path: Optional[Path]) -> Tuple[pd.DataFram
             continue
         regime, base_ds = parse_regime_and_base(ds)
         for eng in engines:
-            run_dir = ds_dir / eng
-            if not run_dir.is_dir():
+            run_dir = None
+            for cand_name in ENGINE_DIR_ALIASES.get(eng, (eng,)):
+                p = ds_dir / cand_name
+                if p.is_dir():
+                    run_dir = p
+                    break
+            if run_dir is None:
                 continue
             rjson_path = run_dir / "runner.json"
             rjson = {}
@@ -328,7 +352,7 @@ def collect_runs(runs_dir: Path, toml_path: Optional[Path]) -> Tuple[pd.DataFram
 
     df = pd.DataFrame(rows)
     if not df.empty:
-        df["auto_mode"] = df.apply(classify_auto_mode, axis=1)
+        df["auto_mode"] = df.apply(classify_engine_mode, axis=1)
     return df, score_tables
 
 
@@ -356,7 +380,7 @@ def check_parity(df: pd.DataFrame, score_tables: Dict[Tuple[str, str], Dict[int,
                     "max_abs_diff": 0.0, "status": "SINGLE",
                 })
                 continue
-            ref_eng = "auto" if "auto" in engs else engs[0]
+            ref_eng = "mswdp" if "mswdp" in engs else ("routed" if "routed" in engs else engs[0])
             ref = score_tables.get((ds, ref_eng), {})
             max_diff = 0.0
             key_mismatch = (len(ref) == 0)
@@ -383,7 +407,8 @@ def check_parity(df: pd.DataFrame, score_tables: Dict[Tuple[str, str], Dict[int,
 
 
 def compute_winners(df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Compute per-dataset and per-regime engine rankings and auto ratios."""
+    """Compute per-dataset and per-regime engine rankings and primary-engine ratios."""
+    prim = primary_engine(df)
     ds_rows: List[dict] = []
     for (regime, ds), sub in df.groupby(["regime", "dataset"], sort=False):
         ok_exact = sub[(sub["engine"].isin(EXACT_ENGINES)) & (sub["status"] == "ok")].sort_values("wall_s")
@@ -391,19 +416,20 @@ def compute_winners(df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame]:
             continue
         best_eng = ok_exact.iloc[0]["engine"]
         best_s = float(ok_exact.iloc[0]["wall_s"])
-        auto_sub = ok_exact[ok_exact["engine"] == "auto"]
-        auto_s = float(auto_sub.iloc[0]["wall_s"]) if not auto_sub.empty else np.nan
-        auto_rank = int(list(ok_exact["engine"]).index("auto") + 1) if not auto_sub.empty else None
-        other_exact = ok_exact[ok_exact["engine"] != "auto"]
+        prim_sub = ok_exact[ok_exact["engine"] == prim]
+        prim_s = float(prim_sub.iloc[0]["wall_s"]) if not prim_sub.empty else np.nan
+        prim_rank = int(list(ok_exact["engine"]).index(prim) + 1) if not prim_sub.empty else None
+        other_exact = ok_exact[ok_exact["engine"] != prim]
         best_other_eng = other_exact.iloc[0]["engine"] if not other_exact.empty else ""
         best_other_s = float(other_exact.iloc[0]["wall_s"]) if not other_exact.empty else np.nan
-        auto_vs_best_other = (auto_s / best_other_s) if (pd.notna(auto_s) and pd.notna(best_other_s) and best_other_s > 0) else np.nan
-        auto_mode = auto_sub.iloc[0]["auto_mode"] if not auto_sub.empty else "N/A"
+        prim_vs_best_other = (prim_s / best_other_s) if (pd.notna(prim_s) and pd.notna(best_other_s) and best_other_s > 0) else np.nan
+        prim_mode = prim_sub.iloc[0]["auto_mode"] if not prim_sub.empty else "N/A"
         ds_rows.append({
-            "regime": regime, "dataset": ds, "best_exact_engine": best_eng, "best_exact_s": best_s,
-            "auto_s": auto_s, "auto_rank": auto_rank,
+            "regime": regime, "dataset": ds, "primary_engine": prim,
+            "best_exact_engine": best_eng, "best_exact_s": best_s,
+            "primary_s": prim_s, "primary_rank": prim_rank,
             "best_other_exact_engine": best_other_eng, "best_other_exact_s": best_other_s,
-            "auto_over_best_other": auto_vs_best_other, "auto_mode": auto_mode,
+            "primary_over_best_other": prim_vs_best_other, "primary_mode": prim_mode,
         })
     ds_win = pd.DataFrame(ds_rows)
 
@@ -418,24 +444,27 @@ def compute_winners(df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame]:
             continue
         ranked = sorted(exact_means.items(), key=lambda kv: kv[1])
         best_eng, best_s = ranked[0]
-        auto_s = exact_means.get("auto", np.nan)
-        auto_rank = [e for e, _ in ranked].index("auto") + 1 if "auto" in exact_means else None
-        other = [(e, t) for e, t in ranked if e != "auto"]
+        prim_s = exact_means.get(prim, np.nan)
+        prim_rank = [e for e, _ in ranked].index(prim) + 1 if prim in exact_means else None
+        other = [(e, t) for e, t in ranked if e != prim]
         best_other_eng, best_other_s = other[0] if other else ("", np.nan)
-        ratio = auto_s / best_other_s if (pd.notna(auto_s) and pd.notna(best_other_s) and best_other_s > 0) else np.nan
-        auto_modes = sorted(set(sub[sub["engine"] == "auto"]["auto_mode"].dropna().tolist()))
+        ratio = prim_s / best_other_s if (pd.notna(prim_s) and pd.notna(best_other_s) and best_other_s > 0) else np.nan
+        prim_modes = sorted(set(sub[sub["engine"] == prim]["auto_mode"].dropna().tolist()))
+        routed_modes = sorted(set(sub[sub["engine"] == "routed"]["auto_mode"].dropna().tolist()))
         reg_rows.append({
             "regime": reg,
             "title": REGIME_BY_KEY[reg][1],
             "n_datasets": int(sub["dataset"].nunique()),
+            "primary_engine": prim,
             "best_exact_engine": best_eng,
             "best_exact_mean_s": best_s,
-            "auto_mean_s": auto_s,
-            "auto_rank": auto_rank,
+            "primary_mean_s": prim_s,
+            "primary_rank": prim_rank,
             "best_other_exact_engine": best_other_eng,
             "best_other_exact_mean_s": best_other_s,
-            "auto_over_best_other": ratio,
-            "auto_modes": "; ".join(auto_modes),
+            "primary_over_best_other": ratio,
+            "primary_modes": "; ".join(prim_modes),
+            "routed_modes": "; ".join(routed_modes),
             "verdict": "PASS (#1 / tied)" if (pd.notna(ratio) and ratio <= 1.08) else "CHECK",
         })
     reg_win = pd.DataFrame(reg_rows)
@@ -476,9 +505,10 @@ def plot_runtime_comparison(df: pd.DataFrame, out_path: Path) -> None:
                 means.append(0.0)
                 statuses.append("N/A")
 
+        prim = primary_engine(df)
         bars = ax.bar(x, means, color=[color_map[e] for e in ENGINE_ORDER],
-                      edgecolor=["#111111" if e in ("auto", "mswdp") else "#444444" for e in ENGINE_ORDER],
-                      linewidth=[2.0 if e in ("auto", "mswdp") else 0.8 for e in ENGINE_ORDER],
+                      edgecolor=["#111111" if e in ("routed", "mswdp") else "#444444" for e in ENGINE_ORDER],
+                      linewidth=[2.0 if e == prim else (1.4 if e in ("routed", "mswdp") else 0.8) for e in ENGINE_ORDER],
                       alpha=0.88, width=0.66, zorder=3)
 
         # Overlay individual dataset points if multiple datasets exist in this regime
@@ -501,7 +531,7 @@ def plot_runtime_comparison(df: pd.DataFrame, out_path: Path) -> None:
         elif valid_vals:
             ax.set_ylim(0, max(valid_vals) * 1.28)
 
-        auto_val = means[ENGINE_ORDER.index("auto")]
+        prim_val = means[ENGINE_ORDER.index(prim)]
         for i, (bar, val, st) in enumerate(zip(bars, means, statuses)):
             if st != "ok":
                 y_pos = ax.get_ylim()[0] * 1.3 if use_log else ax.get_ylim()[1] * 0.08
@@ -509,16 +539,16 @@ def plot_runtime_comparison(df: pd.DataFrame, out_path: Path) -> None:
                         ha="center", va="bottom", fontsize=7.8, fontweight="bold", color="#b00020", rotation=90)
                 continue
             label = f"{val:.2f}s" if val < 10 else f"{val:.1f}s"
-            if ENGINE_ORDER[i] != "auto" and auto_val > 0:
-                ratio = val / auto_val
+            if ENGINE_ORDER[i] != prim and prim_val > 0:
+                ratio = val / prim_val
                 label += f"\n({ratio:.2f}x)"
-            elif ENGINE_ORDER[i] == "auto":
-                label += "\n(AUTO)"
+            elif ENGINE_ORDER[i] == prim:
+                label += f"\n({prim.upper()})"
             y_text = val * 1.12 if use_log else val + ax.get_ylim()[1] * 0.02
             ax.text(bar.get_x() + bar.get_width() / 2, y_text, label,
                     ha="center", va="bottom", fontsize=7.1,
-                    fontweight="bold" if ENGINE_ORDER[i] in ("auto", "mswdp") else "normal",
-                    color="#0b5d1e" if ENGINE_ORDER[i] == "auto" else ("#9e0b0f" if ENGINE_ORDER[i] == "mswdp" else "#222222"))
+                    fontweight="bold" if ENGINE_ORDER[i] in ("routed", "mswdp") else "normal",
+                    color="#9e0b0f" if ENGINE_ORDER[i] == "mswdp" else ("#0b5d1e" if ENGINE_ORDER[i] == "routed" else "#222222"))
 
         ax.set_xticks(x)
         ax.set_xticklabels(ENGINE_ORDER, fontsize=8.3)
@@ -537,19 +567,21 @@ def plot_runtime_comparison(df: pd.DataFrame, out_path: Path) -> None:
     plt.close(fig)
 
 
-def plot_auto_ratio_and_heatmap(df: pd.DataFrame, out_path: Path) -> None:
+def plot_ratio_and_heatmap(df: pd.DataFrame, out_path: Path) -> None:
     regimes = [r for r in REGIME_ORDER if r in set(df["regime"])]
     if not regimes:
         return
+    prim = primary_engine(df)
+    prim_col = {e[0]: e[3] for e in ENGINE_SPECS}.get(prim, "#e31a1c")
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.5, 5.4), gridspec_kw={"width_ratios": [1.15, 1.0]})
-    fig.suptitle("Does `-e auto` Stay Optimal Across Regimes 1 to 5b?", fontsize=13.5, fontweight="bold", y=0.98)
+    fig.suptitle(f"Does `-e {prim}` Stay Optimal Across Regimes 1 to 5b?", fontsize=13.5, fontweight="bold", y=0.98)
 
-    # Left: Engine / Auto ratio across regimes (log scale, >1 means auto is faster)
+    # Left: Engine / Primary ratio across regimes (log scale, >1 means primary engine is faster)
     x = np.arange(len(regimes))
     reg_labels = [REGIME_BY_KEY[r][1] for r in regimes]
-    compare_engs = [e for e in ENGINE_SPECS if e[0] != "auto"]
-    markers = {"grampa": "^", "pw": "s", "sw-pw": "o", "dp": "P", "sw-dp": "D", "mswdp": "X"}
+    compare_engs = [e for e in ENGINE_SPECS if e[0] != prim]
+    markers = {"grampa": "^", "pw": "s", "sw-pw": "o", "dp": "P", "sw-dp": "D", "routed": "*", "mswdp": "X"}
 
     all_ys: List[float] = []
     for eng, short, disp, col in compare_engs:
@@ -557,8 +589,8 @@ def plot_auto_ratio_and_heatmap(df: pd.DataFrame, out_path: Path) -> None:
         for reg in regimes:
             sub = df[(df["regime"] == reg) & (df["status"] == "ok")]
             t_eng = sub[sub["engine"] == eng]["wall_s"].mean()
-            t_auto = sub[sub["engine"] == "auto"]["wall_s"].mean()
-            val = t_eng / t_auto if (pd.notna(t_eng) and pd.notna(t_auto) and t_auto > 0) else np.nan
+            t_prim = sub[sub["engine"] == prim]["wall_s"].mean()
+            val = t_eng / t_prim if (pd.notna(t_eng) and pd.notna(t_prim) and t_prim > 0) else np.nan
             ys.append(val)
             if np.isfinite(val) and val > 0:
                 all_ys.append(val)
@@ -566,15 +598,15 @@ def plot_auto_ratio_and_heatmap(df: pd.DataFrame, out_path: Path) -> None:
 
     ymin = min(0.75, min(all_ys) * 0.82) if all_ys else 0.75
     ymax = max(2.2, max(all_ys) * 1.35) if all_ys else 4.0
-    ax1.axhline(1.0, color="#2ca02c", linestyle="--", linewidth=1.8, label="-e auto baseline (1.0x)")
+    ax1.axhline(1.0, color=prim_col, linestyle="--", linewidth=1.8, label=f"-e {prim} baseline (1.0x)")
     ax1.axhspan(ymin, 1.0, color="#ffecec", alpha=0.45, zorder=0)
     ax1.set_yscale("log")
     ax1.set_ylim(ymin, ymax)
     ax1.yaxis.set_major_formatter(plt.FuncFormatter(lambda y, _: f"{y:g}x"))
     ax1.set_xticks(x)
     ax1.set_xticklabels(reg_labels, rotation=20, ha="right", fontsize=8.8)
-    ax1.set_ylabel("Wall Time Ratio: Engine / Auto  (log scale; >1 = auto faster)", fontsize=9.2)
-    ax1.set_title("Speedup of `-e auto` Over Every Fixed Engine", fontsize=11, fontweight="bold")
+    ax1.set_ylabel(f"Wall Time Ratio: Engine / {prim}  (log scale; >1 = {prim} faster)", fontsize=9.2)
+    ax1.set_title(f"Speedup of `-e {prim}` Over Every Other Engine", fontsize=11, fontweight="bold")
     ax1.grid(True, which="both", linestyle=":", alpha=0.45)
     ax1.legend(loc="best", fontsize=8.2, frameon=True)
     ax1.spines["top"].set_visible(False)
@@ -611,11 +643,11 @@ def plot_auto_ratio_and_heatmap(df: pd.DataFrame, out_path: Path) -> None:
             txt_col = "white" if (np.isfinite(val) and val > vmax * 0.55) else "#111111"
             is_best = ann[ri][ci].startswith("#1\n")
             ax2.text(ci, ri, ann[ri][ci], ha="center", va="center", fontsize=8.5,
-                     fontweight="bold" if (is_best or EXACT_ENGINES[ci] == "auto") else "normal",
+                     fontweight="bold" if (is_best or EXACT_ENGINES[ci] == prim) else "normal",
                      color=txt_col)
-    # Highlight the auto column cleanly
-    auto_ci = EXACT_ENGINES.index("auto")
-    ax2.add_patch(plt.Rectangle((auto_ci - 0.5, -0.5), 1.0, len(regimes),
+    # Highlight the primary engine column cleanly
+    prim_ci = EXACT_ENGINES.index(prim)
+    ax2.add_patch(plt.Rectangle((prim_ci - 0.5, -0.5), 1.0, len(regimes),
                                 fill=False, edgecolor="#1b7f2a", linewidth=2.4, zorder=6))
     ax2.set_xticks(np.arange(len(EXACT_ENGINES)))
     ax2.set_xticklabels(EXACT_ENGINES, fontsize=9.2, fontweight="bold")
@@ -637,8 +669,9 @@ def plot_phase_breakdown(df: pd.DataFrame, out_path: Path) -> None:
         return
     ncols = 3
     nrows = int(np.ceil(len(regimes) / ncols))
+    prim = primary_engine(df)
     fig, axes = plt.subplots(nrows, ncols, figsize=(15.5, 4.6 * nrows), squeeze=False)
-    fig.suptitle("Exact-Engine Phase Breakdown Across Regimes 1 to 5b (How `-e auto` Adapts)",
+    fig.suptitle(f"Exact-Engine Phase Breakdown Across Regimes 1 to 5b (How `-e {prim}` & `-e routed` Adapt)",
                  fontsize=13.5, fontweight="bold", y=0.985)
 
     phases = [
@@ -664,10 +697,10 @@ def plot_phase_breakdown(df: pd.DataFrame, out_path: Path) -> None:
             ax.bar(x, vals, bottom=bottoms, color=pcol, label=plabel, width=0.62, edgecolor="white", linewidth=0.5)
             bottoms += vals
 
-        # Annotate auto mode at top of subplot
-        auto_modes = sorted(set(sub[sub["engine"] == "auto"]["auto_mode"].dropna().tolist()))
-        mode_note = " | ".join(auto_modes)[:56] if auto_modes else ""
-        ax.set_title(f"{title}\nauto: {mode_note}", fontsize=9.6, fontweight="bold", pad=6)
+        # Annotate primary engine mode at top of subplot
+        prim_modes = sorted(set(sub[sub["engine"] == prim]["auto_mode"].dropna().tolist()))
+        mode_note = " | ".join(prim_modes)[:56] if prim_modes else ""
+        ax.set_title(f"{title}\n{prim}: {mode_note}", fontsize=9.6, fontweight="bold", pad=6)
         ax.set_xticks(x)
         ax.set_xticklabels(EXACT_ENGINES, fontsize=8.8)
         ax.set_ylabel("Mean Phase Time (s)", fontsize=8.8)
@@ -694,6 +727,7 @@ def write_markdown_report(
     n_mismatches: int,
     out_path: Path,
 ) -> None:
+    prim = primary_engine(df)
     lines: List[str] = []
     lines.append("# GRANDMA Regime-by-Regime Engine Benchmark Report (Regimes 1 to 5b)")
     lines.append("")
@@ -703,26 +737,27 @@ def write_markdown_report(
                  f"**{n_mismatches} mismatches** (`{'PASS' if n_mismatches == 0 else 'FAIL'}`)")
     if not reg_win.empty:
         n_pass = int((reg_win["verdict"].str.startswith("PASS")).sum())
-        lines.append(f"- **`-e auto` optimality across regimes:** **{n_pass}/{len(reg_win)}** regimes #1 or within 8% of best fixed exact engine")
+        lines.append(f"- **`-e {prim}` optimality across regimes:** **{n_pass}/{len(reg_win)}** regimes #1 or within 8% of best other exact engine")
     lines.append("")
 
     lines.append("## 1. Executive Summary by Regime (1 to 5b)")
     lines.append("")
-    lines.append("| Regime | Datasets | Best Exact Engine | Best Mean (s) | `-e auto` Mean (s) | `auto` Rank | `auto / Best Other` | Observed `auto` Routing | Verdict |")
+    lines.append(f"| Regime | Datasets | Best Exact Engine | Best Mean (s) | `-e {prim}` Mean (s) | `{prim}` Rank | `{prim} / Best Other` | Observed `{prim}` Mode | Verdict |")
     lines.append("|---|---:|---|---:|---:|---:|---:|---|---|")
     for _, r in reg_win.iterrows():
-        ratio_s = f"{r['auto_over_best_other']:.2f}x" if pd.notna(r["auto_over_best_other"]) else "N/A"
+        ratio_s = f"{r['primary_over_best_other']:.2f}x" if pd.notna(r["primary_over_best_other"]) else "N/A"
+        rank_s = f"#{int(r['primary_rank'])}" if pd.notna(r["primary_rank"]) else "N/A"
         lines.append(
             f"| **{r['title']}** | {int(r['n_datasets'])} | `{r['best_exact_engine']}` | "
-            f"{r['best_exact_mean_s']:.2f} | {r['auto_mean_s']:.2f} | #{int(r['auto_rank'])} | "
-            f"{ratio_s} | {r['auto_modes']} | {r['verdict']} |"
+            f"{r['best_exact_mean_s']:.2f} | {r['primary_mean_s']:.2f} | {rank_s} | "
+            f"{ratio_s} | {r['primary_modes']} | {r['verdict']} |"
         )
     lines.append("")
 
     lines.append("## 2. Per-Dataset Wall Time Matrix (seconds)")
     lines.append("")
-    hdr = "| Regime | Dataset | " + " | ".join(f"`{e}`" for e in ENGINE_ORDER) + " | `auto` Routing |"
-    sep = "|---|---|" + "|".join("---:" for _ in ENGINE_ORDER) + "|---|"
+    hdr = "| Regime | Dataset | " + " | ".join(f"`{e}`" for e in ENGINE_ORDER) + f" | `{prim}` Mode | `routed` Routing |"
+    sep = "|---|---|" + "|".join("---:" for _ in ENGINE_ORDER) + "|---|---|"
     lines.append(hdr)
     lines.append(sep)
     for (reg, ds), sub in df.groupby(["regime", "dataset"], sort=False):
@@ -735,15 +770,16 @@ def write_markdown_report(
                 cells.append(f"**{by_e[e]['status'].upper()}**")
             else:
                 cells.append(f"{by_e[e]['wall_s']:.2f}")
-        amode = by_e["auto"]["auto_mode"] if "auto" in by_e else ""
-        lines.append(f"| `{reg}` | `{sub['base_dataset'].iloc[0]}` | " + " | ".join(cells) + f" | {amode} |")
+        pmode = by_e[prim]["auto_mode"] if prim in by_e else ""
+        rmode = by_e["routed"]["auto_mode"] if "routed" in by_e else ""
+        lines.append(f"| `{reg}` | `{sub['base_dataset'].iloc[0]}` | " + " | ".join(cells) + f" | {pmode} | {rmode} |")
     lines.append("")
 
     lines.append("## 3. Exact-Engine Score Parity Verification")
     lines.append("")
     lines.append("> Note: Engines are grouped by `n_gts_kept`. In Regime 2 (natural default cap), `pw`/`sw-pw`/`sw-dp` "
-                 "apply `DEFAULT_CAP = 15` while `dp`/`auto` are uncapped, so parity is verified independently within "
-                 "each kept-GT group (in particular, `dp == auto` must always agree to 0.0 across all MTs).")
+                 "apply `DEFAULT_CAP = 15` while `dp`/`routed`/`mswdp` are uncapped, so parity is verified independently within "
+                 "each kept-GT group (in particular, `dp == routed == mswdp` must always agree to 0.0 across all MTs).")
     lines.append("")
     lines.append("| Regime | Dataset | Kept GTs | Exact Engines Checked | MTs Checked | Max Abs Diff | Status |")
     lines.append("|---|---|---:|---|---:|---:|---|")
@@ -757,8 +793,8 @@ def write_markdown_report(
     lines.append("## 4. Generated Plots")
     lines.append("")
     lines.append("- `plots/regime_runtime_comparison.png` — 2x3 faceted wall-time comparison across Regimes 1 to 5b.")
-    lines.append("- `plots/regime_auto_ratio_and_rank_heatmap.png` — `Engine / Auto` speedup ratio and exact-engine rank heatmap.")
-    lines.append("- `plots/regime_phase_breakdown.png` — Stacked phase breakdown showing how `-e auto` adapts per regime.")
+    lines.append(f"- `plots/regime_ratio_and_rank_heatmap.png` — `Engine / {prim}` speedup ratio and exact-engine rank heatmap.")
+    lines.append(f"- `plots/regime_phase_breakdown.png` — Stacked phase breakdown showing how `-e {prim}` and `-e routed` adapt per regime.")
     lines.append("")
 
     out_path.write_text("\n".join(lines), encoding="utf-8")
@@ -793,16 +829,18 @@ def main() -> int:
 
     write_markdown_report(df, parity_df, ds_win, reg_win, n_mismatches, out_dir / "regime_verification.md")
     plot_runtime_comparison(df, plots_dir / "regime_runtime_comparison.png")
-    plot_auto_ratio_and_heatmap(df, plots_dir / "regime_auto_ratio_and_rank_heatmap.png")
+    plot_ratio_and_heatmap(df, plots_dir / "regime_ratio_and_rank_heatmap.png")
     plot_phase_breakdown(df, plots_dir / "regime_phase_breakdown.png")
 
+    prim = primary_engine(df)
     print(f"[regime_engine_benchmark] Parsed {len(df)} runs across {df['regime'].nunique()} regimes.")
     print(f"[regime_engine_benchmark] Parity checks: {len(parity_df)} groups, {n_mismatches} mismatches.")
     if not reg_win.empty:
         for _, r in reg_win.iterrows():
-            ratio = f"{r['auto_over_best_other']:.2f}x" if pd.notna(r["auto_over_best_other"]) else "N/A"
+            ratio = f"{r['primary_over_best_other']:.2f}x" if pd.notna(r["primary_over_best_other"]) else "N/A"
+            rk = f"#{int(r['primary_rank'])}" if pd.notna(r["primary_rank"]) else "N/A"
             print(f"  - {r['title']:22s} | best={r['best_exact_engine']:6s} ({r['best_exact_mean_s']:.2f}s) | "
-                  f"auto={r['auto_mean_s']:.2f}s (#{int(r['auto_rank'])}, {ratio} vs best other) | {r['auto_modes']}")
+                  f"{prim}={r['primary_mean_s']:.2f}s ({rk}, {ratio} vs best other) | {r['primary_modes']}")
     print(f"[regime_engine_benchmark] Report written to {out_dir / 'regime_verification.md'}")
 
     if args.strict and n_mismatches > 0:

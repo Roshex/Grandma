@@ -8,7 +8,7 @@ Checks grandma.rescore (exact scores of glued / compound MUL-trees, proofs Thm. 
   4. that scoring the glued names directly (each copy its own species) is only an upper
      bound - the reason the copies are star-tagged;
   5. that solving the gene trees by the DP, all of them (engines with DP scores) or those
-     above 2^AUTO_ENUM_WORK assignments (engine auto), gives the same scores, with no
+     above 2^AUTO_ENUM_WORK assignments (engine routed), gives the same scores, with no
      workload ceiling.
 
 Usage: python tests/test_rescore.py [seed] [cases]      (also run by pytest, with fewer cases)
@@ -137,7 +137,7 @@ def main(seed=None, cases=None):
             stats["exact_eq" if got == want else "exact_bad"] += 1
             if got != want:
                 print("    MISMATCH", mul.write(format=9), [g.write(format=9) for g in genes], got, want)
-            # 5. by the DP: every gene tree, and engine auto's split; a ceiling of 2^0 binds the
+            # 5. by the DP: every gene tree, and engine routed's split; a ceiling of 2^0 binds the
             # enumeration only, so the DP must still score every case
             for dp_work in (-1.0, AUTO_ENUM_WORK):
                 registry = NameRegistry()
@@ -154,7 +154,7 @@ def main(seed=None, cases=None):
     print("   ", stats)
     check(stats["exact_bad"] == 0, "exact_score equals the brute-force optimum in every case")
     check(stats["glued_names_below"] == 0, "glued names never go below the optimum (upper bound)")
-    check(stats["dp_bad"] == 0, "exact_score by the DP (all gene trees, and auto's split) equals the optimum, "
+    check(stats["dp_bad"] == 0, "exact_score by the DP (all gene trees, and routed's split) equals the optimum, "
                                 "with no workload ceiling")
     print("rescore checks passed")
 

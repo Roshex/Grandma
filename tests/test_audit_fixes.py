@@ -20,7 +20,7 @@ if str(REPO) not in sys.path:
 if str(REPO / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO / "scripts"))
 
-from grandma.config import ENGINES, GlobalContext, MAP_OVERHEAD_DP, MAP_OVERHEAD_ENUM, SWEEP_TO_PW_FAST_THRESHOLD, TaskConfig
+from grandma.config import DEFAULT_ENGINE, ENGINES, GlobalContext, MAP_OVERHEAD_DP, MAP_OVERHEAD_ENUM, SWEEP_TO_PW_FAST_THRESHOLD, TaskConfig
 from grandma.core import MAXIMAL_RULE
 from grandma.flow import BeamTracker, FlowManager
 from grandma.generator import DatasetGenerator
@@ -330,12 +330,14 @@ def test_use_dp_bit_unifies_scores_and_canonical_maps(tmp_path):
     """Bit 4 (+16, use_dp) must govern BOTH scoring and winner mapping symmetrically,
     replacing the separate dp_maps flag, while -e grampa uses optim=3 (no bit 16)."""
     assert not hasattr(TaskConfig, "dp_maps")
+    assert DEFAULT_ENGINE == "mswdp"
     assert ENGINES["grampa"] == (1 | 2, True, False)
     assert ENGINES["pw"] == (1 | 2 | 8, True, False)
     assert ENGINES["sw-pw"] == (1 | 2 | 4 | 8, True, False)
     assert ENGINES["dp"] == (1 | 2 | 8 | 16, False, False)
     assert ENGINES["sw-dp"] == (1 | 2 | 4 | 8 | 16, True, False)
-    assert ENGINES["auto"] == (1 | 2 | 4 | 8 | 16, False, True)
+    assert ENGINES["routed"] == (1 | 2 | 4 | 8 | 16, False, True)
+    assert ENGINES["mswdp"] == (1 | 4 | 8 | 16, False, False)
 
     # Verify symmetric retmap=True dispatch on a tree with tied optimal maps:
     # use_dp=False enumerates all tied maps (n_maps is None); use_dp=True returns
@@ -1144,7 +1146,7 @@ def test_route_by_sweep_work_two_phase_exact_parity():
         sm.make_flat(reg)
         gts[g] = sm
 
-    tcf = TaskConfig(st=st, gts=gts, optim=31, engine="auto", auto_route=True, group_cap=NO_CAP)
+    tcf = TaskConfig(st=st, gts=gts, optim=31, engine="routed", auto_route=True, group_cap=NO_CAP)
     log = GranLogger.dummy()
     mm = MulTreeManager(tcf, st, log)
     mt_space = mm.index("model", False, False, sweep_mode=True)[0]

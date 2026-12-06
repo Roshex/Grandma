@@ -90,7 +90,7 @@ pw     = "-e pw"
 sw-pw  = "-e sw-pw"
 dp     = "-e dp"
 sw-dp  = "-e sw-dp"
-auto   = "-e auto"
+routed = "-e routed"
 mswdp  = "-e mswdp"
 
 # Automatically run the regime verification & plotting script once all jobs finish

@@ -30,10 +30,10 @@ COST
 ----
 One MUL-tree reconciliation per universe. A universe can duplicate many species, so the
 number of allele assignments per gene tree is measured first (gene_workloads). The run's
-engine decides how each gene tree is solved (dp_work_for): engine 'auto' enumerates those
+engine decides how each gene tree is solved (dp_work_for): engine 'routed' enumerates those
 with at most 2^AUTO_ENUM_WORK assignments and solves the rest by dynamic programming,
-which is polynomial (proofs, Prop. 3.3); any other engine with DP scores solves all of them
-by the DP; without DP scores every gene tree is enumerated. Only enumerated gene trees are
+which is polynomial (proofs, Prop. 3.3); any other engine with DP scores (including default
+'mswdp' and 'dp') solves all of them by the DP; without DP scores every gene tree is enumerated. Only enumerated gene trees are
 held to the ceiling: a universe above it is reported as skipped rather than scored (never
 treated as zero-improvement). The score is the same whichever way a gene tree is solved.
 """
@@ -57,8 +57,9 @@ MAX_LOG2_ASSIGNMENTS = 20.0
 
 def dp_work_for(tcf) -> Optional[float]:
     """The run's engine, for exact scores: gene trees with more than 2^dp_work allele
-    assignments are solved by the DP. AUTO_ENUM_WORK under engine 'auto', every gene tree
-    (-1) under any other engine with DP scores (--optim bit 16), none (None) without them."""
+    assignments are solved by the DP. AUTO_ENUM_WORK under engine 'routed', every gene tree
+    (-1) under any other engine with DP scores (including 'mswdp', 'dp', --optim bit 16),
+    none (None) without them."""
     if getattr(tcf, 'auto_route', False):
         return AUTO_ENUM_WORK
     return -1.0 if tcf.use_dp else None

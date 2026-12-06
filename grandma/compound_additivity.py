@@ -78,7 +78,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from .config import TaskConfig
+from .config import TaskConfig, ENGINES, DEFAULT_ENGINE, NO_CAP
 from .logger import GranLogger
 from .models import SmrtTree, NameRegistry
 from .ops import TreeLoader, GeneTreeManager, MulTreeManager
@@ -300,21 +300,41 @@ class CompoundAdditivityExperiment:
 
     # ------------------------------------------------- phase 1: single scan
     def scan(self, top_k: int) -> List[Candidate]:
-        """The ordinary single-event inference, kept as-is: build, cull, reconcile."""
+        """Single-event scan: uses MultiTargetSweepDP (mswdp, delayed MT construction) when
+        selected, or falls back to build/cull/reconcile for explicit --optim pairwise scans."""
         self.logger.log("Phase 1: single-event scan.", 'i')
-        mul_trees, _h1, _h2, _pl = self.mul_mgr.index('ignore', False, False)
-        if not mul_trees:
-            return []
-        self.mul_trees = mul_trees
+        if self.tcf.engine == 'mswdp':
+            mt_space, _h1, _h2, _pl = self.mul_mgr.index('ignore', False, False, sweep_mode=True)
+            if not mt_space or not mt_space[0]:
+                return []
+            meta = mt_space[0]
+            res = self.reconciler.run_mswdp(
+                mt_space, self.st, self.gene_trees, self.registry, self.gene_mgr, self.mul_mgr,
+            )
+            if res is None:
+                return []
+            score_by_idx = dict(res.sorted_scores)
+            ranked = sorted((i for i in score_by_idx if i != 0), key=lambda i: score_by_idx[i])
+            keep = ranked[:top_k]
+            mul_trees = dict(res.mul_trees)
+            missing = [i for i in keep if i not in mul_trees]
+            if missing:
+                self.mul_mgr.build(meta, mul_trees=mul_trees, keep=missing, label='top-k ')
+            self.mul_trees = mul_trees
+        else:
+            mul_trees, _h1, _h2, _pl = self.mul_mgr.index('ignore', False, False)
+            if not mul_trees:
+                return []
+            self.mul_trees = mul_trees
 
-        if not self.gene_mgr.cull(mul_trees, self.gene_trees, self.registry):
-            return []
-        self.reconciler.rep_of = self.gene_mgr.rep_of
-        scores, _ = self.reconciler.recon_all(mul_trees, self.gene_trees, self.registry,
-                                              retmap=False)
-        score_by_idx = dict(scores)
-        ranked = sorted((i for i in score_by_idx if i != 0), key=lambda i: score_by_idx[i])
-        keep = ranked[:top_k]
+            if not self.gene_mgr.cull(mul_trees, self.gene_trees, self.registry):
+                return []
+            self.reconciler.rep_of = self.gene_mgr.rep_of
+            scores, _ = self.reconciler.recon_all(mul_trees, self.gene_trees, self.registry,
+                                                  retmap=False)
+            score_by_idx = dict(scores)
+            ranked = sorted((i for i in score_by_idx if i != 0), key=lambda i: score_by_idx[i])
+            keep = ranked[:top_k]
 
         # From here on, every compared score is exact (see SCORES in the module docstring).
         base = self._exact(self.st)
@@ -530,9 +550,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="also compute each event's marginal gain (adds one "
                          "reconciliation per event per set)")
     ap.add_argument('--procs', type=int, default=1)
-    ap.add_argument('--optim', type=int, default=27,
-                    help="--optim of the phase-1 scan and of the exact scores (default 27: dedup, Gray code, "
-                         "exact states, DP scores; 11 enumerates instead - same scores)")
+    ap.add_argument('--engine', type=str, default=DEFAULT_ENGINE, choices=list(ENGINES),
+                    help="engine for the phase-1 scan and exact scores (default mswdp)")
+    ap.add_argument('--optim', type=int, default=None,
+                    help="developer --optim override for the phase-1 scan (replaces --engine)")
     ap.add_argument('--json', help="also write the results as JSON here")
     args = ap.parse_args(argv)
 
@@ -541,8 +562,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # "one event" means one graft - multi-target MTs are a different question.
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    if args.optim is not None:
+        optim, engine, auto_route, group_cap = args.optim, 'custom', False, 15
+    else:
+        engine = args.engine
+        optim, use_cap, auto_route = ENGINES[engine]
+        group_cap = 15 if use_cap else NO_CAP
     tcf = TaskConfig(st=args.st, gts=args.gts, output_dir=out, n_best=args.top_k,
-                     optim=args.optim)
+                     optim=optim, engine=engine, auto_route=auto_route, group_cap=group_cap)
     logger = GranLogger(out / "compound_additivity.log", verbosity=3)
     exp = CompoundAdditivityExperiment(tcf, logger, n_procs=args.procs)
     results = exp.run(args.top_k, args.max_combos, args.max_events,

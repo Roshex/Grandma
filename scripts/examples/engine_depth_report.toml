@@ -1,5 +1,5 @@
 # Iterative depth (-m full) engine benchmark:
-# Measures how all 6 `-e` engines (grampa, pw, sw-pw, dp, sw-dp, auto) scale across
+# Measures how all 6 `-e` engines (grampa, pw, sw-pw, dp, sw-dp, routed, mswdp) scale across
 # search depths d = 0, 1, 2, ... as nested multi-copy MUL-trees (c >= 3 copies,
 # base > 2 exact unit states, pinning disabled by Thm. 2.7) accumulate under --nesting model.
 #
@@ -12,7 +12,7 @@ name = "depth_engine_benchmark"
 runs_dir = "E:/Repos/Grandma/runs"
 procs = 10
 # Note: no explicit -c flag so each engine uses its natural cap (15 for grampa/pw/sw-pw/sw-dp;
-# uncapped for dp/auto). Default --nesting model creates multi-target MTs (c >= 3) at depth >= 1.
+# uncapped for dp/routed/mswdp). Default --nesting model creates multi-target MTs (c >= 3) at depth >= 1.
 common = "--debug --bench -v 3 -m full -i 5 --sample 0"
 
 # 4 dataset bins:
@@ -45,7 +45,7 @@ pw     = "-e pw"
 sw-pw  = "-e sw-pw"
 dp     = "-e dp"
 sw-dp  = "-e sw-dp"
-auto   = "-e auto"
+routed = "-e routed"
 mswdp  = "-e mswdp"
 
 # Automatically run the depth verification & plotting script once all jobs finish

@@ -592,13 +592,21 @@ class GranLogger:
             if mode not in ("count-mts", "build-mts", "repair"):
                 log_(space("Engine:", pad) + (tcf.engine if tcf.engine != 'custom' else f"custom (--optim {tcf.optim})"))
                 if tcf.auto_route:
-                    log_(space("Engine auto routing:", pad) + "Sweep or DP per gene tree; enumeration or DP per pair")
+                    log_(space("Engine routing policy:", pad) + "Sweep or DP per gene tree; enumeration or DP per pair")
                 if mode != "check-nums":
-                    log_(space("Reconciliation method:", pad) + ("Sweep and DP" if (tcf.auto_route and tcf.use_sweep) else
-                                                                   "Sweep" if tcf.use_sweep else "Standard"))
+                    method_str = (
+                        "Multi-graft target-swept DP (TS-DP)" if tcf.engine == 'mswdp' else
+                        "Routed (Target Sweep + Pairwise DP)" if (tcf.auto_route and tcf.use_sweep) else
+                        "Target Sweep" if tcf.use_sweep else "Pairwise"
+                    )
+                    log_(space("Reconciliation method:", pad) + method_str)
                 log_(space("Unit rule:", pad) + unit_rule_dict[tcf.unit_rule])
                 log_(space("Exact grouping:", pad) + str("On" if tcf.use_exact else "Off"))
-                log_(space("Pairwise DP (scores & maps):", pad) + str("On" if tcf.use_dp else "Off"))
+                dp_str = (
+                    "On (TS-DP scores & DP canonical maps)" if tcf.engine == 'mswdp' else
+                    "On (Pairwise DP scores & canonical maps)" if tcf.use_dp else "Off"
+                )
+                log_(space("Dynamic programming:", pad) + dp_str)
                 if mode != "check-nums":
                     log_(space("Gray-code enumeration:", pad) + str("On" if tcf.use_gray else "Off"))
                     log_(space("Gene tree deduplication:", pad) + str("On" if tcf.dedup_gts else "Off"))
