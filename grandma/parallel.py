@@ -248,14 +248,15 @@ class WorkPool:
             # which runs are parallel.
             min_parallel = (2 * self.n_procs) if not _USE_FORK else max(2, self.n_procs // 2) + 1
 
-        key = self.publish(state)
         bar = dict(total=total, desc=desc, unit=unit, disable=disable or desc is None,
                    ncols=177)
 
         if self.n_procs <= 1 or len(items) < min_parallel:
             for item in tqdm(items, **bar):
-                yield func(_resolve_state(key), item)
+                yield func(state, item)
             return
+
+        key = self.publish(state)
 
         tasks = [(key, item) for item in items]
         from functools import partial
@@ -296,7 +297,23 @@ class WorkPool:
         if self._pool is not None and self._pool_procs == self.n_procs:
             return self._pool
         self.close()
-        self._pool = mp_context().Pool(processes=self.n_procs)
+        # Prevent BLAS/OpenMP thread oversubscription across worker processes
+        # (e.g. TargetSweep's xw @ L_S matmul waking multi-threaded BLAS per worker).
+        # Saved/restored in the parent so external Python API callers keep their env.
+        _blas_vars = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+                      "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS")
+        _saved = {k: os.environ.get(k) for k in _blas_vars}
+        for k in _blas_vars:
+            if not os.environ.get(k):
+                os.environ[k] = "1"
+        try:
+            self._pool = mp_context().Pool(processes=self.n_procs)
+        finally:
+            for k, v in _saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
         self._pool_token = token
         self._pool_procs = self.n_procs
         if self.logger is not None:

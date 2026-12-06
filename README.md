@@ -84,7 +84,7 @@ grandma -s data/example/notw/species_tree.tre -g data/example/notw/gene_trees.tr
 | `-w DUP LOSS` | Duplication and loss weights (default `1 1`) |
 | `-q {equal,harmonic}` | Gene-tree weighting by topology/support harmonic mean (default `equal`) |
 | `-e ENGINE` | How MUL-trees are scored (default `auto`, see below) |
-| `-c N` | Gene-tree group cap (default 15 for the `grampa`, `pw` and `sweep` engines; none for `auto` and `dp`) |
+| `-c N` | Gene-tree group cap (default 15 for the `grampa`, `pw`, `sw-pw` and `sw-dp` engines; none for `auto` and `dp`) |
 | `-x FILE` | Ploidy constraints: one `species n` per line, n diploid subgenomes at most (`A 1`: A is at most diploid); the same text can be given directly, e.g. `-x 'A 1'` |
 | `-h1`, `-h2` | Restrict the parental lineages searched |
 | `--nesting {model,rectify,strict_rectify,ignore}` | Nested events in serial and mixed modes (default `model`) |
@@ -104,11 +104,12 @@ grandma -s data/example/notw/species_tree.tre -g data/example/notw/gene_trees.tr
 |---|---|---|---|
 | `auto` (default) | Exact. Each piece of work goes to the faster exact algorithm: per gene tree the target sweep or dynamic programming, per gene tree and MUL-tree enumeration or dynamic programming; when most MUL-trees are to be mapped, one pass that scores and maps | None | Canonical optimal map and the number of ties |
 | `dp` | Exact, pairwise dynamic programming (polynomial in the gene-tree size) | None | As `auto` |
-| `sweep` | Exact, target sweep (one pass scores every target of a donor clade) | 15 | Every tied map |
+| `sw-dp` | Exact, target sweep for single-target candidates plus dynamic programming for multi-target (`c >= 3`) candidates and canonical maps | 15 | As `auto` |
+| `sw-pw` | Exact, target sweep for single-target candidates plus pairwise Gray-code enumeration for multi-target candidates and all-tied maps | 15 | Every tied map |
 | `pw` | Exact, pairwise enumeration | 15 | Every tied map |
 | `grampa` | GRAMPA equivalent (constant unit states, ca. 4% overscore bias against autopolyploid) | 15 | Every tied map |
 
-All engines but `grampa` give the same scores on the gene trees they keep, and `auto` and `dp` the same outputs. De-duplication of identical gene trees and Gray-code enumeration are always on where they apply. `--optim BITS` (developer) replaces `-e` with an explicit combination of the algorithms: 1 de-duplication, 2 Gray code, 4 target sweep, 8 exact unit states, 16 dynamic programming for pairwise scores and canonical maps (the cap applies; without bit 16 every tied map is listed, with bit 16 the canonical map and tie count are reported).
+All engines but `grampa` give the same scores on the gene trees they keep, and `auto`, `dp` and `sw-dp` report the same canonical map + tie-count format. De-duplication of identical gene trees and Gray-code enumeration are always on where they apply. `--optim BITS` (developer) replaces `-e` with an explicit combination of the algorithms: 1 de-duplication, 2 Gray code, 4 target sweep, 8 exact unit states, 16 dynamic programming for pairwise scores and canonical maps (the cap applies; without bit 16 every tied map is listed, with bit 16 the canonical map and tie count are reported).
 
 **Outputs** (in `-o`)
 
@@ -175,6 +176,7 @@ python scripts/runner.py run --name quick --data "data/example/*" --config seria
 ```
 
 * Each job writes to `runs/<name>/<dataset>/<config>/` (GRANDMA's outputs, plus `runner.json` and `runner.out`); the report prints per-configuration summaries and per-dataset tables, and writes every row to `results/<name>.csv`.
+* Pass `--report-script PATH` and `--report-args "..."` (or configure `[report]` `script` / `args` in the TOML) to run a custom benchmark report/plotting script automatically once the run finishes (placeholders: `{runs}`, `{toml}`, `{name}`, `{results}`, `{manifest}`; skipped with `--no-report`).
 * Finished jobs are skipped on the next run unless their configuration changed (or with `--force`); failed or unfinished ones run again from scratch. `--only PATTERN` selects jobs, `--dry-run` prints the commands, `--timeout` limits each job.
 * A `[grid]` table crosses configurations with every combination of option values, and `[tools]` compares commands, e.g. another checkout of GRANDMA. See the comments in `demo.toml`.
 * Datasets can have other file names, and arguments can point at files beside them (`{dataset}`, `{basename}`); an `out` template writes the results into another layout, e.g. a benchmark's own tree. See [scripts/examples/slurm.toml](https://github.com/Roshex/Grandma/blob/HEAD/scripts/examples/slurm.toml).
@@ -195,7 +197,7 @@ The resources can also live in the file's `[slurm]` table (`partition`, `account
 ```
 grandma/           the package (command line: grandma.main:main)
 data/example/      five small simulated datasets (data/example/generate.json)
-scripts/           runner.py (experiments, SLURM), benchmark_report.py (parity checks, tables & scaling plots), exe_compare.py (diff two output folders), legacy scaling scripts
+scripts/           runner.py (experiments, SLURM), benchmark_report.py (parity checks, tables & scaling plots), depth_benchmark_report.py (-m full per-depth engine scaling & plots), regime_engine_benchmark.py (Regimes 1-5b engine scaling & routing verification plots), exe_compare.py (diff two output folders), examples/ (demo.toml, slurm.toml, depth_engine_benchmark.toml, regime_engine_benchmark.toml)
 tests/             pytest suite and the proof-check scripts (tests/README.md)
 runs/, results/    experiment outputs and tables (not tracked)
 ```

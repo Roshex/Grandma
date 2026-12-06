@@ -52,3 +52,114 @@ def test_report_on_a_generator_batch(tmp_path):
     assert "Status: ok 1." in out, out
     row = next(csv.DictReader(open(tmp_path / "g.csv")))
     assert row["config"] == "m_single" and float(row["time_s"]) == 1.5 and float(row["distance"]) == 0
+
+
+def test_dataset_group_prefix_and_args(tmp_path):
+    """[[datasets]] supports per-group `prefix` and `args` without unwanted cross-products."""
+    ds_path = (EXAMPLE / "notw").as_posix()
+    toml_path = tmp_path / "regime_demo.toml"
+    toml_path.write_text(
+        f'name = "regdemo"\n'
+        f'runs_dir = "{(tmp_path / "runs").as_posix()}"\n'
+        f'common = "-m single -v 0"\n\n'
+        f'[[datasets]]\n'
+        f'prefix = "r1__"\n'
+        f'args = "-n 1"\n'
+        f'paths = ["{ds_path}"]\n\n'
+        f'[[datasets]]\n'
+        f'prefix = "r5b__"\n'
+        f'args = "-n -4"\n'
+        f'paths = ["{ds_path}"]\n\n'
+        f'[configs]\n'
+        f'auto = "-e auto"\n'
+        f'pw = "-e pw"\n',
+        encoding="utf-8",
+    )
+    out = run([sys.executable, RUNNER, "run", str(toml_path), "--dry-run"]).stdout
+    assert "4 jobs (4 selected, 4 to run)" in out, out
+    man = json.loads((tmp_path / "runs" / "regdemo" / "manifest.json").read_text(encoding="utf-8"))
+    by_id = {j["id"]: j["args"] for j in man["jobs"]}
+    assert set(by_id) == {"r1__notw/auto", "r1__notw/pw", "r5b__notw/auto", "r5b__notw/pw"}
+    assert by_id["r1__notw/auto"][-2:] == ["-n", "1"]
+    assert by_id["r5b__notw/auto"][-2:] == ["-n", "-4"]
+    assert by_id["r5b__notw/pw"][-2:] == ["-n", "-4"]
+
+
+def test_post_run_report_script(tmp_path):
+    """[report] script/args in TOML (and CLI --report-script / --report-args) run right after jobs finish."""
+    import subprocess
+    ds_path = (EXAMPLE / "notw").as_posix()
+    out_marker = tmp_path / "captured.json"
+    fake_script = tmp_path / "fake_report.py"
+    fake_script.write_text(
+        "import argparse, json, sys\n"
+        "ap = argparse.ArgumentParser()\n"
+        "ap.add_argument('--runs', required=True)\n"
+        "ap.add_argument('--toml', default='')\n"
+        "ap.add_argument('--out', required=True)\n"
+        "ap.add_argument('--strict', action='store_true')\n"
+        "ap.add_argument('--fail', action='store_true')\n"
+        "a = ap.parse_args()\n"
+        f"open({str(out_marker)!r}, 'w').write(json.dumps(vars(a)))\n"
+        "sys.exit(2 if a.fail else 0)\n",
+        encoding="utf-8",
+    )
+    toml_path = tmp_path / "exp.toml"
+    toml_path.write_text(
+        f'name = "rep_test"\n'
+        f'runs_dir = "{(tmp_path / "runs").as_posix()}"\n'
+        f'common = "-m single -v 0"\n'
+        f'datasets = ["{ds_path}"]\n\n'
+        f'[configs]\n'
+        f'auto = "-e auto"\n\n'
+        f'[report]\n'
+        f'script = "{fake_script.as_posix()}"\n'
+        f'args = "--out {{runs}}/toml_out --strict"\n',
+        encoding="utf-8",
+    )
+
+    # 1. --dry-run shows the resolved post-run report command (auto-filling --runs & --toml)
+    dry = run([sys.executable, RUNNER, "run", str(toml_path), "--dry-run"]).stdout
+    assert "Report script:" in dry and "--runs" in dry and "--toml" in dry and "--strict" in dry, dry
+
+    # 2. Real run executes jobs AND launches TOML [report].script automatically
+    res = run([sys.executable, RUNNER, "run", str(toml_path), "--csv", str(tmp_path / "r.csv")]).stdout
+    assert "Running report script" in res, res
+    got = json.loads(out_marker.read_text(encoding="utf-8"))
+    assert got["runs"] == str((tmp_path / "runs" / "rep_test").resolve())
+    assert got["toml"] == str(toml_path.resolve())
+    assert got["out"].endswith("toml_out") and got["strict"] is True
+
+    # 3. Updating [report].args in the TOML is picked up by `runner.py report exp.toml`
+    out_marker.unlink()
+    toml_path.write_text(toml_path.read_text(encoding="utf-8").replace("toml_out", "toml_out_v2"), encoding="utf-8")
+    run([sys.executable, RUNNER, "report", str(toml_path), "--csv", str(tmp_path / "r_rep.csv")])
+    got_rep = json.loads(out_marker.read_text(encoding="utf-8"))
+    assert got_rep["out"].endswith("toml_out_v2") and got_rep["strict"] is True
+
+    # 4. CLI --report-script / --report-args (space-separated leading-dash string) overrides TOML
+    out_marker.unlink()
+    cli_out = (tmp_path / "cli_out").as_posix()
+    run([sys.executable, RUNNER, "run", str(toml_path),
+         "--report-script", str(fake_script),
+         "--report-args", f"--out {cli_out} --strict",
+         "--csv", str(tmp_path / "r2.csv")])
+    got2 = json.loads(out_marker.read_text(encoding="utf-8"))
+    assert got2["out"] == cli_out and got2["strict"] is True
+
+    # 5. --no-report skips the report script too
+    out_marker.unlink()
+    run([sys.executable, RUNNER, "run", str(toml_path), "--no-report"])
+    assert not out_marker.exists()
+
+    # 6. Non-zero exit code from the report script propagates cleanly
+    bad = subprocess.run(
+        [sys.executable, str(RUNNER), "report", str(tmp_path / "runs" / "rep_test"),
+         "--report-script", str(fake_script),
+         "--report-args", f"--out {cli_out} --fail",
+         "--csv", str(tmp_path / "r3.csv")],
+        capture_output=True, text=True,
+    )
+    assert bad.returncode != 0 and "exited with code 2" in bad.stderr, bad.stderr
+
+

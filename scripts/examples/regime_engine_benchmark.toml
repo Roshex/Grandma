@@ -1,0 +1,99 @@
+# Regime-by-Regime Engine Benchmark (Regimes 1 to 5b):
+# Evaluates all 6 `-e` engines (grampa, pw, sw-pw, dp, sw-dp, auto) across the 6 distinct
+# operational regimes that test GRANDMA v2.7.1's 2-step routing and high-map-demand logic,
+# using ONLY empirical datasets from `scale_regression_test.toml` with regime-specific flags
+# (`-c`, `-n`, etc.).
+#
+# Regimes tested:
+#   1  (r1__)  Easy / small (default cap, 0 filtered GTs, small MT space)
+#   2  (r2__)  Large GT volume + natural heavy tail (default cap: 15 vs uncapped dp/auto)
+#   3  (r3__)  Large species tree / huge MT space (40-60 taxa, 5,607-12,955 MTs)
+#   4  (r4__)  Heavy paralogy with raised cap (-c 18: all engines score the same heavy GTs)
+#   5a (r5a__) Moderate high map demand (-n 100: ~14-25% of MTs, below 0.7 threshold)
+#   5b (r5b__) Map ALL MTs (-n -4: 100% map demand, triggers 1-pass pairwise shortcut in auto)
+#
+# Usage (from repository root):
+#   python scripts/runner.py run scripts/examples/regime_engine_benchmark.toml
+#   python scripts/regime_engine_benchmark.py \
+#       --runs E:/Repos/Grandma/runs/regime_engine_benchmark \
+#       --toml scripts/examples/regime_engine_benchmark.toml \
+#       --out regime_engine_report --strict
+
+name = "regime_engine_benchmark"
+runs_dir = "E:/Repos/Grandma/runs"
+procs = 10
+timeout = "30m"
+common = "--debug --bench -v 3 -m single --sample 0"
+
+# Regime 1: Easy / small (default cap; 0 GTs over cap)
+[[datasets]]
+prefix = "r1__"
+args = ""
+paths = [
+    "E:/Repos/Grandma/runs/scale_test/ding_100_gts_12_lvs",
+    "E:/Repos/Grandma/runs/scale_test/wise_100_gts_15_lvs",
+]
+
+# Regime 2: Large GT volume + natural heavy tail (default cap: 15 for grampa/pw/sw-pw/sw-dp;
+# uncapped for dp/auto -> auto sweeps light GTs and routes only the heavy tail to DP)
+[[datasets]]
+prefix = "r2__"
+args = ""
+paths = [
+    "E:/Repos/Grandma/runs/scale_test/ding_1000_gts_12_lvs",
+    "E:/Repos/Grandma/runs/scale_test/ding_2000_gts_12_lvs",
+]
+
+# Regime 3: Large species tree / huge MUL-tree space (5,607 and 12,955 MTs; 0 filtered GTs)
+[[datasets]]
+prefix = "r3__"
+args = ""
+paths = [
+    "E:/Repos/Grandma/runs/scale_test/kall_250_gts_40_lvs",
+    "E:/Repos/Grandma/runs/scale_test/kall_250_gts_60_lvs",
+]
+
+# Regime 4: Heavy paralogy with raised cap (-c 18, safely below MAX_LG_COMB=24 so every engine
+# evaluates the exact same heavy-paralogy gene trees without aborting)
+[[datasets]]
+prefix = "r4__"
+args = "-c 18"
+paths = [
+    "E:/Repos/Grandma/runs/scale_test/mb_250_gts_10_lvs",
+    "E:/Repos/Grandma/runs/scale_test/mb_250_gts_15_lvs",
+    "E:/Repos/Grandma/runs/scale_test/ding_2000_gts_12_lvs",
+]
+
+# Regime 5a: Moderate high map demand (-n 100 -> ~24.8% of ding MTs, ~14.2% of wise MTs;
+# below SWEEP_TO_PW_FAST_THRESHOLD=0.7, so auto keeps sweep + maps top-100)
+[[datasets]]
+prefix = "r5a__"
+args = "-n 100"
+paths = [
+    "E:/Repos/Grandma/runs/scale_test/ding_250_gts_12_lvs",
+    "E:/Repos/Grandma/runs/scale_test/wise_250_gts_15_lvs",
+]
+
+# Regime 5b: Map ALL MTs (-n -4 -> 100% map demand, above SWEEP_TO_PW_FAST_THRESHOLD=0.7;
+# auto switches to 1-pass pairwise scoring+mapping instead of 2-pass sweep+map)
+[[datasets]]
+prefix = "r5b__"
+args = "-n -4"
+paths = [
+    "E:/Repos/Grandma/runs/scale_test/ding_250_gts_12_lvs",
+    "E:/Repos/Grandma/runs/scale_test/wise_250_gts_15_lvs",
+]
+
+[configs]
+grampa = "-e grampa"
+pw     = "-e pw"
+sw-pw  = "-e sw-pw"
+dp     = "-e dp"
+sw-dp  = "-e sw-dp"
+auto   = "-e auto"
+
+# Automatically run the regime verification & plotting script once all jobs finish
+# (override with `--report-script` / `--report-args`, or skip with `--no-report`).
+[report]
+script = "scripts/regime_engine_benchmark.py"
+args   = "--runs {runs} --toml {toml} --out {runs}/report --strict"

@@ -331,7 +331,10 @@ def test_use_dp_bit_unifies_scores_and_canonical_maps(tmp_path):
     replacing the separate dp_maps flag, while -e grampa uses optim=3 (no bit 16)."""
     assert not hasattr(TaskConfig, "dp_maps")
     assert ENGINES["grampa"] == (1 | 2, True, False)
+    assert ENGINES["pw"] == (1 | 2 | 8, True, False)
+    assert ENGINES["sw-pw"] == (1 | 2 | 4 | 8, True, False)
     assert ENGINES["dp"] == (1 | 2 | 8 | 16, False, False)
+    assert ENGINES["sw-dp"] == (1 | 2 | 4 | 8 | 16, True, False)
     assert ENGINES["auto"] == (1 | 2 | 4 | 8 | 16, False, True)
 
     # Verify symmetric retmap=True dispatch on a tree with tied optimal maps:
@@ -1063,6 +1066,237 @@ def test_post_run_assess_backbone_end_to_end(tmp_path):
     assert res_sp["backbone_assessment"]["report_file"].is_file()
 
 
+def test_lazy_multree_import_and_workpool_serial_fastpath(tmp_path):
+    """v2.7.1: Worker-side imports must not pull in multree/matplotlib/pyvis, and
+    WorkPool.map_unordered must skip spilling state pickles when running serially."""
+    import os
+    import subprocess
+    import sys
+    from grandma.parallel import WorkPool
+
+    # 1. Fresh subprocess check: importing worker modules never loads multree/pyvis/matplotlib
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    env = os.environ.copy()
+    env["PYTHONPATH"] = repo_root + os.pathsep + env.get("PYTHONPATH", "")
+    probe = (
+        "import sys, grandma.ops, grandma.reconcile, grandma.core; "
+        "bad = [m for m in ('multree', 'pyvis', 'matplotlib') if m in sys.modules]; "
+        "assert not bad, f'Unexpected heavy imports in worker path: {bad}'"
+    )
+    proc = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, f"Worker import hygiene failed:\n{proc.stderr}"
+
+    # 2. Serial WorkPool fast-path: zero spill pickle files created when n_procs=1 or len < min_parallel
+    spill_dir = tmp_path / "spill"
+    spill_dir.mkdir()
+    pool = WorkPool(n_procs=4, spill_dir=spill_dir, name="serialtest")
+    try:
+        out = list(pool.map_unordered(lambda st, x: st["k"] + x, [1, 2, 3],
+                                      state={"k": 10}, min_parallel=10))
+        assert out == [11, 12, 13]
+        assert list(spill_dir.glob("*.pickle")) == [], "Serial fast-path should not spill state pickles to disk"
+    finally:
+        pool.cleanup()
+
+
+def test_route_by_sweep_work_two_phase_exact_parity():
+    """v2.7.1: Two-phase short-circuit in route_by_sweep_work (Phase 1 unpinned UB,
+    Phase 2 exact pin_states on candidates only) produces identical heavy_sigs to full pinning."""
+    import random
+    from ete3 import Tree
+    from grandma.config import TaskConfig, NO_CAP, AUTO_COST
+    from grandma.core import compute_units, sweep_engine
+    from grandma.logger import GranLogger
+    from grandma.models import SmrtTree, NameRegistry
+    from grandma.ops import GeneTreeManager, MulTreeManager
+
+    rng = random.Random(19)
+    st_ete = Tree()
+    st_ete.populate(12, names_library=[f"S{i}" for i in range(12)])
+    st_ete.resolve_polytomy(recursive=True)
+    reg = NameRegistry()
+    st = SmrtTree(newick=st_ete.write(format=9))
+    st.make_lca(reg)
+    st_flat = st.flat_tree
+
+    # Mix of genuinely heavy (14-16 dispersed copies of clade species, triggering DP routing)
+    # and light (0-2 copies) gene trees
+    target_clade_sp = sorted(l.name for l in st_ete.get_children()[0].iter_leaves())[:3]
+    gts = {}
+    for g in range(30):
+        t = st_ete.copy()
+        for l in t.iter_leaves():
+            l.name = f"g{g}_{l.name}"
+        extra = rng.randint(14, 16) if g < 8 else rng.randint(0, 2)
+        for k in range(extra):
+            cur = list(t.iter_leaves())
+            sp = target_clade_sp[k % len(target_clade_sp)] if g < 8 else rng.choice(cur).name.split("_", 1)[1]
+            tgt = rng.choice(cur)
+            if tgt.up is None:
+                continue
+            p = tgt.up
+            ni = Tree()
+            ni.add_child(tgt.detach())
+            ni.add_child(Tree(name=f"g{g}x{k}_{sp}"))
+            p.add_child(ni)
+        t.resolve_polytomy(recursive=True)
+        sm = SmrtTree(newick=t.write(format=9))
+        sm.make_flat(reg)
+        gts[g] = sm
+
+    tcf = TaskConfig(st=st, gts=gts, optim=31, engine="auto", auto_route=True, group_cap=NO_CAP)
+    log = GranLogger.dummy()
+    mm = MulTreeManager(tcf, st, log)
+    mt_space = mm.index("model", False, False, sweep_mode=True)[0]
+    meta, single, _ = mt_space
+
+    name_to_id = {reg.get_name(st_flat.node_to_name_id[i]): i for i in range(st_flat.num_nodes)}
+    clade_ids, h_id, valid_t = {}, {}, {}
+    for c_idx in single:
+        h1_node, h2_nodes = meta[c_idx]
+        h1_name = h1_node if isinstance(h1_node, str) else h1_node.name
+        if h1_name not in clade_ids:
+            clade_ids[h1_name] = {reg.get_id(l.pure) for l in st.get_node(h1_name).iter_leaves()}
+            h_id[h1_name] = name_to_id[h1_name]
+            valid_t[h1_name] = []
+        t_node = h2_nodes[0]
+        t_name = t_node if isinstance(t_node, str) else t_node.name
+        valid_t[h1_name].append(name_to_id[t_name])
+
+    gm = GeneTreeManager(tcf, log, num_processes=1)
+    heavy_2phase = gm.route_by_sweep_work(gts, st_flat, clade_ids, h_id, valid_t, reg, n_mts=len(single))
+
+    # Reference oracle: full unconditional pin_states_ over every (donor, GT)
+    sw = sweep_engine(st_flat, *tcf.weights)
+    k = AUTO_COST
+    sw_ms = {g: 0.0 for g in gts}
+    dp_ms = {g: 0.0 for g in gts}
+    for h1_name, h in h_id.items():
+        sp_ids, targets = clade_ids[h1_name], valid_t[h1_name]
+        for g, gt in gts.items():
+            units = compute_units(gt.flat_tree, sp_ids, rule=tcf.unit_rule)
+            ns = [3 if (tcf.use_exact and len(u) > 1) else 2 for u in units]
+            w = 1
+            for x in ns:
+                w *= x
+            if units and targets:
+                st_map, _ = sw.pin_states(gt.flat_tree, h, units, st_flat, targets)
+                per_pat = 0
+                for pat in set(st_map.values()):
+                    r = 1
+                    for i, x in enumerate(pat):
+                        if x is None:
+                            r *= ns[i]
+                    per_pat += r
+                w = min(w, per_pat)
+            sw_ms[g] += k["SWEEP_PAIR"] + k["SWEEP_COMB"] * (w if units else 0)
+            dp_ms[g] += len(targets) * (k["DP_MT"] + k["DP_UNIT"] * len(units) + k["COLLAPSE_MT"])
+    heavy_cand = [g for g in gts if dp_ms[g] < sw_ms[g]]
+    if sum(sw_ms[g] - dp_ms[g] for g in heavy_cand) <= k["BUILD_MT"] * len(single):
+        heavy_cand = []
+    assert heavy_2phase == set(heavy_cand), f"2-phase routing mismatch: {heavy_2phase} != {set(heavy_cand)}"
+    assert len(heavy_2phase) > 0, "Stress fixture should trigger at least one heavy GT"
+
+
+def test_reconcile_dp_fastpath_exact_score_and_map_parity():
+    """v2.7.1: Optimized reconcile_dp (_dp_score + 0-unit + 1-leaf-unit fast paths) and
+    reconcile_dp_map match Gray-code enumeration bit-for-bit across weights and exact/const modes."""
+    import random
+    from ete3 import Tree
+    from grandma.core import PairwiseRecon, compute_groups, map_order_key
+    from grandma.models import SmrtTree, NameRegistry
+    from grandma.ops import MulTreeManager
+    from grandma.config import TaskConfig
+    from grandma.logger import GranLogger
+
+    rng = random.Random(271)
+    st_ete = Tree()
+    st_ete.populate(8, names_library=[f"T{i}" for i in range(8)])
+    st_ete.resolve_polytomy(recursive=True)
+    reg = NameRegistry()
+    st = SmrtTree(newick=st_ete.write(format=9))
+    tcf = TaskConfig(st=st, gts={}, optim=27, group_cap=15)
+    mts, *_ = MulTreeManager(tcf, st, GranLogger.dummy()).index("model", False, False)
+
+    # Generate 20 diverse gene trees covering 0-unit, 1-leaf-unit, multi-leaf-unit, and root-unit cases
+    gts = []
+    for g in range(20):
+        t = st_ete.copy()
+        for l in t.iter_leaves():
+            l.name = f"g{g}_{l.name}"
+        for k in range(rng.randint(0, 5)):
+            cur = list(t.iter_leaves())
+            src, tgt = rng.choice(cur), rng.choice(cur)
+            if src is tgt or tgt.up is None:
+                continue
+            sp = src.name.split("_", 1)[1]
+            p = tgt.up
+            ni = Tree()
+            ni.add_child(tgt.detach())
+            ni.add_child(Tree(name=f"g{g}d{k}_{sp}"))
+            p.add_child(ni)
+        t.resolve_polytomy(recursive=True)
+        sm = SmrtTree(newick=t.write(format=9))
+        sm.make_flat(reg)
+        gts.append(sm)
+
+    sample_mts = [mts[k] for k in sorted(mts) if k != 0][::max(1, len(mts) // 12)][:12]
+    for md in sample_mts:
+        md.mt.make_lca(reg)
+    for dup_c, loss_c in [(1, 1), (2, 1), (1, 3)]:
+        pr = PairwiseRecon(dup_c, loss_c, True)
+        for use_exact in (False, True):
+            for md in sample_mts[:6]:
+                tmap = pr.build_target_map(md.mt.flat_tree, reg)
+                h1s, hxs = md.get_sister_clades()
+                for gt in gts:
+                    gd = compute_groups(gt, md, reg, h1s, hxs, rule=1)
+                    sc_enum, maps_enum = pr.reconcile_permutation(
+                        gt.flat_tree, md.mt.flat_tree, reg, gd, tmap,
+                        retmap=True, use_gray=True, use_exact=use_exact)
+                    sc_dp = pr.reconcile_dp(gt.flat_tree, md.mt.flat_tree, gd, tmap, use_exact=use_exact)
+                    assert sc_dp == sc_enum, f"DP score mismatch ({dup_c},{loss_c},exact={use_exact}): {sc_dp} != {sc_enum}"
+                    sc_map, m_dp, n_dp = pr.reconcile_dp_map(
+                        gt.flat_tree, md.mt.flat_tree, reg, gd, tmap, use_exact=use_exact)
+                    maps_enum.sort(key=map_order_key)
+                    assert sc_map == sc_enum
+                    assert n_dp == len(maps_enum)
+                    assert map_order_key(m_dp) == map_order_key(maps_enum[0])
+
+
+def test_benchmark_report_micro_bits_ablation_and_plus3_plot():
+    """v2.7.1: benchmark_report._compute_micro_bits_ablation accurately tallies +3 wins across
+    all 8 macro families and distinguishes Gray-active families from pure PW DP families."""
+    import importlib.util
+    import pandas as pd
+
+    mod_path = Path(__file__).resolve().parent.parent / "scripts" / "benchmark_report.py"
+    spec = importlib.util.spec_from_file_location("benchmark_report", mod_path)
+    br = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(br)
+
+    # Synthetic 5-dataset matrix where +3 is strictly fastest in every Gray-active family
+    ds_names = [f"ds_{i}" for i in range(5)]
+    tot_rows, rec_rows = {}, {}
+    for d_idx, ds in enumerate(ds_names):
+        tr, rr = {}, {}
+        for i in range(32):
+            micro = i & 3
+            # Make +3 fastest (10.0), +2 next (11.0), +1 next (12.0), +0 slowest (15.0)
+            val = {0: 15.0, 1: 12.0, 2: 11.0, 3: 10.0}[micro] + 0.1 * d_idx
+            tr[f"optim_{i}"] = val
+            rr[f"optim_{i}"] = val * 0.5
+        tot_rows[ds] = tr
+        rec_rows[ds] = rr
+    piv_t = pd.DataFrame.from_dict(tot_rows, orient="index")
+    piv_r = pd.DataFrame.from_dict(rec_rows, orient="index")
+    out = br._compute_micro_bits_ablation(piv_t, piv_r)
+    assert len(out) == 10  # 8 families + 2 aggregate rows
+    all8 = out[out["macro_family"] == "ALL 8 macro families"].iloc[0]
+    assert int(all8["tot_best_3"]) == 40 and int(all8["n_datasets"]) == 40
+    assert abs(all8["med_speedup_0_vs_3"] - 1.5) < 0.05
+
+
 if __name__ == "__main__":
     tests = [
         test_run_sweep_syncs_light_and_heavy_after_multi_mt_cull,
@@ -1083,6 +1317,10 @@ if __name__ == "__main__":
         test_recovery_maximal_peeling_and_prep_step_table,
         test_recover_exact_astar_blocks_beam_and_maximal_toggle,
         test_post_run_assess_backbone_end_to_end,
+        test_lazy_multree_import_and_workpool_serial_fastpath,
+        test_route_by_sweep_work_two_phase_exact_parity,
+        test_reconcile_dp_fastpath_exact_score_and_map_parity,
+        test_benchmark_report_micro_bits_ablation_and_plus3_plot,
     ]
     for fn in tests:
         with tempfile.TemporaryDirectory() as td:

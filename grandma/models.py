@@ -9,8 +9,6 @@ from collections import defaultdict
 from typing import List, Dict, Optional, Tuple, Any, Set, Union, Literal
 from dataclasses import dataclass, field, replace
 
-from multree.reticulate_tree import ReticulateTree
-
 # Grampa does:                  raw.rsplit("_", 1)[-1]  // split by last underscore
 # Grandma will eventually do:   raw.split("_", 1)[-1]   // split by first underscore, to preserve species names with underscores
 splitSpec = lambda raw: raw.rsplit("_", 1)[-1] if "_" in raw else raw
@@ -1236,6 +1234,7 @@ class SmrtTree:
         This method is a ReticulateTree wrapper that removes reticulation tags
         and reconstructs the original tree structure.
         """
+        from multree.reticulate_tree import ReticulateTree
         t = Tree(ReticulateTree(enewick_str).tree.write(format=9), format=1)
         for n in list(t.traverse("postorder")):
             if not n.is_root() and len(n.children) == 1:
@@ -1310,7 +1309,8 @@ class SmrtTree:
         
         return base_str[:-1] + root_name + ";"
 
-    def to_rt(self) -> ReticulateTree:
+    def to_rt(self) -> Any:
+        from multree.reticulate_tree import ReticulateTree
         tree_copy = self.ete_tree.copy()
         for n in tree_copy.traverse():
             n.name = n.pure

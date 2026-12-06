@@ -25,18 +25,20 @@ Outputs (written to `--out`):
       * `all_runs_summary.csv`
       * `exact_vs_const_scores.csv`
       * `speedup_comparison.csv`
-      * `bit_ablation.csv`
+      * `bit_ablation.csv`, `micro_bits_ablation.csv`
       * `complexity_and_rankings.csv`
       * `runtime_matrix_total_s.csv`, `runtime_matrix_recon_s.csv`
   - Diagnostic plots (`plots/`):
       1. `new_scaling_all_optims.png`: New runs only — all 32 `optim` bitmasks + `auto`
          with structured 8-color (DP/Exact/Sweep) x 4-linestyle (Gray/Dedup) encoding
          and `graph_scaling_grandma.py` binning.
-      2. `new_scaling_engines_vs_grampa.png`: Original GRAMPA 1.4 (from `--old`) + all 5
-         `-e` engine presets (`grampa`, `pw`, `sweep`, `dp`, `auto`) with mean +/- SD
+     1b. `new_scaling_gray_dedup_only.png`: Exact counterpart isolating Bits [Gray, Dedup] = 3
+         (`optim_3, 7, 11, 15, 19, 23, 27, 31`) + `auto`.
+      2. `new_scaling_engines_vs_grampa.png`: Original GRAMPA 1.4 (from `--old`) + all 6
+         `-e` engine presets (`grampa`, `pw`, `sw-pw`, `dp`, `sw-dp`, `auto`) with mean +/- SD
          ribbons and `graph_scaling_grandma.py` binning.
       3. `new_engines_step_breakdown_and_memory.png`: New-runs-only phase breakdown and
-         peak RSS memory scaling across the 5 `-e` engines.
+         peak RSS memory scaling across the 6 `-e` engines.
       4. `new_family_comparison_and_speedup_vs_grampa.png`: New-runs-only speedup over
          GRAMPA across binned taxa/GTs and per-family runtime comparison across all
          dataset families (`ding`, `keon`, `wise`, `zhao`, `kall`, `mb`, ...).
@@ -93,14 +95,15 @@ TAXA_RANGES: Dict[Tuple[int, int], int] = {
 TAXA_SCALING_GT_WINDOW = (200, 300)  # Fixed ~250 GTs buffer
 GT_SCALING_MAX_TAXA = 20             # Keep taxa < 20 (10-19 range) for GT volume averaging
 
-# Mapping of the 5 `-e` engine presets to their exact `--optim` bitmasks (config.py ENGINES)
+# Mapping of the 6 `-e` engine presets to their exact `--optim` bitmasks (config.py ENGINES)
 ENGINE_SPECS = [
     # (engine_key, fallback_optim_cfg, display_label, color, linestyle, marker, lw)
-    ("grampa", "optim_3",  "-e grampa (const pw, o3)",     "#8c564b", "--", "^", 2.0),
-    ("pw",     "optim_11", "-e pw (exact pw, o11)",        "#ff7f0e", "-.", "s", 2.0),
-    ("sweep",  "optim_15", "-e sweep (exact sweep, o15)",  "#1f77b4", "-",  "o", 2.2),
-    ("dp",     "optim_27", "-e dp (exact DP, o27)",        "#9467bd", ":",  "P", 2.1),
-    ("auto",   "auto",     "-e auto (exact sweep + DP)",   "#2ca02c", "-",  "*", 2.6),
+    ("grampa", "optim_3",  "-e grampa (const pw, o3)",       "#8c564b", "--", "^", 2.0),
+    ("pw",     "optim_11", "-e pw (exact pw, o11)",          "#ff7f0e", "-.", "s", 2.0),
+    ("sw-pw",  "optim_15", "-e sw-pw (exact sweep+pw, o15)", "#1f77b4", "-",  "o", 2.2),
+    ("dp",     "optim_27", "-e dp (exact DP, o27)",          "#9467bd", ":",  "P", 2.1),
+    ("sw-dp",  "optim_31", "-e sw-dp (exact sweep+DP, o31)", "#17becf", "-.", "D", 2.1),
+    ("auto",   "auto",     "-e auto (exact sweep + DP)",     "#2ca02c", "-",  "*", 2.6),
 ]
 
 # Structured 32-optim visual encoding:
@@ -888,6 +891,25 @@ def generate_report(
             ga = f"{r['gt_avg_bin_s']:.2f}" if pd.notna(r["gt_avg_bin_s"]) else "—"
             log(f"| `{r['label']}` | {ta} | {r['taxa_complexity']} | {ga} | {r['gt_complexity']} |")
 
+    # --- 5b. Micro-Bit [Gray, Dedup] = +3 Optimality Check ---
+    df_micro = _compute_micro_bits_ablation(piv_total, piv_recon)
+    if not df_micro.empty:
+        df_micro.to_csv(out_dir / "micro_bits_ablation.csv", index=False)
+        log("\n## 5. Micro-Bit Verification: Bits [Gray, Dedup] = 3 (+3) Optimality Check")
+        log("Checks how often `+3` (both Gray-code and GT De-duplication ON) beats `{+0, +1, +2}` within each macro family.")
+        log("*(Note: in pure Pairwise DP families `o16..19` and `o24..27`, Gray-code bit 1 is unused so `+1` and `+3` execute identical DP code.)*")
+        log("| Macro Family | n | Total Best (`+0`/`+1`/`+2`/`+3`) | `+3` Best (Total) | `+3` ≤2% Best (Total) | `+3` Best (Recon) | `+3` ≤2% Best (Recon) | Med Speedup (`+0`/`+3`) |")
+        log("| :--- | ---: | :---: | ---: | ---: | ---: | ---: | ---: |")
+        for _, r in df_micro.iterrows():
+            dist = f"{int(r['tot_best_0'])}/{int(r['tot_best_1'])}/{int(r['tot_best_2'])}/{int(r['tot_best_3'])}"
+            n_ds = int(r["n_datasets"])
+            t3 = f"{int(r['tot_best_3'])}/{n_ds} ({r['tot_best_3_pct']:.1f}%)"
+            t3w = f"{int(r['tot_within2_3'])}/{n_ds} ({r['tot_within2_3_pct']:.1f}%)"
+            r3 = f"{int(r['rec_best_3'])}/{n_ds} ({r['rec_best_3_pct']:.1f}%)"
+            r3w = f"{int(r['rec_within2_3'])}/{n_ds} ({r['rec_within2_3_pct']:.1f}%)"
+            sp = f"{r['med_speedup_0_vs_3']:.3f}x" if pd.notna(r["med_speedup_0_vs_3"]) else "—"
+            log(f"| `{r['macro_family']}` | {n_ds} | {dist} | {t3} | {t3w} | {r3} | {r3w} | {sp} |")
+
     # --- 6. Generate Plots ---
     _make_plots(df, df_speed, df_ablation, df_diff, piv_total, old_data, new_data,
                 ds_list, active_ds, completed_ds, old_optims, plots_dir, has_old=old_root is not None)
@@ -940,6 +962,84 @@ def _compute_complexity_and_rankings(df: pd.DataFrame, new_data: Dict[Tuple[str,
             "gt_complexity": determine_complexity_class(gx, gm),
         })
     return rows
+
+
+def _compute_micro_bits_ablation(piv_total: pd.DataFrame, piv_recon: pd.DataFrame) -> pd.DataFrame:
+    """For each of the 8 macro families (bits [DP, Exact, Sweep]), verify how often
+    Bits [Gray, Dedup] = 3 (+3) is strictly fastest (or within 2% noise) among {+0, +1, +2, +3}."""
+    if piv_total.empty:
+        return pd.DataFrame()
+    rows: List[dict] = []
+    # Keep running totals across (a) all 8 families and (b) 6 Gray-active families (excl. pure PW DP)
+    agg = {
+        "ALL 8 macro families": [0, 0, 0, 0, 0, 0, 0, 0, 0, []],
+        "6 Gray-active families (excl. pure PW DP)": [0, 0, 0, 0, 0, 0, 0, 0, 0, []],
+    }
+    for (dp_b, ex_b, sw_b), (_, fam_lbl) in MACRO_FAMILY_STYLE.items():
+        base = (dp_b << 4) | (ex_b << 3) | (sw_b << 2)
+        cfgs = [f"optim_{base + k}" for k in range(4)]
+        if not all(c in piv_total.columns for c in cfgs):
+            continue
+        sub_t = piv_total[cfgs].dropna()
+        sub_r = piv_recon[cfgs].reindex(sub_t.index).dropna()
+        common = sub_t.index.intersection(sub_r.index)
+        if len(common) == 0:
+            continue
+        sub_t = sub_t.loc[common]
+        sub_r = sub_r.loc[common]
+        n = len(common)
+        best_t = sub_t.idxmin(axis=1)
+        best_r = sub_r.idxmin(axis=1)
+        c0, c3 = cfgs[0], cfgs[3]
+        tb = [int((best_t == cfgs[k]).sum()) for k in range(4)]
+        rb = [int((best_r == cfgs[k]).sum()) for k in range(4)]
+        tw2 = int((sub_t[c3] <= sub_t.min(axis=1) * 1.02).sum())
+        rw2 = int((sub_r[c3] <= sub_r.min(axis=1) * 1.02).sum())
+        ratios = (sub_t[c0] / sub_t[c3]).replace([np.inf, -np.inf], np.nan).dropna()
+        ratios = ratios[ratios > 0]
+        rows.append({
+            "macro_family": fam_lbl,
+            "gray_active": not (dp_b == 1 and sw_b == 0),
+            "n_datasets": n,
+            "tot_best_0": tb[0], "tot_best_1": tb[1], "tot_best_2": tb[2], "tot_best_3": tb[3],
+            "tot_best_3_pct": 100.0 * tb[3] / n,
+            "tot_within2_3": tw2, "tot_within2_3_pct": 100.0 * tw2 / n,
+            "rec_best_0": rb[0], "rec_best_1": rb[1], "rec_best_2": rb[2], "rec_best_3": rb[3],
+            "rec_best_3_pct": 100.0 * rb[3] / n,
+            "rec_within2_3": rw2, "rec_within2_3_pct": 100.0 * rw2 / n,
+            "med_speedup_0_vs_3": float(np.median(ratios)) if len(ratios) else np.nan,
+        })
+        buckets = ["ALL 8 macro families"]
+        if not (dp_b == 1 and sw_b == 0):
+            buckets.append("6 Gray-active families (excl. pure PW DP)")
+        for bkey in buckets:
+            acc = agg[bkey]
+            acc[0] += n
+            for k in range(4):
+                acc[1 + k] += tb[k]
+            acc[5] += tw2
+            acc[6] += rb[3]
+            acc[7] += rw2
+            acc[9].extend(ratios.tolist())
+
+    if rows:
+        for bkey, acc in agg.items():
+            n = acc[0]
+            if n == 0:
+                continue
+            rows.append({
+                "macro_family": bkey,
+                "gray_active": "Gray-active" in bkey,
+                "n_datasets": n,
+                "tot_best_0": acc[1], "tot_best_1": acc[2], "tot_best_2": acc[3], "tot_best_3": acc[4],
+                "tot_best_3_pct": 100.0 * acc[4] / n,
+                "tot_within2_3": acc[5], "tot_within2_3_pct": 100.0 * acc[5] / n,
+                "rec_best_0": np.nan, "rec_best_1": np.nan, "rec_best_2": np.nan, "rec_best_3": acc[6],
+                "rec_best_3_pct": 100.0 * acc[6] / n,
+                "rec_within2_3": acc[7], "rec_within2_3_pct": 100.0 * acc[7] / n,
+                "med_speedup_0_vs_3": float(np.median(acc[9])) if acc[9] else np.nan,
+            })
+    return pd.DataFrame(rows)
 
 
 # --------------------------------------------------------------------------------------
@@ -1046,6 +1146,77 @@ def _make_plots(
         plt.tight_layout()
         plt.savefig(plots_dir / "new_scaling_all_optims.png", dpi=240,
                     bbox_inches="tight", bbox_extra_artists=(leg1, leg2))
+        plt.close()
+
+        # ==============================================================================
+        # PLOT 1b (NEW ONLY — BITS [Gray, Dedup] = 3 ONLY + AUTO):
+        # Exact counterpart of Plot 1 isolating the 8 macro families with Gray+Dedup ON
+        # (optim_3, 7, 11, 15, 19, 23, 27, 31) plus `-e auto`.
+        # ==============================================================================
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(17.5, 6.8))
+        ymax_t, ymax_g = 0.0, 0.0
+        fam_markers = {
+            (0, 0, 0): "^", (0, 0, 1): "o", (0, 1, 0): "s", (0, 1, 1): "D",
+            (1, 0, 0): "v", (1, 0, 1): "P", (1, 1, 0): "X", (1, 1, 1): "h",
+        }
+        fam_handles_3 = []
+        for (dp_b, ex_b, sw_b), (col, lbl) in MACRO_FAMILY_STYLE.items():
+            opt_idx = (dp_b << 4) | (ex_b << 3) | (sw_b << 2) | 3
+            cfg = f"optim_{opt_idx}"
+            sub = df_new_c[df_new_c["config"] == cfg]
+            if sub.empty:
+                continue
+            mk = fam_markers[(dp_b, ex_b, sw_b)]
+            tx, tm, _, _ = _aggregate_taxa_bins(sub, "total_s")
+            if tx:
+                ax1.plot(tx, tm, color=col, linestyle="-", linewidth=2.1, alpha=0.95,
+                         marker=mk, markersize=5.2)
+                ymax_t = max(ymax_t, float(np.max(tm)))
+            gx, gm, _, _ = _aggregate_gt_bins(sub, "total_s")
+            if gx:
+                ax2.plot(gx, gm, color=col, linestyle="-", linewidth=2.1, alpha=0.95,
+                         marker=mk, markersize=5.2)
+                ymax_g = max(ymax_g, float(np.max(gm)))
+            short_lbl = f"o{opt_idx:<2d} " + lbl.split(" ", 1)[1].strip()
+            fam_handles_3.append(
+                mlines.Line2D([], [], color=col, linestyle="-", linewidth=2.2,
+                              marker=mk, markersize=5.5, label=short_lbl)
+            )
+
+        if not sub_auto.empty:
+            tx, tm, _, _ = _aggregate_taxa_bins(sub_auto, "total_s")
+            if tx:
+                ax1.plot(tx, tm, color="#111111", linestyle="-", linewidth=2.6,
+                         marker="*", markersize=9.0, zorder=10, label="-e auto")
+                ymax_t = max(ymax_t, float(np.max(tm)))
+            gx, gm, _, _ = _aggregate_gt_bins(sub_auto, "total_s")
+            if gx:
+                ax2.plot(gx, gm, color="#111111", linestyle="-", linewidth=2.6,
+                         marker="*", markersize=9.0, zorder=10, label="-e auto")
+                ymax_g = max(ymax_g, float(np.max(gm)))
+            fam_handles_3.append(
+                mlines.Line2D([], [], color="#111111", linestyle="-", linewidth=2.6,
+                              marker="*", markersize=8.5, label="-e auto (exact sweep + DP)")
+            )
+
+        _apply_human_log_yaxis(ax1, y_max=ymax_t if ymax_t > 0 else None)
+        ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)", fontweight="bold")
+        ax1.set_ylabel("Mean Total Time [Log Scale]", fontweight="bold")
+        ax1.set_title("New GRANDMA (Bits [Gray, Dedup] = 3 + auto): Taxa Scaling")
+        ax1.grid(True, which="both", ls="--", alpha=0.4)
+
+        _apply_human_linear_yaxis(ax2, y_max=ymax_g)
+        ax2.set_xlabel("Number of Gene Trees (averaged over Taxa < 20)", fontweight="bold")
+        ax2.set_ylabel("Mean Total Time [Linear Scale]", fontweight="bold")
+        ax2.set_title("New GRANDMA (Bits [Gray, Dedup] = 3 + auto): Gene-Tree Volume Scaling")
+        ax2.grid(True, which="both", ls="--", alpha=0.4)
+
+        leg3 = ax2.legend(handles=fam_handles_3, title="Macro Family (Gray=1, Dedup=1)",
+                          fontsize=8.5, title_fontsize=9.0, loc="upper left", bbox_to_anchor=(1.02, 1.0))
+
+        plt.tight_layout()
+        plt.savefig(plots_dir / "new_scaling_gray_dedup_only.png", dpi=240,
+                    bbox_inches="tight", bbox_extra_artists=(leg3,))
         plt.close()
 
     # ==================================================================================

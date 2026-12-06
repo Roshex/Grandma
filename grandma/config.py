@@ -308,10 +308,11 @@ DEFAULT_CAP = 15
 NO_CAP = 10 ** 9           # a cap no gene tree reaches
 ENGINES: Dict[str, Tuple[int, bool, bool]] = {
     'grampa': (1 | 2, True, False),
-    'pw': (1 | 2 | 8, True, False),
-    'sweep': (1 | 2 | 4 | 8, True, False),
-    'dp': (1 | 2 | 8 | 16, False, False),
-    'auto': (1 | 2 | 4 | 8 | 16, False, True),
+    'pw':     (1 | 2 | 8, True, False),
+    'sw-pw':  (1 | 2 | 4 | 8, True, False),
+    'dp':     (1 | 2 | 8 | 16, False, False),
+    'sw-dp':  (1 | 2 | 4 | 8 | 16, True, False),
+    'auto':   (1 | 2 | 4 | 8 | 16, False, True),
 }
 # Engine auto picks, for each piece of work, the faster of two exact algorithms. Both give
 # the same score and the same canonical map, so these numbers set the speed only; they were
@@ -468,7 +469,7 @@ class InitParser:
         g_algo.add_argument("-c", "--cap", type=int, default=None,
             help="The maximum number of groups with polyploid species a gene tree is allowed to have given a MUL-tree. "
                  "A GT with more than --cap groups for at least one MT, will be skipped entirely. Default: 15 for the "
-                 "grampa, pw and sweep engines; no cap for auto and dp, which do not need one.")
+                 "grampa, pw, sw-pw and sw-dp engines; no cap for auto and dp, which do not need one.")
         g_algo.add_argument("-q", "--quota-gts", dest="quota_gts", type=str, choices=['equal', 'e', 'harmonic', 'h', 'per-clade', 'p'], default='equal',
             help="Method for balancing the influence of gene trees during reconciliation. "
                  "(e)qual: No balancing; all GTs contribute equally to the parsimony score [default]. "
@@ -501,14 +502,16 @@ class InitParser:
                  "incompatibility with full/mixed modes.")
         
         g_algo.add_argument('-e', '--engine', dest='engine', type=str, default='auto',
-            choices=['auto', 'dp', 'pw', 'sweep', 'grampa'],
+            choices=['auto', 'dp', 'pw', 'sw-dp', 'sw-pw', 'grampa'],
             help="How MUL-trees are scored. 'auto' [default]: exact scores, no cap; each piece of work goes to the "
                  "faster exact algorithm (target sweep, Gray-code enumeration or dynamic programming). 'dp': exact, "
-                 "pairwise dynamic programming (polynomial), no cap. 'sweep': exact, target sweep, with the cap (-c). "
-                 "'pw': exact, pairwise enumeration, with the cap. 'grampa': GRAMPA's scores (constant unit states, "
-                 "the cap). All but 'grampa' give the same scores on the gene trees they keep. Maps: 'auto' and 'dp' "
-                 "report each gene tree's canonical optimal map and the number of tied maps; the others list every "
-                 "tied map.")
+                 "pairwise dynamic programming (polynomial), no cap. 'sw-dp': exact, target sweep for single-target "
+                 "candidates plus DP for multi-target candidates and canonical maps, with the cap (-c). 'sw-pw': "
+                 "exact, target sweep for single-target candidates plus pairwise enumeration for multi-target "
+                 "candidates and all-tied maps, with the cap (-c). 'pw': exact, pairwise enumeration, with the cap. "
+                 "'grampa': GRAMPA's scores (constant unit states, the cap). All but 'grampa' give the same scores "
+                 "on the gene trees they keep. Maps: 'auto', 'dp' and 'sw-dp' report each gene tree's canonical "
+                 "optimal map and the number of tied maps; 'sw-pw', 'pw' and 'grampa' list every tied map.")
         g_algo.add_argument('--optim', dest='optim', type=int, default=None,
             help="Developer option, replaces --engine: a bitmask of the algorithms, for testing. 1 = de-duplicate "
                  "gene trees, 2 = Gray-code enumeration, 4 = target sweep, 8 = exact unit states (without it: "

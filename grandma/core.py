@@ -111,6 +111,8 @@ reconcile_sl (singly labelled) and reconcile_permutation (MUL-trees, enumerating
 states with the same Gray-code machinery the sweep uses).
 """
 
+from __future__ import annotations
+
 import array
 import itertools
 import numpy as np
@@ -2126,6 +2128,10 @@ class PairwiseRecon:
             )
 
         radices = [len(a) for a in group_assign]
+        if not retmap and not radices:
+            return PairwiseRecon._scan(gt_flat, mul_flat, dup_cost, loss_cost,
+                                       gt_flat.postorder, lca_maps, add_root=True), None
+
         best_score: Union[int, float] = _INF
         best_maps: List[List[int]] = []          # snapshots of lca_maps, resolved later
 
@@ -2322,11 +2328,188 @@ class PairwiseRecon:
         that is not a whole clade, or a node without exactly two children), so the score
         is always the enumeration's. Scores only: reconcile_dp_map gives the map.
         """
+        # Fast path: zero ambiguous units (the most common case on large species trees).
+        # Skip _dp_shape / ctx / contrib / _dp_pass and score with a single postorder scan.
+        if not group_data.ambiguous_groups:
+            _amb, fixed_groups = PairwiseRecon.translate_groups_to_ids(gt_flat, group_data)
+            lca_maps, _leaves = PairwiseRecon._init_leaf_maps(gt_flat, target_map, gt_flat.num_nodes,
+                                                              strict_targets=self.strict_targets)
+            if fixed_groups:
+                names = gt_flat.node_to_name_id
+                strict = self.strict_targets
+                for grp, t_idx in fixed_groups:
+                    for nid in grp:
+                        tl = target_map.get(names[nid])
+                        if not tl:
+                            if strict:
+                                raise RuntimeError(
+                                    f"Gene-tree leaf {nid} maps to species id {names[nid]}, which is "
+                                    f"absent from the MUL-tree.")
+                            lca_maps[nid] = 0
+                        else:
+                            lca_maps[nid] = tl[t_idx] if 0 <= t_idx < len(tl) else tl[0]
+            return PairwiseRecon._scan(gt_flat, mul_flat, self.dup_cost, self.loss_cost,
+                                       gt_flat.postorder, lca_maps, add_root=True)
+
         ctx = self._dp_setup(gt_flat, mul_flat, group_data, target_map, use_exact)
         if ctx is None:
             return self.reconcile_permutation(gt_flat, mul_flat, None, group_data, target_map,
                                               retmap=False, use_gray=True, use_exact=use_exact)[0]
-        return self._dp_pass(gt_flat, mul_flat, ctx, None)[0]
+        if not ctx['unit_root']:
+            return PairwiseRecon._scan(gt_flat, mul_flat, self.dup_cost, self.loss_cost,
+                                       gt_flat.postorder, ctx['lca_maps'], add_root=True)
+        return self._dp_score(gt_flat, mul_flat, ctx)
+
+    def _dp_score(self, gt_flat: FlatTree, mul_flat: FlatTree, ctx: Dict[str, Any]) -> Union[int, float]:
+        """Score-only fast path of Prop. 3.3 (no tie counts, no outside tables, no constraints).
+        Inlines RMQ LCA + event cost, skips _scan for 1-leaf units, avoids dict allocations
+        for inactive children, and iterates only active ancestors in postorder."""
+        dup_cost, loss_cost = self.dup_cost, self.loss_cost
+        lca_maps, group_leaves, group_assign = ctx['lca_maps'], ctx['group_leaves'], ctx['group_assign']
+        pos, size, unit_root = ctx['pos'], ctx['size'], ctx['unit_root']
+        n = gt_flat.num_nodes
+        cs, cf, post, par = (gt_flat.children_start, gt_flat.children_flat,
+                             gt_flat.postorder, gt_flat.parents)
+        root = post[-1]
+        nd, fv, dep, eul, rmq = (mul_flat.node_depths, mul_flat.first_visit, mul_flat.depths,
+                                 mul_flat.euler_tour, mul_flat.rmq_table)
+
+        # _prepare_groups already placed group_assign[gi][0] in lca_maps.
+        contrib = array.array('i', [0] * n)
+        PairwiseRecon._scan(gt_flat, mul_flat, dup_cost, loss_cost, post, lca_maps,
+                            contrib=contrib, add_root=False)
+
+        active = bytearray(n)
+        active_nodes: List[int] = []
+        variable = 0
+        for r in unit_root:
+            sz = size[r]
+            if sz > 1:
+                pr = pos[r]
+                for v in post[pr - sz + 1: pr + 1]:
+                    variable += contrib[v]
+            u = r
+            while u != root:
+                u = par[u]
+                if active[u]:
+                    break
+                active[u] = 1
+                active_nodes.append(u)
+                variable += contrib[u]
+        fixed_cost = sum(contrib) - variable
+
+        inside: Dict[int, Dict[int, Union[int, float]]] = {}
+        for r, gi in unit_root.items():
+            if size[r] == 1:
+                inside[r] = {state[0]: 0 for state in group_assign[gi]}
+                continue
+            pr = pos[r]
+            inner = post[pr - size[r] + 1: pr + 1]
+            leaves_gi = group_leaves[gi]
+            tab: Dict[int, Union[int, float]] = {}
+            for state in group_assign[gi]:
+                for nid, node in zip(leaves_gi, state):
+                    lca_maps[nid] = node
+                c = PairwiseRecon._scan(gt_flat, mul_flat, dup_cost, loss_cost, inner,
+                                        lca_maps, add_root=False)
+                m = lca_maps[r]
+                prev = tab.get(m)
+                if prev is None or c < prev:
+                    tab[m] = c
+            inside[r] = tab
+
+        if len(active_nodes) > 1:
+            active_nodes.sort(key=pos.__getitem__)
+
+        for u in active_nodes:
+            s = cs[u]
+            c1, c2 = cf[s], cf[s + 1]
+            t1 = inside.get(c1)
+            t2 = inside.get(c2)
+            tab = {}
+            if t1 is not None and t2 is not None:
+                for m1, k1 in t1.items():
+                    d1 = nd[m1]
+                    fv1 = fv[m1]
+                    for m2, k2 in t2.items():
+                        if m1 == m2:
+                            m = m1
+                        else:
+                            f = fv1
+                            l = fv[m2]
+                            if f > l:
+                                f, l = l, f
+                            k = (l - f + 1).bit_length() - 1
+                            x = rmq[k][f]
+                            y = rmq[k][l - (1 << k) + 1]
+                            m = eul[x] if dep[x] < dep[y] else eul[y]
+                        d = nd[m]
+                        d2 = nd[m2]
+                        if m == m1 or m == m2:
+                            ev_c = dup_cost
+                            l1 = d1 - d
+                            l2 = d2 - d
+                        else:
+                            ev_c = 0
+                            l1 = d1 - d - 1
+                            l2 = d2 - d - 1
+                        if l1 > 0:
+                            ev_c += loss_cost * l1
+                        if l2 > 0:
+                            ev_c += loss_cost * l2
+                        tot = k1 + k2 + ev_c
+                        prev = tab.get(m)
+                        if prev is None or tot < prev:
+                            tab[m] = tot
+            else:
+                if t1 is not None:
+                    t_act = t1
+                    m_fix = lca_maps[c2]
+                else:
+                    t_act = t2
+                    m_fix = lca_maps[c1]
+                d_fix = nd[m_fix]
+                fv_fix = fv[m_fix]
+                for m1, k1 in t_act.items():
+                    if m1 == m_fix:
+                        m = m1
+                    else:
+                        f = fv[m1]
+                        l = fv_fix
+                        if f > l:
+                            f, l = l, f
+                        k = (l - f + 1).bit_length() - 1
+                        x = rmq[k][f]
+                        y = rmq[k][l - (1 << k) + 1]
+                        m = eul[x] if dep[x] < dep[y] else eul[y]
+                    d = nd[m]
+                    d1 = nd[m1]
+                    if m == m1 or m == m_fix:
+                        ev_c = dup_cost
+                        l1 = d1 - d
+                        l2 = d_fix - d
+                    else:
+                        ev_c = 0
+                        l1 = d1 - d - 1
+                        l2 = d_fix - d - 1
+                    if l1 > 0:
+                        ev_c += loss_cost * l1
+                    if l2 > 0:
+                        ev_c += loss_cost * l2
+                    tot = k1 + ev_c
+                    prev = tab.get(m)
+                    if prev is None or tot < prev:
+                        tab[m] = tot
+            inside[u] = tab
+
+        best: Union[int, float] = _INF
+        for m, c in inside[root].items():
+            p = loss_cost * nd[m]
+            if p > 0:
+                c += p
+            if c < best:
+                best = c
+        return fixed_cost + best
 
     def _dp_pass(self, gt_flat: FlatTree, mul_flat: FlatTree, ctx: Dict[str, Any],
                  fixed: Optional[Dict[int, int]], sets: bool = False
@@ -2394,20 +2577,33 @@ class PairwiseRecon:
             inner = post[pos[r] - size[r] + 1: pos[r] + 1]
             cons = [(v, m) for v, m in fixed.items() if in_unit[v] == r]
             states, tab, cnt = [], {}, {}
-            for state in group_assign[gi]:
-                for nid, node in zip(group_leaves[gi], state):
-                    lca_maps[nid] = node
-                c = PairwiseRecon._scan(gt_flat, mul_flat, dup_cost, loss_cost, inner,
-                                        lca_maps, add_root=False)
-                if any(lca_maps[v] != m for v, m in cons):
-                    continue
-                m = lca_maps[r]
-                if sets:
-                    states.append((m, c, [lca_maps[v] for v in inner]))
-                if c < tab.get(m, _INF):
-                    tab[m], cnt[m] = c, 1
-                elif c == tab[m]:
-                    cnt[m] += 1
+            if size[r] == 1:
+                req = cons[0][1] if cons else None
+                for state in group_assign[gi]:
+                    m = state[0]
+                    if req is not None and m != req:
+                        continue
+                    if sets:
+                        states.append((m, 0, [m]))
+                    if 0 < tab.get(m, _INF):
+                        tab[m], cnt[m] = 0, 1
+                    elif 0 == tab[m]:
+                        cnt[m] += 1
+            else:
+                for state in group_assign[gi]:
+                    for nid, node in zip(group_leaves[gi], state):
+                        lca_maps[nid] = node
+                    c = PairwiseRecon._scan(gt_flat, mul_flat, dup_cost, loss_cost, inner,
+                                            lca_maps, add_root=False)
+                    if any(lca_maps[v] != m for v, m in cons):
+                        continue
+                    m = lca_maps[r]
+                    if sets:
+                        states.append((m, c, [lca_maps[v] for v in inner]))
+                    if c < tab.get(m, _INF):
+                        tab[m], cnt[m] = c, 1
+                    elif c == tab[m]:
+                        cnt[m] += 1
             if not tab:
                 return _INF, 0, None
             unit_states[r], inside[r], count[r] = states, tab, cnt

@@ -1,0 +1,102 @@
+name = "scale_regression_test"
+runs_dir = "E:/Repos/Grandma/runs"
+procs = 10
+common = "--debug --bench --plot -v 3 -m single -c 8 --sample 0"
+
+[[datasets]]
+paths = [
+    "E:/Repos/Grandma/runs/scale_test/ding_100_gts_12_lvs",
+    "E:/Repos/Grandma/runs/scale_test/ding_250_gts_12_lvs",
+    "E:/Repos/Grandma/runs/scale_test/ding_500_gts_12_lvs",
+    "E:/Repos/Grandma/runs/scale_test/ding_750_gts_12_lvs",
+    "E:/Repos/Grandma/runs/scale_test/ding_900_gts_12_lvs",
+    "E:/Repos/Grandma/runs/scale_test/ding_1000_gts_12_lvs",
+    "E:/Repos/Grandma/runs/scale_test/ding_1500_gts_12_lvs",
+    "E:/Repos/Grandma/runs/scale_test/ding_2000_gts_12_lvs",
+    "E:/Repos/Grandma/runs/scale_test/ding_2500_gts_12_lvs",
+    "E:/Repos/Grandma/runs/scale_test/ding_3250_gts_12_lvs",
+    "E:/Repos/Grandma/runs/scale_test/ding_4000_gts_12_lvs",
+
+    "E:/Repos/Grandma/runs/scale_test/kall_250_gts_10_lvs",
+    "E:/Repos/Grandma/runs/scale_test/kall_250_gts_15_lvs",
+    "E:/Repos/Grandma/runs/scale_test/kall_250_gts_20_lvs",
+    "E:/Repos/Grandma/runs/scale_test/kall_250_gts_30_lvs",
+    "E:/Repos/Grandma/runs/scale_test/kall_250_gts_40_lvs",
+    "E:/Repos/Grandma/runs/scale_test/kall_250_gts_60_lvs",
+    "E:/Repos/Grandma/runs/scale_test/kall_250_gts_86_lvs",
+
+    "E:/Repos/Grandma/runs/scale_test/keon_100_gts_18_lvs",
+    "E:/Repos/Grandma/runs/scale_test/keon_250_gts_18_lvs",
+    "E:/Repos/Grandma/runs/scale_test/keon_500_gts_18_lvs",
+    "E:/Repos/Grandma/runs/scale_test/keon_750_gts_18_lvs",
+    "E:/Repos/Grandma/runs/scale_test/keon_900_gts_18_lvs",
+    "E:/Repos/Grandma/runs/scale_test/keon_1000_gts_18_lvs",
+    "E:/Repos/Grandma/runs/scale_test/keon_1500_gts_18_lvs",
+    "E:/Repos/Grandma/runs/scale_test/keon_2000_gts_18_lvs",
+    "E:/Repos/Grandma/runs/scale_test/keon_2500_gts_18_lvs",
+    "E:/Repos/Grandma/runs/scale_test/keon_3250_gts_18_lvs",
+    "E:/Repos/Grandma/runs/scale_test/keon_4000_gts_18_lvs",
+
+    "E:/Repos/Grandma/runs/scale_test/mb_250_gts_10_lvs",
+    "E:/Repos/Grandma/runs/scale_test/mb_250_gts_15_lvs",
+    "E:/Repos/Grandma/runs/scale_test/mb_250_gts_20_lvs",
+    "E:/Repos/Grandma/runs/scale_test/mb_250_gts_30_lvs",
+    "E:/Repos/Grandma/runs/scale_test/mb_250_gts_40_lvs",
+    "E:/Repos/Grandma/runs/scale_test/mb_250_gts_60_lvs",
+    "E:/Repos/Grandma/runs/scale_test/mb_250_gts_82_lvs",
+
+    "E:/Repos/Grandma/runs/scale_test/wise_100_gts_15_lvs",
+    "E:/Repos/Grandma/runs/scale_test/wise_250_gts_15_lvs",
+    "E:/Repos/Grandma/runs/scale_test/wise_500_gts_15_lvs",
+    "E:/Repos/Grandma/runs/scale_test/wise_750_gts_15_lvs",
+    "E:/Repos/Grandma/runs/scale_test/wise_900_gts_15_lvs",
+    "E:/Repos/Grandma/runs/scale_test/wise_1000_gts_15_lvs",
+    "E:/Repos/Grandma/runs/scale_test/wise_1500_gts_15_lvs",
+    "E:/Repos/Grandma/runs/scale_test/wise_2000_gts_15_lvs",
+    "E:/Repos/Grandma/runs/scale_test/wise_2500_gts_15_lvs",
+
+    "E:/Repos/Grandma/runs/scale_test/zhao_100_gts_16_lvs",
+    "E:/Repos/Grandma/runs/scale_test/zhao_250_gts_16_lvs",
+    "E:/Repos/Grandma/runs/scale_test/zhao_500_gts_16_lvs",
+    "E:/Repos/Grandma/runs/scale_test/zhao_750_gts_16_lvs",
+    "E:/Repos/Grandma/runs/scale_test/zhao_900_gts_16_lvs",
+]
+
+[configs]
+optim_0 = "--optim 0 --allow-redundant-mts"
+optim_1 = "--optim 1"
+optim_2 = "--optim 2"
+optim_3 = "--optim 3"
+optim_4 = "--optim 4"
+optim_5 = "--optim 5"
+optim_6 = "--optim 6"
+optim_7 = "--optim 7"
+optim_8 = "--optim 8"
+optim_9 = "--optim 9"
+optim_10 = "--optim 10"
+optim_11 = "--optim 11"
+optim_12 = "--optim 12"
+optim_13 = "--optim 13"
+optim_14 = "--optim 14"
+optim_15 = "--optim 15"
+optim_16 = "--optim 16"
+optim_17 = "--optim 17"
+optim_18 = "--optim 18"
+optim_19 = "--optim 19"
+optim_20 = "--optim 20"
+optim_21 = "--optim 21"
+optim_22 = "--optim 22"
+optim_23 = "--optim 23"
+optim_24 = "--optim 24"
+optim_25 = "--optim 25"
+optim_26 = "--optim 26"
+optim_27 = "--optim 27"
+optim_28 = "--optim 28"
+optim_29 = "--optim 29"
+optim_30 = "--optim 30"
+optim_31 = "--optim 31"
+auto = "-e auto"
+
+[report]
+script = "scripts/benchmark_report.py"
+args   = "--new {runs} --old E:/Repos/Grandma/runs/scale_test --toml {toml} --out {runs}/report --strict"

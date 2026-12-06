@@ -1536,29 +1536,38 @@ def _sweep_filter_task(state: Dict[str, Any], h_item: Tuple[str, int]) -> List[b
 def _sweep_route_task(state: Dict[str, Any], h_item: Tuple[str, int]) -> List[Tuple[bytes, float, float]]:
     """
     Engine 'auto', for ONE donor clade: (signature, sweep cost, DP cost) per gene tree, in
-    milliseconds, by the cost model of config.AUTO_COST. The sweep cost counts the unit-state
-    combinations score_all_targets enumerates - the run's rule and states, one sweep per
-    pinning pattern where pinning is exact and that is cheaper, one unpinned sweep
-    otherwise. The DP cost is per MUL-tree (target) of the donor clade.
+    milliseconds, by the cost model of config.AUTO_COST.
+    When state['use_pins'] is False (Phase 1), computes the exact unpinned upper bound
+    sweep_ub >= sweep_exact without calling pin_states_; Phase 2 refines ONLY the rare
+    candidate signatures where sum_h sweep_ub > sum_h dp.
     """
-    from .core import sweep_engine
-
     st_flat: FlatTree = state['st_flat']
     flats: Dict[bytes, FlatTree] = state['flats_by_sig']
     rule, use_exact, k = state['rule'], state['use_exact'], state['cost']
-    pin_states_ = sweep_engine(st_flat, *state['weights']).pin_states
-    exact_pins = pinning_is_exact(2, *state['weights'])
+    use_pins: bool = state.get('use_pins', True)
+    pin_states_ = None
+    exact_pins = False
+    if use_pins:
+        from .core import sweep_engine
+        pin_states_ = sweep_engine(st_flat, *state['weights']).pin_states
+        exact_pins = pinning_is_exact(2, *state['weights'])
 
     h1_name, h = h_item
     sp_ids, targets = state['clade_ids'][h1_name], state['valid_t'][h1_name]
+    n_targets = len(targets)
+    k_pair, k_comb = k['SWEEP_PAIR'], k['SWEEP_COMB']
+    k_dp_base, k_dp_unit = k['DP_MT'] + k['COLLAPSE_MT'], k['DP_UNIT']
     out = []
     for sig, gt_flat in flats.items():
         units = compute_units(gt_flat, sp_ids, rule=rule)
-        n_states = [2 + (1 if (use_exact and len(u) > 1) else 0) for u in units]
+        if not units:
+            out.append((sig, k_pair, n_targets * k_dp_base))
+            continue
         work = 1
-        for x in n_states:
-            work *= x
-        if units and exact_pins and targets:
+        if exact_pins and targets:
+            n_states = [3 if (use_exact and len(u) > 1) else 2 for u in units]
+            for x in n_states:
+                work *= x
             st_map, _free = pin_states_(gt_flat, h, units, st_flat, targets)
             per_pattern = 0
             for pat in set(st_map.values()):
@@ -1568,8 +1577,14 @@ def _sweep_route_task(state: Dict[str, Any], h_item: Tuple[str, int]) -> List[Tu
                         r *= n_states[i]
                 per_pattern += r
             work = min(work, per_pattern)
-        sweep = k['SWEEP_PAIR'] + k['SWEEP_COMB'] * (work if units else 0)
-        dp = len(targets) * (k['DP_MT'] + k['DP_UNIT'] * len(units) + k['COLLAPSE_MT'])
+        else:
+            if use_exact:
+                for u in units:
+                    work *= 3 if len(u) > 1 else 2
+            else:
+                work = 1 << len(units)
+        sweep = k_pair + k_comb * work
+        dp = n_targets * (k_dp_base + k_dp_unit * len(units))
         out.append((sig, sweep, dp))
     return out
 
@@ -1902,8 +1917,12 @@ class GeneTreeManager:
             flats_by_sig.setdefault(sig, gt.flat_tree)
             members.setdefault(sig, []).append(g_idx)
         tcf = self.tcf
+        # Exact 2-phase short-circuit:
+        # Phase 1 computes unpinned sweep upper bound (sweep_ub >= sweep_exact) without
+        # calling pin_states_. Any signature with sweep_ub <= dp_ms is provably light.
         state = {'st_flat': st_flat, 'flats_by_sig': flats_by_sig, 'clade_ids': clade_ids, 'valid_t': valid_t,
-                 'rule': tcf.unit_rule, 'use_exact': tcf.use_exact, 'weights': tcf.weights, 'cost': AUTO_COST}
+                 'rule': tcf.unit_rule, 'use_exact': tcf.use_exact, 'weights': tcf.weights, 'cost': AUTO_COST,
+                 'use_pins': False}
         donors = [(name, h_id[name]) for name in clade_ids if name in h_id]
         sweep_ms: Dict[bytes, float] = dict.fromkeys(flats_by_sig, 0.0)
         dp_ms: Dict[bytes, float] = dict.fromkeys(flats_by_sig, 0.0)
@@ -1916,6 +1935,23 @@ class GeneTreeManager:
             for sig, sw, dp in rows:
                 sweep_ms[sig] += sw
                 dp_ms[sig] += dp
+        # Phase 2: refine ONLY candidate-heavy signatures with exact pin_states_
+        cand_sigs = [sig for sig in flats_by_sig if dp_ms[sig] < sweep_ms[sig]]
+        if cand_sigs and pinning_is_exact(2, *tcf.weights):
+            cand_flats = {sig: flats_by_sig[sig] for sig in cand_sigs}
+            for sig in cand_sigs:
+                sweep_ms[sig] = 0.0
+                dp_ms[sig] = 0.0
+            state2 = dict(state, flats_by_sig=cand_flats, use_pins=True)
+            min_par2 = (len(donors) + 1
+                        if (not _USE_FORK and self.pool._pool is None
+                            and len(donors) * len(cand_flats) < 12000)
+                        else None)
+            for rows in self.pool.map_unordered(_sweep_route_task, donors, state=state2, desc=None,
+                                                unit="h1", disable=True, min_parallel=min_par2):
+                for sig, sw, dp in rows:
+                    sweep_ms[sig] += sw
+                    dp_ms[sig] += dp
         # Per distinct gene tree: the sweep and the DP both score a de-duplication class once.
         heavy_sigs = [sig for sig in flats_by_sig if dp_ms[sig] < sweep_ms[sig]]
         saving = sum(sweep_ms[sig] - dp_ms[sig] for sig in heavy_sigs)

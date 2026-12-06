@@ -110,7 +110,7 @@ def fill(text: str, ds: dict) -> str:
 
 
 def dataset_groups(spec) -> list:
-    """`datasets` as a list of groups {paths, species_tree, gene_trees, truth, name}."""
+    """`datasets` as a list of groups {paths, species_tree, gene_trees, truth, name, prefix, args}."""
     if spec is None:
         return []
     if isinstance(spec, (str, dict)):
@@ -143,10 +143,12 @@ def glob_name(pattern: str, match: str) -> str:
 
 
 def resolve_datasets(groups: list) -> list:
-    """Every dataset: {name, dir, species_tree, gene_trees, truth (or None)}."""
+    """Every dataset: {name, dir, species_tree, gene_trees, truth (or None), args}."""
     out, seen = [], {}
     for g in groups:
         names = {k: g.get(k, v) for k, v in DEFAULT_FILES.items()}
+        prefix = str(g.get("prefix") or "")
+        ds_args = str(g.get("args") or "")
         candidates = []
         if g.get("paths"):
             for pattern in g["paths"]:
@@ -162,6 +164,8 @@ def resolve_datasets(groups: list) -> list:
             st = Path(expand(names["species_tree"]))
             candidates.append((str(st.parent), g.get("name") or st.parent.name, False))
         for d, name, from_glob in candidates:
+            if prefix:
+                name = f"{prefix}{name}"
             ds = {"name": name, "dir": str(Path(d).resolve())}
             files = {}
             for key in DEFAULT_FILES:
@@ -180,7 +184,8 @@ def resolve_datasets(groups: list) -> list:
             seen.setdefault(name, 1)
             out.append({"name": name, "dir": ds["dir"], "species_tree": str(files["species_tree"].resolve()),
                         "gene_trees": str(files["gene_trees"].resolve()),
-                        "truth": str(files["truth"].resolve()) if files["truth"].is_file() else None})
+                        "truth": str(files["truth"].resolve()) if files["truth"].is_file() else None,
+                        "args": ds_args})
     return out
 
 
@@ -242,10 +247,11 @@ def build_experiment(exp: dict, runs_root: Optional[str]) -> dict:
     timeout = parse_seconds(exp.get("timeout"))
     jobs = []
     for ds in datasets:
+        ds_args = ds.get("args", "")
         for cname, cargs in configs.items():
             for tname, tcmd in tools.items():
                 label = f"{tname}.{cname}" if len(tools) > 1 else cname
-                args = [fill(a, ds) for a in shlex.split(f"{cargs} {common}")]
+                args = [fill(a, ds) for a in shlex.split(f"{cargs} {common} {ds_args}")]
                 if out_tpl:                                  # e.g. "{dataset}/../results/{config}"
                     o = Path(expand(fill(out_tpl, ds).replace("{config}", cname).replace("{tool}", tname)
                                     .replace("{run}", label)))
@@ -264,10 +270,12 @@ def build_experiment(exp: dict, runs_root: Optional[str]) -> dict:
     outs = [j["out"] for j in jobs]
     if len(set(outs)) != len(outs):
         sys.exit("Several jobs would share an output folder: `out` needs {name} (or {dataset}) and {run}.")
-    report = exp.get("report") or {}
+    rep = exp.get("report") or {}
     return {"name": name, "root": str(root), "written": datetime.now().isoformat(timespec="seconds"),
-            "weights": report.get("weights", [1, 1, 1]), "slurm": exp.get("slurm") or {},
-            "experiment": exp, "jobs": jobs}
+            "weights": rep.get("weights", [1, 1, 1]), "slurm": exp.get("slurm") or {},
+            "experiment_file": exp.get("_file"),
+            "report_script": rep.get("script"), "report_args": rep.get("args", ""),
+            "experiment": {k: v for k, v in exp.items() if k != "_file"}, "jobs": jobs}
 
 
 def write_manifest(man: dict) -> Path:
@@ -280,6 +288,8 @@ def write_manifest(man: dict) -> Path:
 
 def experiment_from_args(args) -> dict:
     exp = load_file(Path(args.experiment)) if args.experiment else {}
+    if args.experiment:
+        exp["_file"] = str(Path(args.experiment).resolve())
     if args.name:
         exp["name"] = args.name
     if args.data:
@@ -300,9 +310,105 @@ def experiment_from_args(args) -> dict:
         exp["timeout"] = args.timeout
     if args.out is not None:
         exp["out"] = args.out
+    if getattr(args, "report_script", None) or getattr(args, "report_args", None):
+        rep = dict(exp.get("report") or {})
+        if getattr(args, "report_script", None):
+            rep["script"] = args.report_script
+        if getattr(args, "report_args", None):
+            rep["args"] = " ".join(args.report_args)
+        exp["report"] = rep
     if not exp.get("datasets"):
         sys.exit("Give an experiment file, or --data (and --config) on the command line.")
     return exp
+
+
+def build_report_script_command(man: dict, script: Optional[str] = None, extra_args=None) -> Optional[list]:
+    """Build the command list for an optional post-run benchmark report script.
+
+    Supports placeholders in args: {runs}, {name}, {toml}, {experiment}, {results}, {manifest}.
+    For Python scripts that declare --runs / --toml / --out and when the caller did not pass them
+    (or {runs} / --new), fills those defaults automatically so `--report-script scripts/foo.py`
+    works with minimal or zero boilerplate.
+    """
+    sc = script if script is not None else man.get("report_script")
+    if not sc:
+        return None
+    raw_args = extra_args if extra_args is not None else (man.get("report_args") or "")
+
+    p = Path(expand(sc))
+    script_text = ""
+    if not p.is_absolute():
+        if p.is_file():
+            p = p.resolve()
+        elif (REPO / p).is_file():
+            p = (REPO / p).resolve()
+    if p.is_file():
+        if p.suffix.lower() == ".py":
+            cmd = [sys.executable, str(p)]
+            try:
+                script_text = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                script_text = ""
+        else:
+            cmd = [str(p)]
+    else:
+        parts = shlex.split(expand(sc))
+        if not parts or shutil.which(parts[0]) is None:
+            sys.exit(f"Report script not found: {sc}")
+        cmd = parts
+
+    exp_file = str(man.get("experiment_file") or "")
+    subs = {
+        "{runs}": str(man["root"]),
+        "{name}": str(man["name"]),
+        "{toml}": exp_file,
+        "{experiment}": exp_file,
+        "{results}": str(DEFAULT_RESULTS / man["name"]),
+        "{manifest}": str(Path(man["root"]) / "manifest.json"),
+    }
+    raw_tokens = ([str(x) for x in raw_args] if isinstance(raw_args, list)
+                  else shlex.split(str(raw_args)))
+    joined_raw = " ".join(raw_tokens)
+
+    # Expand placeholders (skip `--toml ""` if no experiment file was used)
+    tokens: list = []
+    i = 0
+    while i < len(raw_tokens):
+        tok = raw_tokens[i]
+        if tok == "--toml" and i + 1 < len(raw_tokens) and raw_tokens[i + 1] in ("{toml}", "{experiment}") and not exp_file:
+            i += 2
+            continue
+        for k, v in subs.items():
+            tok = tok.replace(k, v)
+        tokens.append(tok)
+        i += 1
+
+    has_runs_ref = (
+        any(t in ("--runs", "--new") or t.startswith("--runs=") or t.startswith("--new=") for t in tokens)
+        or any(t == "{runs}" and (j == 0 or raw_tokens[j - 1] != "--out") for j, t in enumerate(raw_tokens))
+    )
+    has_toml_ref = any(t == "--toml" or t.startswith("--toml=") for t in tokens)
+    has_out_ref = any(t == "--out" or t.startswith("--out=") for t in tokens)
+
+    auto_prefix: list = []
+    if not has_runs_ref and "--runs" in script_text:
+        auto_prefix += ["--runs", str(man["root"])]
+    if exp_file and not has_toml_ref and "--toml" in script_text:
+        auto_prefix += ["--toml", exp_file]
+    if not has_out_ref and "--out" in script_text:
+        auto_prefix += ["--out", str(Path(man["root"]) / "report")]
+
+    return cmd + auto_prefix + tokens
+
+
+def run_report_script(man: dict, script: Optional[str] = None, extra_args=None) -> None:
+    cmd = build_report_script_command(man, script=script, extra_args=extra_args)
+    if not cmd:
+        return
+    print(f"\n=== Running report script ===\n  {shlex.join(cmd)}", flush=True)
+    res = subprocess.run(cmd)
+    if res.returncode != 0:
+        sys.exit(f"Report script exited with code {res.returncode}: {shlex.join(cmd)}")
 
 
 # ================================================================================================
@@ -656,6 +762,10 @@ def cmd_run(args):
     if args.dry_run:
         for j in todo:
             print("  " + shlex.join(job_command(j, j["procs"])))
+        if not args.no_report:
+            rcmd = build_report_script_command(man)
+            if rcmd:
+                print("Report script:\n  " + shlex.join(rcmd))
         return
     if todo:
         width = max(len(j["id"]) for j in todo)
@@ -687,6 +797,7 @@ def cmd_run(args):
         pool.shutdown()
     if not args.no_report:
         report(path, weights=None, csv=args.csv, pairs=args.pair, only=args.only)
+        run_report_script(man)
 
 
 def cmd_task(args):
@@ -854,14 +965,24 @@ def discover(root: Path) -> dict:
 
 
 def load_runs(target: Path) -> dict:
+    exp_override = None
+    exp_file = None
     if target.is_file() and target.suffix.lower() in (".toml", ".json") and target.name != "manifest.json":
-        exp = load_file(target)
-        target = Path(expand(exp.get("runs_dir") or DEFAULT_RUNS)).resolve() / exp["name"]
+        exp_file = str(target.resolve())
+        exp_override = load_file(target)
+        target = Path(expand(exp_override.get("runs_dir") or DEFAULT_RUNS)).resolve() / exp_override["name"]
     if target.is_file():
         target = target.parent
     if (target / "manifest.json").exists():
         man = json.loads((target / "manifest.json").read_text())
         man["gen_fail"] = {}
+        if exp_override is not None:
+            man["experiment_file"] = exp_file
+            rep = exp_override.get("report") or {}
+            if rep.get("script"):
+                man["report_script"] = rep["script"]
+            if "args" in rep:
+                man["report_args"] = rep["args"]
         return man
     if not target.is_dir():
         sys.exit(f"No experiment at {target}")
@@ -1064,7 +1185,14 @@ def compare_pair(df, a: str, b: str, meas) -> None:
 
 
 def cmd_report(args):
-    report(Path(args.runs), weights=args.weights, csv=args.csv, pairs=args.pair, only=args.only)
+    target = Path(args.runs)
+    report(target, weights=args.weights, csv=args.csv, pairs=args.pair, only=args.only)
+    if not getattr(args, "no_report_script", False):
+        man = load_runs(target)
+        if target.is_file() and target.suffix.lower() in (".toml", ".json") and target.name != "manifest.json":
+            man.setdefault("experiment_file", str(target.resolve()))
+        extra = " ".join(args.report_args) if args.report_args else None
+        run_report_script(man, script=args.report_script, extra_args=extra)
 
 
 # ================================================================================================
@@ -1098,9 +1226,12 @@ def main(argv=None):
     experiment_args(p)
     p.add_argument("-j", "--jobs", type=int, default=1, help="jobs at a time (default 1; each uses --procs)")
     p.add_argument("--dry-run", action="store_true", help="print the commands only")
-    p.add_argument("--no-report", action="store_true", help="skip the report at the end")
+    p.add_argument("--no-report", action="store_true", help="skip the report (and any report script) at the end")
     p.add_argument("--pair", nargs=2, action="append", metavar=("A", "B"), help="compare two configurations in the report")
     p.add_argument("--csv", help="where the report writes all rows (default results/<name>.csv)")
+    p.add_argument("--report-script", help="benchmark report script to run after jobs finish (overrides [report].script)")
+    p.add_argument("--report-args", action="append", metavar="ARGS",
+                   help='extra arguments for --report-script (repeatable; placeholders: {runs}, {toml}, {name}, {results})')
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("sbatch", help="run the jobs as a SLURM array",
@@ -1127,6 +1258,10 @@ def main(argv=None):
     p.add_argument("--pair", nargs=2, action="append", metavar=("A", "B"), help="compare two configurations")
     p.add_argument("--only", action="append", metavar="PATTERN", help="only these jobs (as for run)")
     p.add_argument("--csv", help="where to write all rows (default results/<name>.csv)")
+    p.add_argument("--report-script", help="benchmark report script to run after the summary table")
+    p.add_argument("--report-args", action="append", metavar="ARGS",
+                   help="extra arguments for --report-script (repeatable; placeholders: {runs}, {toml}, {name}, {results})")
+    p.add_argument("--no-report-script", action="store_true", help="skip any [report].script saved in the experiment")
     p.set_defaults(func=cmd_report)
 
     p = sub.add_parser("task", help=argparse.SUPPRESS)     # one array task (used by the sbatch script)
@@ -1135,7 +1270,20 @@ def main(argv=None):
     p.add_argument("--map")
     p.set_defaults(func=cmd_task)
 
-    args = ap.parse_args(argv)
+    # Normalize `--report-args VALUE` -> `--report-args=VALUE` so values starting with `-`
+    # (e.g. `--report-args "--out report --strict"`) are never misparsed by argparse as flags.
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    norm_argv: list = []
+    idx = 0
+    while idx < len(raw_argv):
+        if raw_argv[idx] == "--report-args" and idx + 1 < len(raw_argv):
+            norm_argv.append(f"--report-args={raw_argv[idx + 1]}")
+            idx += 2
+        else:
+            norm_argv.append(raw_argv[idx])
+            idx += 1
+
+    args = ap.parse_args(norm_argv)
     args.func(args)
 
 

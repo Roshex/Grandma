@@ -294,17 +294,18 @@ def _scores(path):
 
 
 def test_engines_agree(tmp_path):
-    """auto, dp, sweep and pw give the same scores, auto and dp the same maps (alpha* and the count),
-    and grampa is --optim 3, GRAMPA's pathway."""
+    """auto, dp, sw-dp, sw-pw and pw give the same scores, auto, dp and sw-dp the same maps
+    (alpha* and the count), and grampa is --optim 3, GRAMPA's pathway."""
     d = EXAMPLE / "full"
-    for name, opts in (("auto", []), ("dp", ["-e", "dp"]), ("sweep", ["-e", "sweep"]), ("pw", ["-e", "pw"]),
+    for name, opts in (("auto", []), ("dp", ["-e", "dp"]), ("sw-dp", ["-e", "sw-dp"]),
+                       ("sw-pw", ["-e", "sw-pw"]), ("pw", ["-e", "pw"]),
                        ("grampa", ["-e", "grampa"]), ("o3", ["--optim", "3"])):
         grandma("-s", d / "species_tree.tre", "-g", d / "gene_trees.tre", "-o", tmp_path / name,
                 "-m", "single", "-v", "0", *opts)
-    for name in ("dp", "sweep", "pw"):
+    for name in ("dp", "sw-dp", "sw-pw", "pw"):
         assert _scores(tmp_path / name) == _scores(tmp_path / "auto"), name
     det = lambda n: (tmp_path / n / "grandma-detailed.txt").read_text()
-    assert det("auto") == det("dp")
+    assert det("auto") == det("dp") == det("sw-dp")
     for f in ("grandma-scores.txt", "grandma-detailed.txt"):
         assert (tmp_path / "grampa" / f).read_text() == (tmp_path / "o3" / f).read_text()
 

@@ -1,0 +1,54 @@
+# Iterative depth (-m full) engine benchmark:
+# Measures how all 6 `-e` engines (grampa, pw, sw-pw, dp, sw-dp, auto) scale across
+# search depths d = 0, 1, 2, ... as nested multi-copy MUL-trees (c >= 3 copies,
+# base > 2 exact unit states, pinning disabled by Thm. 2.7) accumulate under --nesting model.
+#
+# Usage (from repository root):
+#   python scripts/runner.py run scripts/examples/depth_engine_benchmark.toml
+#   python scripts/depth_benchmark_report.py --runs E:/Repos/Grandma/runs/depth_engine_benchmark \
+#       --toml scripts/examples/depth_engine_benchmark.toml --out depth_benchmark_report --strict
+
+name = "depth_engine_benchmark"
+runs_dir = "E:/Repos/Grandma/runs"
+procs = 10
+# Note: no explicit -c flag so each engine uses its natural cap (15 for grampa/pw/sw-pw/sw-dp;
+# uncapped for dp/auto). Default --nesting model creates multi-target MTs (c >= 3) at depth >= 1.
+common = "--debug --bench -v 3 -m full -i 5 --sample 0"
+
+# 4 dataset bins:
+#   - Taxa Low  (~15 taxa, 250 GTs): kall_250_gts_15_lvs, mb_250_gts_15_lvs
+#   - Taxa High (~40 taxa, 250 GTs): kall_250_gts_40_lvs, mb_250_gts_40_lvs
+#   - GTs Low   (250 GTs, <20 taxa): ding_250_gts_12_lvs, keon_250_gts_18_lvs
+#   - GTs High  (2000 GTs, <20 taxa): ding_2000_gts_12_lvs, keon_2000_gts_18_lvs
+[[datasets]]
+paths = [
+    # Bin 1: Taxa Low (~15 taxa, ~250 GTs)
+    "E:/Repos/Grandma/runs/scale_test/kall_250_gts_15_lvs",
+    "E:/Repos/Grandma/runs/scale_test/mb_250_gts_15_lvs",
+
+    # Bin 2: Taxa High (~40 taxa, ~250 GTs; grows to ~80-120 leaves by depth 3-4)
+    "E:/Repos/Grandma/runs/scale_test/kall_250_gts_40_lvs",
+    "E:/Repos/Grandma/runs/scale_test/mb_250_gts_40_lvs",
+
+    # Bin 3: GT-Volume Low (250 GTs, Taxa < 20)
+    "E:/Repos/Grandma/runs/scale_test/ding_250_gts_12_lvs",
+    "E:/Repos/Grandma/runs/scale_test/keon_250_gts_18_lvs",
+
+    # Bin 4: GT-Volume High (2000 GTs, Taxa < 20)
+    "E:/Repos/Grandma/runs/scale_test/ding_2000_gts_12_lvs",
+    "E:/Repos/Grandma/runs/scale_test/keon_2000_gts_18_lvs",
+]
+
+[configs]
+grampa = "-e grampa"
+pw     = "-e pw"
+sw-pw  = "-e sw-pw"
+dp     = "-e dp"
+sw-dp  = "-e sw-dp"
+auto   = "-e auto"
+
+# Automatically run the depth verification & plotting script once all jobs finish
+# (override with `--report-script` / `--report-args`, or skip with `--no-report`).
+[report]
+script = "scripts/depth_benchmark_report.py"
+args   = "--runs {runs} --toml {toml} --out {runs}/report --strict"

@@ -1,17 +1,13 @@
 import os
 
-# --- CLUSTER ENVIRONMENT SAFETY ---
-# For imports of C-level libraries such as numpy to run in single-threaded mode,
-# allowing Grandma's Process Pool to manage the parallelism without contention.
-# May not be the best idea to set this globally, but TBD.
-# Must appear before any imports of such libraries.
-"""
-os.environ["OMP_NUM_THREADS"] = "1"
-os.environ["OPENBLAS_NUM_THREADS"] = "1"
-os.environ["MKL_NUM_THREADS"] = "1"
-os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
-os.environ["NUMEXPR_NUM_THREADS"] = "1"
-"""
+# --- MULTIPROCESSING / BLAS THREAD SAFETY ---
+# Keep C-level BLAS/OpenMP single-threaded by default so GRANDMA's process pool
+# owns parallelism without N_procs x N_blas thread oversubscription (critical for
+# TargetSweep's xw @ L_S matmul at N >= 60 taxa) and without OpenBLAS fork deadlocks.
+# Uses setdefault so an explicit user override in the environment is respected.
+for _blas_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+                  "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_blas_var, "1")
 
 import sys
 import random
@@ -832,8 +828,21 @@ class Engine:
                         sys.excepthook = prev_hook
             else:
                 # NoDaemonPool lets each worker stand up its own inner pool.
-                with NoDaemonPool(processes=outer_pool_size) as pool:
-                    batch_results = pool.starmap(task_worker, batch_args)
+                _blas_vars = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+                              "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS")
+                _saved_blas = {k: os.environ.get(k) for k in _blas_vars}
+                for _k in _blas_vars:
+                    if not os.environ.get(_k):
+                        os.environ[_k] = "1"
+                try:
+                    with NoDaemonPool(processes=outer_pool_size) as pool:
+                        batch_results = pool.starmap(task_worker, batch_args)
+                finally:
+                    for _k, _v in _saved_blas.items():
+                        if _v is None:
+                            os.environ.pop(_k, None)
+                        else:
+                            os.environ[_k] = _v
         except Exception:
             # Bring every task log of this batch into the main log so the traceback is kept.
             self.flow_logger.log("A task crashed: assimilating batch logs to retrieve the traceback...",
