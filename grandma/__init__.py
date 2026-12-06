@@ -4,7 +4,7 @@ Command line:  grandma -s species.tre -g gene_trees.tre -o out/
 Python:        from grandma import main; main([...], return_results=True)
 """
 
-__version__ = "2.7.1"
+__version__ = "2.8.0"
 
 __all__ = ["__version__", "main"]
 

@@ -83,8 +83,8 @@ grandma -s data/example/notw/species_tree.tre -g data/example/notw/gene_trees.tr
 | `-p N` | Processes (non-positive: all cores) |
 | `-w DUP LOSS` | Duplication and loss weights (default `1 1`) |
 | `-q {equal,harmonic}` | Gene-tree weighting by topology/support harmonic mean (default `equal`) |
-| `-e ENGINE` | How MUL-trees are scored (default `auto`, see below) |
-| `-c N` | Gene-tree group cap (default 15 for the `grampa`, `pw`, `sw-pw` and `sw-dp` engines; none for `auto` and `dp`) |
+| `-e ENGINE` | How MUL-trees are scored (default `mswdp`, see below) |
+| `-c N` | Gene-tree group cap (default 15 for the `grampa`, `pw`, `sw-pw` and `sw-dp` engines; none for `mswdp`, `routed` and `dp`) |
 | `-x FILE` | Ploidy constraints: one `species n` per line, n diploid subgenomes at most (`A 1`: A is at most diploid); the same text can be given directly, e.g. `-x 'A 1'` |
 | `-h1`, `-h2` | Restrict the parental lineages searched |
 | `--nesting {model,rectify,strict_rectify,ignore}` | Nested events in serial and mixed modes (default `model`) |
@@ -102,14 +102,15 @@ grandma -s data/example/notw/species_tree.tre -g data/example/notw/gene_trees.tr
 
 | Engine | Scores | Cap | Maps per gene tree in `grandma-detailed.txt` |
 |---|---|---|---|
-| `auto` (default) | Exact. Each piece of work goes to the faster exact algorithm: per gene tree the target sweep or dynamic programming, per gene tree and MUL-tree enumeration or dynamic programming; when most MUL-trees are to be mapped, one pass that scores and maps | None | Canonical optimal map and the number of ties |
-| `dp` | Exact, pairwise dynamic programming (polynomial in the gene-tree size) | None | As `auto` |
-| `sw-dp` | Exact, target sweep for single-target candidates plus dynamic programming for multi-target (`c >= 3`) candidates and canonical maps | 15 | As `auto` |
+| `mswdp` (default) | Exact, polynomial multi-graft target-swept DP (`TS-DP`, v2.8) for BOTH single-target (`c = 2`) and multi-target (`c >= 3`) candidates with delayed MT construction; deviates to 1-pass pairwise DP only when maps are requested for >70% of all MTs | None (optional `-c`) | Canonical optimal map and the number of ties |
+| `routed` | Exact, 2-step adaptive router: per gene tree target sweep or DP, per pair enumeration or DP; 1-pass pairwise when most MTs are mapped | None | As `mswdp` |
+| `dp` | Exact, pairwise dynamic programming (polynomial in the gene-tree size) | None | As `mswdp` |
+| `sw-dp` | Exact, target sweep for single-target candidates plus dynamic programming for multi-target (`c >= 3`) candidates and canonical maps | 15 | As `mswdp` |
 | `sw-pw` | Exact, target sweep for single-target candidates plus pairwise Gray-code enumeration for multi-target candidates and all-tied maps | 15 | Every tied map |
 | `pw` | Exact, pairwise enumeration | 15 | Every tied map |
 | `grampa` | GRAMPA equivalent (constant unit states, ca. 4% overscore bias against autopolyploid) | 15 | Every tied map |
 
-All engines but `grampa` give the same scores on the gene trees they keep, and `auto`, `dp` and `sw-dp` report the same canonical map + tie-count format. De-duplication of identical gene trees and Gray-code enumeration are always on where they apply. `--optim BITS` (developer) replaces `-e` with an explicit combination of the algorithms: 1 de-duplication, 2 Gray code, 4 target sweep, 8 exact unit states, 16 dynamic programming for pairwise scores and canonical maps (the cap applies; without bit 16 every tied map is listed, with bit 16 the canonical map and tie count are reported).
+All engines but `grampa` give the same scores on the gene trees they keep, and `mswdp`, `routed`, `dp` and `sw-dp` report the same canonical map + tie-count format. De-duplication of identical gene trees and Gray-code enumeration are always on where they apply. `--optim BITS` (developer) replaces `-e` with an explicit combination of the algorithms: 1 de-duplication, 2 Gray code, 4 target sweep, 8 exact unit states, 16 dynamic programming for pairwise scores and canonical maps (the cap applies; without bit 16 every tied map is listed, with bit 16 the canonical map and tie count are reported).
 
 **Outputs** (in `-o`)
 
@@ -197,7 +198,7 @@ The resources can also live in the file's `[slurm]` table (`partition`, `account
 ```
 grandma/           the package (command line: grandma.main:main)
 data/example/      five small simulated datasets (data/example/generate.json)
-scripts/           runner.py (experiments, SLURM), benchmark_report.py (parity checks, tables & scaling plots), depth_benchmark_report.py (-m full per-depth engine scaling & plots), regime_engine_benchmark.py (Regimes 1-5b engine scaling & routing verification plots), exe_compare.py (diff two output folders), examples/ (demo.toml, slurm.toml, depth_engine_benchmark.toml, regime_engine_benchmark.toml)
+scripts/           runner.py (experiments, SLURM), engine_regression_report.py (parity checks, tables & scaling plots), engine_depth_report.py (-m full per-depth engine scaling & plots), engine_regime_report.py (Regimes 1-5b engine scaling & routing verification plots), exe_compare.py (diff two output folders), examples/ (demo.toml, slurm.toml, engine_regression_report.toml, engine_depth_report.toml, engine_regime_report.toml)
 tests/             pytest suite and the proof-check scripts (tests/README.md)
 runs/, results/    experiment outputs and tables (not tracked)
 ```

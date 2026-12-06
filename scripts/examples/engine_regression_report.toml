@@ -96,7 +96,8 @@ optim_29 = "--optim 29"
 optim_30 = "--optim 30"
 optim_31 = "--optim 31"
 auto = "-e auto"
+mswdp = "-e mswdp"
 
 [report]
-script = "scripts/benchmark_report.py"
+script = "scripts/engine_regression_report.py"
 args   = "--new {runs} --old E:/Repos/Grandma/runs/scale_test --toml {toml} --out {runs}/report --strict"

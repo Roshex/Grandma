@@ -77,10 +77,10 @@ import numpy as np
 import pandas as pd
 from ete3 import Tree
 
-ALL_OPTIM_CONFIGS = [f"optim_{i}" for i in range(32)] + ["auto"]
+ALL_OPTIM_CONFIGS = [f"optim_{i}" for i in range(32)] + ["auto", "mswdp"]
 OLD_COMPARABLE_MAX_OPTIM = 15  # Only optim_0..15 are comparable to old scale tests (bit 4 != DP in old)
 CONST_CONFIGS = [f"optim_{i}" for i in range(32) if not (i & 8)]
-EXACT_CONFIGS = [f"optim_{i}" for i in range(32) if (i & 8)] + ["auto"]
+EXACT_CONFIGS = [f"optim_{i}" for i in range(32) if (i & 8)] + ["auto", "mswdp"]
 
 # Exact dataset binning from scripts/graph_scaling_grandma.py
 TAXA_RANGES: Dict[Tuple[int, int], int] = {
@@ -104,6 +104,7 @@ ENGINE_SPECS = [
     ("dp",     "optim_27", "-e dp (exact DP, o27)",          "#9467bd", ":",  "P", 2.1),
     ("sw-dp",  "optim_31", "-e sw-dp (exact sweep+DP, o31)", "#17becf", "-.", "D", 2.1),
     ("auto",   "auto",     "-e auto (exact sweep + DP)",     "#2ca02c", "-",  "*", 2.6),
+    ("mswdp",  "mswdp",    "-e mswdp (multi-graft TS-DP)",   "#e31a1c", "-",  "X", 2.7),
 ]
 
 # Structured 32-optim visual encoding:
@@ -604,7 +605,7 @@ def generate_report(
             new_data[(ds, cfg)] = parse_run(new_root / ds / cfg, is_grampa=False)
         # Also detect optional explicit `-e` named folders if present in new_root
         for ekey, _, _, _, _, _, _ in ENGINE_SPECS:
-            if ekey != "auto":
+            if ekey not in ("auto", "mswdp"):
                 edir = new_root / ds / ekey
                 if edir.is_dir():
                     new_data[(ds, f"engine_{ekey}")] = parse_run(edir, is_grampa=False)

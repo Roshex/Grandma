@@ -51,6 +51,67 @@ FIRST_VALLEY_AFTER_PEAK = False
 
 _INF = float('inf')
 
+def _worker_mswdp_chunk(
+    state: Dict[str, Any],
+    gt_chunk: List[Tuple[int, FlatTree, float]],
+) -> Dict[int, float]:
+    """Score ONE chunk of (de-duplicated) gene trees across all blocks and active donors
+    via Hoisted Multi-Graft Target-Swept DP (Theorems 4.6-4.8, Prop. 4.9).
+
+    Parallelizing across GT chunks keeps donor-invariant fixed-subtree precomputation
+    completely non-duplicated across workers and bounds per-worker memory to O(chunk * n_G * K).
+    """
+    import numpy as np
+    from .core import mswdp_engine
+
+    st_flat: FlatTree = state['st_flat']
+    dup_cost: int = state['dup_cost']
+    loss_cost: int = state['loss_cost']
+    # block_specs: list of (roots, targets_mat, [(h_id, h_sp_ids, [(c_idx, q_pos), ...]), ...])
+    block_specs: List[Tuple] = state['block_specs']
+
+    eng = mswdp_engine(st_flat, dup_cost, loss_cost)
+    node_of_species = eng.S.node_of_species
+
+    # Build sp_of_leaf once per GT in this chunk (shared across all blocks & donors)
+    prepared_gts: List[Tuple[FlatTree, Dict[int, int], float]] = []
+    for _g_idx, gt_flat, weight in gt_chunk:
+        cs = gt_flat.children_start
+        names = gt_flat.node_to_name_id
+        sp_of_leaf: Dict[int, int] = {}
+        for u in range(gt_flat.num_nodes):
+            if cs[u] == cs[u + 1]:
+                sp = names[u]
+                if sp not in node_of_species:
+                    raise RuntimeError(f"gene-tree species id {sp} is absent from the species tree")
+                sp_of_leaf[u] = node_of_species[sp]
+        prepared_gts.append((gt_flat, sp_of_leaf, weight))
+
+    out: Dict[int, float] = {}
+    for roots, targets_mat, donor_entries in block_specs:
+        blk = eng.get_block(roots, targets_mat)
+        K = blk['K']
+        # Donor-invariant fixed-subtree precomputation: ONCE per (GT, block)
+        pre = [eng.precompute_gt_fixed(gf, spm, blk) for gf, spm, _w in prepared_gts]
+
+        for h_id, h_sp_ids, cand_mappings in donor_entries:
+            pcache: Dict = {}
+            tot = np.zeros(K, dtype=np.float64)
+            for (gf, spm, w), (fw, fc) in zip(prepared_gts, pre):
+                vec = eng.score_gt_for_donor(gf, h_id, spm, h_sp_ids, blk, fw, fc, pcache)
+                if w != 1.0:
+                    tot += vec * w
+                else:
+                    tot += vec
+            for c_idx, q_pos in cand_mappings:
+                val = float(tot[q_pos])
+                if not np.isfinite(val):
+                    raise RuntimeError(f"mswdp returned non-finite score for candidate {c_idx}")
+                out[c_idx] = out.get(c_idx, 0.0) + val
+
+    return out
+
+
 def _worker_sweep_single(state: Dict[str, Any], h_item: Tuple[str, int]) -> Tuple[str, 'np.ndarray', 'np.ndarray']:
     """Score every target of ONE donor clade, summed over the (de-duplicated) gene trees.
     Returns only the valid-target entries, so the payload back is a few dozen floats."""
@@ -991,6 +1052,215 @@ class Reconciler:
             precomputed_maps.update(self.recon_lowest_maps(need_maps, mul_trees, gene_trees, registry))
         detailed_res = {i: precomputed_maps[i] for i in target_idxs if i in precomputed_maps}
 
+        return self._finalise(sorted_scores, mul_trees, gene_trees, detailed_res, passed_events,
+                              scores, input_score, valleys, method, meta=meta)
+
+    def run_mswdp(
+        self,
+        mt_space: Tuple[Dict[int, list], List[int], List[int]],
+        st_wrapper: SmrtTree,
+        gene_trees: Dict[int, SmrtTree],
+        registry: NameRegistry,
+        gene_mgr: 'GeneTreeManager',
+        mul_mgr: 'MulTreeManager',
+    ) -> Optional[TaskResult]:
+        """
+        Engine `mswdp`: Unified polynomial Multi-Graft Target-Swept DP (Theorems 4.6-4.8,
+        Proposition 4.9).
+
+        Scores EVERY single-target (c = 2) AND multi-target (c = m + 1 >= 3) candidate
+        directly in vectorized target space without building MUL-trees, collapsing groups,
+        or enumerating (2c - 1)^g allele assignments. Only the winning top-n_best MUL-trees
+        are materialized at the end for exact canonical DP mapping.
+        """
+        import math
+        from .core import PairwiseRecon, SpeciesIndex, decompose_target_blocks
+
+        if registry is None:
+            registry = NameRegistry()
+
+        self._log_modes("mswdp")
+
+        step = "Indexing MUL-tree components"
+        self.logger.report_step(step, "In progress...")
+
+        meta, single, multi = mt_space
+        if not meta:
+            self.logger.log("No candidate placements to evaluate.", 'w')
+
+        # ---------------- 1. species tree ---------------------------------
+        st_wrapper.make_lca(registry)
+        st_flat = st_wrapper.flat_tree
+        self._if_multi_labelled(
+            st_flat, registry,
+            "Engine mswdp requires a singly labelled species tree in the reconciliation "
+            "namespace. This input is multi-labelled - run with --engine dp.", 'e',
+        )
+
+        dup_cost, loss_cost = self.tcf.weights
+        S = SpeciesIndex(st_flat)
+        n2id = st_flat.name_id_to_node_id
+        cs_st = st_flat.children_start
+
+        def st_id(name: str) -> Optional[int]:
+            return n2id.get(registry.get_id(name))
+
+        # Resolve donors and deduplicated target tuples across ALL candidates (single + multi)
+        h_id: Dict[str, int] = {}
+        h_sp_by_id: Dict[int, Set[int]] = {}
+        tuple_to_uid: Dict[Tuple[int, ...], int] = {}
+        unique_tuples: List[Tuple[int, ...]] = []
+        cand_info: List[Tuple[int, int, int]] = []   # (c_idx, h_node_id, unique_tuple_id)
+        tin = S.tin
+
+        for c_idx, (h1_name, matches) in meta.items():
+            hid = h_id.get(h1_name)
+            if hid is None:
+                hid = st_id(h1_name)
+                if hid is None:
+                    continue
+                h_id[h1_name] = hid
+                h_sp_by_id[hid] = {
+                    S.node_of_species[st_flat.node_to_name_id[v]]
+                    for v in range(S.n)
+                    if S.is_desc(v, hid) and cs_st[v] == cs_st[v + 1]
+                }
+            t_ids = [st_id(m.name) for m in matches]
+            if any(t is None for t in t_ids):
+                continue
+            st_tup = tuple(sorted((int(t) for t in t_ids), key=lambda v: tin[v]))
+            uid = tuple_to_uid.get(st_tup)
+            if uid is None:
+                uid = len(unique_tuples)
+                tuple_to_uid[st_tup] = uid
+                unique_tuples.append(st_tup)
+            cand_info.append((c_idx, hid, uid))
+
+        # Forest block decomposition (Theorem 4.6) across all unique single- and multi-target tuples
+        raw_blocks = decompose_target_blocks(S, unique_tuples) if unique_tuples else []
+        # Map each unique_tuple_id -> (block_idx, q_pos)
+        uid_loc: Dict[int, Tuple[int, int]] = {}
+        for b_idx, (_roots, orig_uids, _tmat) in enumerate(raw_blocks):
+            for q_pos, uid in enumerate(orig_uids):
+                uid_loc[uid] = (b_idx, q_pos)
+
+        # Group candidates by (block_idx, h_id) -> [(c_idx, q_pos), ...]
+        by_block_donor: List[Dict[int, List[Tuple[int, int]]]] = [{} for _ in raw_blocks]
+        for c_idx, hid, uid in cand_info:
+            b_idx, q_pos = uid_loc[uid]
+            by_block_donor[b_idx].setdefault(hid, []).append((c_idx, q_pos))
+
+        block_specs: List[Tuple] = []
+        for b_idx, (roots, _orig_uids, tmat) in enumerate(raw_blocks):
+            d_entries = [
+                (hid, h_sp_by_id[hid], cands)
+                for hid, cands in by_block_donor[b_idx].items()
+            ]
+            if d_entries:
+                block_specs.append((roots, tmat, d_entries))
+
+        self.logger.report_step(
+            step,
+            f"Success: {len(h_id)} donor clades, {len(block_specs)} target block(s)",
+        )
+        self.logger.log(
+            f"Engine mswdp: scoring {len(single)} single-target and {len(multi)} multi-target "
+            f"candidates across {len(block_specs)} disjoint block(s) via target-swept DP.",
+            'i',
+        )
+
+        # ---------------- 2. optional explicit cap filtering (-c) ---------------
+        mul_trees: Dict[int, MulTree] = {0: MulTree(mt=st_wrapper)}
+        if self.tcf.group_cap < NO_CAP:
+            if single:
+                _hid_s, clade_ids_s, valid_t_s, _ = self._sweep_index(meta, single, st_flat, n2id, registry)
+                gene_mgr.filter_by_sweep_cap(gene_trees, st_flat, clade_ids_s, _hid_s, valid_t_s, registry)
+                if not gene_trees:
+                    return None
+            if multi:
+                # Preserve exact ENGINE_RULE cap parity when an explicit -c was supplied by the user
+                mul_mgr.build(meta, mul_trees=mul_trees, keep=multi, label='cap-check ')
+                if not gene_mgr.cull(mul_trees, gene_trees, registry):
+                    return None
+                if not gene_trees:
+                    return None
+                self.rep_of = gene_mgr.rep_of
+        else:
+            gene_mgr.write_filtered_trees(gene_trees, {}, max(gene_trees) + 1 if gene_trees else 0)
+            if not gene_trees:
+                return None
+
+        # ---------------- 3. gene-tree de-duplication & input tree (MT 0) -------
+        for gt in gene_trees.values():
+            gt.make_flat(registry)
+        _rep_of, unique_gts, weight_of_rep = self._dedup_views(gene_trees, label="[mswdp]")
+
+        pr = PairwiseRecon(dup_cost, loss_cost, STRICT_TARGETS)
+        st_score = 0.0
+        for g_idx, gt_flat in unique_gts.items():
+            s, _ = pr.reconcile_sl(gt_flat, st_flat, registry=registry)
+            st_score += s * weight_of_rep.get(g_idx, 1.0)
+        all_scores: Dict[int, float] = {0: round(st_score, 3)}
+
+        # ---------------- 4. unified target-swept DP across ALL blocks ----------
+        step = "Sweeping candidate placements"
+        self.logger.report_step(step, "In progress...")
+
+        if block_specs and unique_gts:
+            gt_items = [(g_idx, gt_flat, weight_of_rep.get(g_idx, 1.0))
+                        for g_idx, gt_flat in unique_gts.items()]
+            n_uniq = len(gt_items)
+            n_procs = max(1, self.n_procs)
+            chunk_size = max(1, min(64, math.ceil(n_uniq / n_procs)))
+            chunks = [gt_items[i:i + chunk_size] for i in range(0, n_uniq, chunk_size)]
+
+            # Avoid Windows spawn overhead on tiny inputs where in-process finishes in < 0.5s
+            min_par: Optional[int] = None
+            if not _USE_FORK and self.pool._pool is None and len(h_id) * n_uniq < 12000:
+                min_par = len(chunks) + 1
+
+            worker_state = {
+                'st_flat': st_flat,
+                'dup_cost': dup_cost,
+                'loss_cost': loss_cost,
+                'block_specs': block_specs,
+            }
+            accum: Dict[int, float] = {}
+            for partial in self._imap(_worker_mswdp_chunk, chunks, worker_state,
+                                      desc="# Sweeping  ", unit="chunk", min_parallel=min_par):
+                for c_idx, val in partial.items():
+                    accum[c_idx] = accum.get(c_idx, 0.0) + val
+
+            for c_idx, val in accum.items():
+                all_scores[c_idx] = round(val, 3)
+
+        self.logger.report_step(step, f"Success: scored {len(all_scores) - 1} candidates", full_update=True)
+
+        if self.tcf.mode == "no-st":
+            all_scores.pop(0, None)
+            mul_trees.pop(0, None)
+
+        sorted_scores = sorted(all_scores.items(), key=lambda kv: (kv[1], kv[0]))
+
+        # ---------------- 5. selection & delayed MT construction ----------------
+        n_best = self._resolve_n_best(len(sorted_scores))
+        input_idx = 0 if 0 in mul_trees else None
+
+        scores, input_score, valleys, method = self._distribute_scores(sorted_scores)
+        target_idxs, passed_events = self.select_mts(n_best, sorted_scores, input_idx,
+                                                     input_score, valleys)
+
+        target_idxs_not_built = [i for i in target_idxs if i not in mul_trees]
+        mul_mgr.build(meta, mul_trees=mul_trees, keep=target_idxs_not_built, label='selected ')
+        target_idxs = [i for i in target_idxs if i in mul_trees]
+
+        if target_idxs_not_built:
+            gene_mgr.collapse_groups(
+                {i: mul_trees[i] for i in target_idxs_not_built if i != 0},
+                gene_trees, registry, label='selected ',
+            )
+
+        detailed_res = self.recon_lowest_maps(target_idxs, mul_trees, gene_trees, registry)
         return self._finalise(sorted_scores, mul_trees, gene_trees, detailed_res, passed_events,
                               scores, input_score, valleys, method, meta=meta)
 

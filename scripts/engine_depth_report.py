@@ -49,14 +49,15 @@ except ImportError:
 
 ENGINE_SPECS = [
     # (config_name, display_label, color, linestyle, marker, lw)
-    ("grampa", "-e grampa (const pw)",    "#8c564b", "--", "^", 2.0),
-    ("pw",     "-e pw (exact pw)",        "#ff7f0e", "-.", "s", 2.0),
-    ("sw-pw",  "-e sw-pw (sweep + pw)",   "#1f77b4", "-",  "o", 2.2),
-    ("dp",     "-e dp (exact DP)",        "#9467bd", ":",  "P", 2.1),
-    ("sw-dp",  "-e sw-dp (sweep + DP)",   "#17becf", "-.", "D", 2.2),
-    ("auto",   "-e auto (sweep + DP)",    "#2ca02c", "-",  "*", 2.7),
+    ("grampa", "-e grampa (const pw)",      "#8c564b", "--", "^", 2.0),
+    ("pw",     "-e pw (exact pw)",          "#ff7f0e", "-.", "s", 2.0),
+    ("sw-pw",  "-e sw-pw (sweep + pw)",     "#1f77b4", "-",  "o", 2.2),
+    ("dp",     "-e dp (exact DP)",          "#9467bd", ":",  "P", 2.1),
+    ("sw-dp",  "-e sw-dp (sweep + DP)",     "#17becf", "-.", "D", 2.2),
+    ("auto",   "-e auto (sweep + DP)",      "#2ca02c", "-",  "*", 2.6),
+    ("mswdp",  "-e mswdp (multi-TS-DP)",    "#e31a1c", "-",  "X", 2.7),
 ]
-EXACT_ENGINES = ("pw", "sw-pw", "dp", "sw-dp", "auto")
+EXACT_ENGINES = ("pw", "sw-pw", "dp", "sw-dp", "auto", "mswdp")
 
 
 def load_toml_datasets(toml_path: Optional[Path]) -> Tuple[List[str], List[str]]:

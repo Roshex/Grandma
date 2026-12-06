@@ -51,15 +51,16 @@ except ImportError:
 
 ENGINE_SPECS = [
     # (config_name, short_label, display_label, color)
-    ("grampa", "grampa", "-e grampa (const pw)",  "#8c564b"),
-    ("pw",     "pw",     "-e pw (exact pw)",      "#ff7f0e"),
-    ("sw-pw",  "sw-pw",  "-e sw-pw (sweep+pw)",   "#1f77b4"),
-    ("dp",     "dp",     "-e dp (exact DP)",      "#9467bd"),
-    ("sw-dp",  "sw-dp",  "-e sw-dp (sweep+DP)",   "#17becf"),
-    ("auto",   "auto",   "-e auto (2-step)",      "#2ca02c"),
+    ("grampa", "grampa", "-e grampa (const pw)",      "#8c564b"),
+    ("pw",     "pw",     "-e pw (exact pw)",          "#ff7f0e"),
+    ("sw-pw",  "sw-pw",  "-e sw-pw (sweep+pw)",       "#1f77b4"),
+    ("dp",     "dp",     "-e dp (exact DP)",          "#9467bd"),
+    ("sw-dp",  "sw-dp",  "-e sw-dp (sweep+DP)",       "#17becf"),
+    ("auto",   "auto",   "-e auto (2-step)",          "#2ca02c"),
+    ("mswdp",  "mswdp",  "-e mswdp (multi-TS-DP)",    "#e31a1c"),
 ]
 ENGINE_ORDER = [e[0] for e in ENGINE_SPECS]
-EXACT_ENGINES = ("pw", "sw-pw", "dp", "sw-dp", "auto")
+EXACT_ENGINES = ("pw", "sw-pw", "dp", "sw-dp", "auto", "mswdp")
 
 REGIME_META = [
     # (key, short_title, full_title, expected_auto_behavior)
@@ -448,7 +449,7 @@ def plot_runtime_comparison(df: pd.DataFrame, out_path: Path) -> None:
     ncols = 3
     nrows = int(np.ceil(len(regimes) / ncols))
     fig, axes = plt.subplots(nrows, ncols, figsize=(15.5, 4.7 * nrows), squeeze=False)
-    fig.suptitle("GRANDMA v2.7.1 Engine Runtime Across All 6 Operational Regimes (1 to 5b)",
+    fig.suptitle("GRANDMA Engine Runtime Across All 6 Operational Regimes (1 to 5b)",
                  fontsize=14, fontweight="bold", y=0.985)
 
     color_map = {e[0]: e[3] for e in ENGINE_SPECS}
@@ -476,9 +477,9 @@ def plot_runtime_comparison(df: pd.DataFrame, out_path: Path) -> None:
                 statuses.append("N/A")
 
         bars = ax.bar(x, means, color=[color_map[e] for e in ENGINE_ORDER],
-                      edgecolor=["#111111" if e == "auto" else "#444444" for e in ENGINE_ORDER],
-                      linewidth=[2.0 if e == "auto" else 0.8 for e in ENGINE_ORDER],
-                      alpha=0.88, width=0.64, zorder=3)
+                      edgecolor=["#111111" if e in ("auto", "mswdp") else "#444444" for e in ENGINE_ORDER],
+                      linewidth=[2.0 if e in ("auto", "mswdp") else 0.8 for e in ENGINE_ORDER],
+                      alpha=0.88, width=0.66, zorder=3)
 
         # Overlay individual dataset points if multiple datasets exist in this regime
         if n_ds > 1:
@@ -515,12 +516,12 @@ def plot_runtime_comparison(df: pd.DataFrame, out_path: Path) -> None:
                 label += "\n(AUTO)"
             y_text = val * 1.12 if use_log else val + ax.get_ylim()[1] * 0.02
             ax.text(bar.get_x() + bar.get_width() / 2, y_text, label,
-                    ha="center", va="bottom", fontsize=7.6,
-                    fontweight="bold" if ENGINE_ORDER[i] == "auto" else "normal",
-                    color="#0b5d1e" if ENGINE_ORDER[i] == "auto" else "#222222")
+                    ha="center", va="bottom", fontsize=7.1,
+                    fontweight="bold" if ENGINE_ORDER[i] in ("auto", "mswdp") else "normal",
+                    color="#0b5d1e" if ENGINE_ORDER[i] == "auto" else ("#9e0b0f" if ENGINE_ORDER[i] == "mswdp" else "#222222"))
 
         ax.set_xticks(x)
-        ax.set_xticklabels(ENGINE_ORDER, fontsize=8.8)
+        ax.set_xticklabels(ENGINE_ORDER, fontsize=8.3)
         ax.set_title(f"{title}  (n={n_ds} ds)", fontsize=10.5, fontweight="bold", pad=8)
         ax.set_ylabel("Mean Wall Time (s)" + (" [log]" if use_log else ""), fontsize=9)
         ax.grid(axis="y", linestyle=":", alpha=0.5, zorder=0)
@@ -548,7 +549,7 @@ def plot_auto_ratio_and_heatmap(df: pd.DataFrame, out_path: Path) -> None:
     x = np.arange(len(regimes))
     reg_labels = [REGIME_BY_KEY[r][1] for r in regimes]
     compare_engs = [e for e in ENGINE_SPECS if e[0] != "auto"]
-    markers = {"grampa": "^", "pw": "s", "sw-pw": "o", "dp": "P", "sw-dp": "D"}
+    markers = {"grampa": "^", "pw": "s", "sw-pw": "o", "dp": "P", "sw-dp": "D", "mswdp": "X"}
 
     all_ys: List[float] = []
     for eng, short, disp, col in compare_engs:
@@ -694,7 +695,7 @@ def write_markdown_report(
     out_path: Path,
 ) -> None:
     lines: List[str] = []
-    lines.append("# GRANDMA v2.7.1 Regime-by-Regime Engine Benchmark Report (Regimes 1 to 5b)")
+    lines.append("# GRANDMA Regime-by-Regime Engine Benchmark Report (Regimes 1 to 5b)")
     lines.append("")
     lines.append(f"- **Total runs parsed:** {len(df)} ({int((df['status'] == 'ok').sum())} ok, "
                  f"{int((df['status'] != 'ok').sum())} non-ok)")

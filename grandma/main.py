@@ -182,10 +182,10 @@ class Task:
                     self.ctx.nesting, self.ctx.strict_max, self.ctx.allow_redun, sweep_mode=True)
                 if not mt_space:
                     return self.logger.end_report(), {}
-                if tcf.auto_route and self._maps_for_most(tcf, len(mt_space[0])):
-                    # Engine auto: when maps are wanted for most MUL-trees, the pairwise path,
+                if (tcf.auto_route or tcf.engine == 'mswdp') and self._maps_for_most(tcf, len(mt_space[0])):
+                    # Engine auto / mswdp: when maps are wanted for most MUL-trees, the pairwise path,
                     # which maps as it scores, does once what the sweep would do twice.
-                    self.logger.log("Engine auto: maps are wanted for most MUL-trees, so they are scored "
+                    self.logger.log(f"Engine {tcf.engine}: maps are wanted for most MUL-trees, so they are scored "
                                     "and mapped in one pairwise pass instead of the sweep.", 'i')
                     self.mul_trees = {} if tcf.mode == "no-st" else {0: MulTree(mt=self.spec_tree)}
                     self.mul_mgr.build(mt_space[0], self.mul_trees)
@@ -223,11 +223,16 @@ class Task:
 
         try:
             if mt_space is not None:
-                # Sweep pipeline owns culling: it filters by the group cap itself, then culls
-                # only the MUL-trees it actually builds.
-                step_result = self.reconciler.run_sweep(
-                    mt_space, self.spec_tree, self.gene_trees,
-                    self.registry, self.gene_mgr, self.mul_mgr)
+                # Sweep / mswdp pipeline owns culling: it filters by the group cap itself (if set),
+                # then builds and culls only the MUL-trees it actually selects.
+                if tcf.engine == 'mswdp':
+                    step_result = self.reconciler.run_mswdp(
+                        mt_space, self.spec_tree, self.gene_trees,
+                        self.registry, self.gene_mgr, self.mul_mgr)
+                else:
+                    step_result = self.reconciler.run_sweep(
+                        mt_space, self.spec_tree, self.gene_trees,
+                        self.registry, self.gene_mgr, self.mul_mgr)
                 if step_result is None:
                     # Nothing to score: no candidate placement survived the constraints
                     # (e.g. ploidy priors), or no gene tree survived the cap.
@@ -1223,6 +1228,7 @@ def main(args_list: Optional[List[str]] = None, return_results: bool = False) ->
         # --- CLI PATH ---
         sys.exit(0)
 
+
 if __name__ != "__main__":
     import types as _types
 
@@ -1233,6 +1239,7 @@ if __name__ != "__main__":
             return main(args_list, return_results)
 
     sys.modules[__name__].__class__ = _CallableMainModule
+
 
 if __name__ == "__main__":
     main()

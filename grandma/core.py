@@ -1757,6 +1757,392 @@ def sweep_engine(st_flat: FlatTree, dup_cost: int, loss_cost: int) -> TargetSwee
         _SWEEP_ENGINE.update(eng=eng, st=st_flat)
     return eng
 
+
+# --------------------------------------------------------------------------
+# UNIFIED MULTI-GRAFT TARGET-SWEPT DYNAMIC PROGRAMMING (Engine `mswdp`, v2.8)
+# --------------------------------------------------------------------------
+
+def decompose_target_blocks(
+    S: SpeciesIndex,
+    candidate_tuples: Sequence[Tuple[int, ...]],
+) -> List[Tuple[Tuple[int, ...], List[int], 'np.ndarray']]:
+    """
+    Partition candidate target tuples (each a tuple of m >= 1 pairwise-incomparable
+    node IDs in S) into maximal disjoint copy-blocks (R_1, ..., R_m).
+
+    By Theorem 4.6 (Forest block decomposition), for any m >= 2 the coordinatewise
+    ancestry order on sorted multi-target tuples of a pure-lineage MUL-tree search is
+    always a forest (no subtree isomorphism required). For m = 1, all single targets
+    form one block rooted at S.root.
+
+    Returns a list of (roots_tuple, orig_indices, targets_mat[K, m]) where each
+    block's targets_mat rows are sorted by Euler preorder tin.
+    """
+    by_m: Dict[int, List[Tuple[int, Tuple[int, ...]]]] = {}
+    tin, tout = S.tin, S.tout
+    for orig_idx, tup in enumerate(candidate_tuples):
+        sorted_tup = tuple(sorted(tup, key=lambda v: tin[v]))
+        by_m.setdefault(len(sorted_tup), []).append((orig_idx, sorted_tup))
+
+    blocks: List[Tuple[Tuple[int, ...], List[int], np.ndarray]] = []
+
+    def is_desc(a: int, b: int) -> bool:
+        return tin[b] <= tin[a] <= tout[b]
+
+    for m, items in sorted(by_m.items()):
+        if m == 1:
+            # All single-target placements share the single block rooted at S.root.
+            idxs = [it[0] for it in items]
+            tmat = np.array([it[1] for it in items], dtype=np.int64)
+            blocks.append(((S.root,), idxs, tmat))
+            continue
+
+        # Sort by decreasing subtree size of coordinate 0 so maximal roots arrive first.
+        items_sorted = sorted(items, key=lambda it: -(tout[it[1][0]] - tin[it[1][0]]))
+        block_roots: List[Tuple[int, ...]] = []
+        block_idxs: List[List[int]] = []
+        block_tups: List[List[Tuple[int, ...]]] = []
+
+        for orig_idx, tup in items_sorted:
+            placed = False
+            for bi, roots in enumerate(block_roots):
+                if all(is_desc(tup[k], roots[k]) for k in range(m)):
+                    block_idxs[bi].append(orig_idx)
+                    block_tups[bi].append(tup)
+                    placed = True
+                    break
+            if not placed:
+                block_roots.append(tup)
+                block_idxs.append([orig_idx])
+                block_tups.append([tup])
+
+        for roots, idxs, tups in zip(block_roots, block_idxs, block_tups):
+            blocks.append((roots, idxs, np.array(tups, dtype=np.int64)))
+
+    return blocks
+
+
+class MultiTargetSweepDP:
+    """
+    Exact polynomial-time Multi-Graft Target-Swept Dynamic Programming (Theorems 4.6-4.8,
+    Proposition 4.9).
+
+    Scores a gene tree G against all K candidate placements T_q = (t_{q,1}, ..., t_{q,m})
+    in a disjoint copy-block B = (B_1, ..., B_m) simultaneously, for BOTH single-target
+    (m = 1, c = 2) and multi-target (m >= 2, c = m + 1 >= 3) candidates without building
+    MUL-trees, collapsing groups, or enumerating (2c - 1)^g allele assignments.
+
+    Canonical abstract states per gene-tree node:
+      ('B', w)    : Backbone node w in V(S)
+      ('C', k, y) : Pure graft copy k in {1..m} of donor node y in H
+      ('X', k, w) : GraftMix(k, w) with invariant w <= R_k (else collapsed to 'B')
+    """
+
+    def __init__(self, S: SpeciesIndex, dup_cost: int, loss_cost: int):
+        self.S = S
+        self.dup_cost = dup_cost
+        self.loss_cost = loss_cost
+        self.dc = float(dup_cost)
+        self.lc = float(loss_cost)
+        self.w_dup = self.dc + 2.0 * self.lc
+        self._lca = self._make_lca()
+        self._block_cache: Dict[Tuple, Dict[str, Any]] = {}
+        # Precompute L_S[w, t] = d_S(lca_S(w, t)) once per species tree up to N = 1024.
+        n = S.n
+        if n <= 1024:
+            L = np.empty((n, n), dtype=np.float64)
+            dS = S.depth
+            lca = self._lca
+            for w in range(n):
+                row = L[w]
+                for t in range(n):
+                    row[t] = dS[lca(w, t)]
+            self.L_S: Optional[np.ndarray] = L
+        else:
+            self.L_S = None
+
+    def _make_lca(self) -> Callable[[int, int], int]:
+        S = self.S
+        tin, tout, parent = S.tin, S.tout, S.parent
+
+        def lca(a: int, b: int) -> int:
+            if a == b:
+                return a
+            if tin[a] <= tin[b] <= tout[a]:
+                return a
+            if tin[b] <= tin[a] <= tout[b]:
+                return b
+            x = a
+            while not (tin[x] <= tin[b] <= tout[x]):
+                x = parent[x]
+            return x
+        return lca
+
+    def _is_desc(self, a: int, b: int) -> bool:
+        S = self.S
+        return S.tin[b] <= S.tin[a] <= S.tout[b]
+
+    def get_block(self, roots: Tuple[int, ...], targets_mat: 'np.ndarray') -> Dict[str, Any]:
+        """Return (and cache) precomputed vectorized arrays for a disjoint copy-block."""
+        key = (roots, targets_mat.shape, targets_mat.tobytes())
+        blk = self._block_cache.get(key)
+        if blk is not None:
+            return blk
+
+        S = self.S
+        K, m = targets_mat.shape
+        t_tin = S.tin_np[targets_mat]                          # (K, m)
+        t_tout = S.tout_np[targets_mat]                        # (K, m)
+        t_depth = S.depth_np[targets_mat].astype(np.float64)   # (K, m)
+        tin_col = S.tin_np[:, None, None]                      # (N, 1, 1)
+        shifted = ((t_tin[None, :, :] <= tin_col) & (tin_col <= t_tout[None, :, :])).any(axis=2)
+        bb_depth = S.depth_np[:, None].astype(np.float64) + shifted.astype(np.float64)  # (N, K)
+
+        blk = {
+            'm': m,
+            'K': K,
+            'roots': roots,
+            'targets': targets_mat,
+            't_tin': t_tin,
+            't_tout': t_tout,
+            't_depth': t_depth,
+            'bb_depth': bb_depth,
+            'x_depth_cache': {},
+            'zeros': np.zeros(K, dtype=np.float64),
+        }
+        self._block_cache[key] = blk
+        return blk
+
+    def _x_depth(self, blk: Dict[str, Any], k: int, w: int) -> 'np.ndarray':
+        cache = blk['x_depth_cache']
+        key = (k, w)
+        res = cache.get(key)
+        if res is None:
+            tk = blk['targets'][:, k - 1]
+            if self.L_S is not None:
+                res = self.L_S[w, tk]
+            else:
+                dS = self.S.depth
+                lca = self._lca
+                res = np.array([dS[lca(int(t), w)] for t in tk], dtype=np.float64)
+            cache[key] = res
+        return res
+
+    def _state_depth(self, blk: Dict[str, Any], h: int, st: Tuple) -> 'np.ndarray':
+        kind = st[0]
+        if kind == 'B':
+            return blk['bb_depth'][st[1]]
+        if kind == 'C':
+            return blk['t_depth'][:, st[1] - 1] + (1.0 + self.S.depth[st[2]] - self.S.depth[h])
+        return self._x_depth(blk, st[1], st[2])
+
+    def _combine_states(self, blk: Dict[str, Any], s1: Tuple, s2: Tuple) -> Tuple[Tuple, 'np.ndarray']:
+        S = self.S
+        K = blk['K']
+        roots = blk['roots']
+        lca = self._lca
+        k1, k2 = s1[0], s2[0]
+        if k1 > k2:
+            s1, s2 = s2, s1
+            k1, k2 = k2, k1
+
+        if k1 == 'B' and k2 == 'B':
+            w1, w2 = s1[1], s2[1]
+            w = lca(w1, w2)
+            return ('B', w), np.full(K, 1.0 if (w == w1 or w == w2) else 0.0)
+
+        if k1 == 'C' and k2 == 'C':
+            i, y1 = s1[1], s1[2]
+            j, y2 = s2[1], s2[2]
+            if i == j:
+                y = lca(y1, y2)
+                return ('C', i, y), np.full(K, 1.0 if (y == y1 or y == y2) else 0.0)
+            return ('B', lca(roots[i - 1], roots[j - 1])), blk['zeros']
+
+        if k1 == 'B' and k2 == 'C':
+            w1, k = s1[1], s2[1]
+            Rk = roots[k - 1]
+            if self._is_desc(w1, Rk):
+                tk_tin = blk['t_tin'][:, k - 1]
+                dup = ((S.tin[w1] < tk_tin) & (tk_tin <= S.tout[w1])).astype(np.float64)
+                return ('X', k, w1), dup
+            z = lca(Rk, w1)
+            return ('B', z), np.full(K, 1.0 if z == w1 else 0.0)
+
+        if k1 == 'C' and k2 == 'X':
+            i = s1[1]
+            j = s2[1]
+            if i == j:
+                return s2, np.ones(K, dtype=np.float64)
+            return ('B', lca(roots[i - 1], roots[j - 1])), blk['zeros']
+
+        if k1 == 'B' and k2 == 'X':
+            w1 = s1[1]
+            k, w2 = s2[1], s2[2]
+            Rk = roots[k - 1]
+            if self._is_desc(w1, Rk):
+                w = lca(w1, w2)
+                if w1 == w or w2 == w:
+                    dup = np.ones(K, dtype=np.float64)
+                else:
+                    tk_tin = blk['t_tin'][:, k - 1]
+                    in_strict_w = (S.tin[w] < tk_tin) & (tk_tin <= S.tout[w])
+                    c_w2 = S.child_toward(w, w2)
+                    in_cw2 = (S.tin[c_w2] <= tk_tin) & (tk_tin <= S.tout[c_w2])
+                    dup = (~(in_strict_w & in_cw2)).astype(np.float64)
+                return ('X', k, w), dup
+            z = lca(w1, Rk)
+            return ('B', z), np.full(K, 1.0 if w1 == z else 0.0)
+
+        # X + X
+        i, w1 = s1[1], s1[2]
+        j, w2 = s2[1], s2[2]
+        if i == j:
+            return ('X', i, lca(w1, w2)), np.ones(K, dtype=np.float64)
+        return ('B', lca(roots[i - 1], roots[j - 1])), blk['zeros']
+
+    def _combine_tables(
+        self,
+        blk: Dict[str, Any],
+        h: int,
+        t1: Dict[Tuple, 'np.ndarray'],
+        t2: Dict[Tuple, 'np.ndarray'],
+        pcache: Dict[Tuple, Tuple[Tuple, 'np.ndarray']],
+        collapse_h: bool = False,
+    ) -> Dict[Tuple, 'np.ndarray']:
+        lc = self.lc
+        w_dup = self.w_dup
+        out: Dict[Tuple, np.ndarray] = {}
+        for s1, c1_vec in t1.items():
+            for s2, c2_vec in t2.items():
+                pkey = (collapse_h, s1, s2) if s1 <= s2 else (collapse_h, s2, s1)
+                cached = pcache.get(pkey)
+                if cached is None:
+                    sp, dup_vec = self._combine_states(blk, s1, s2)
+                    if collapse_h and sp[0] == 'X' and self._is_desc(sp[2], h):
+                        Rk = blk['roots'][sp[1] - 1]
+                        sp = ('X', sp[1], h) if self._is_desc(h, Rk) else ('B', self._lca(Rk, h))
+                    d1 = self._state_depth(blk, h, s1)
+                    d2 = self._state_depth(blk, h, s2)
+                    dp = self._state_depth(blk, h, sp)
+                    step = w_dup * dup_vec + lc * (d1 + d2 - 2.0 * dp - 2.0)
+                    pcache[pkey] = (sp, step)
+                else:
+                    sp, step = cached
+                cand = c1_vec + c2_vec + step
+                if sp in out:
+                    np.minimum(out[sp], cand, out=out[sp])
+                else:
+                    out[sp] = cand
+        return out
+
+    def precompute_gt_fixed(
+        self,
+        gt_flat: FlatTree,
+        sp_of_leaf: Dict[int, int],
+        blk: Dict[str, Any],
+    ) -> Tuple[List[int], List['np.ndarray']]:
+        """Donor-invariant fixed-subtree precomputation (Prop. 4.9(a)), once per (G, block)."""
+        cs, cf, post = gt_flat.children_start, gt_flat.children_flat, gt_flat.postorder
+        nn = gt_flat.num_nodes
+        bb_depth = blk['bb_depth']
+        lca = self._lca
+        lc, w_dup = self.lc, self.w_dup
+        zeros = blk['zeros']
+
+        fw = [0] * nn
+        fc: List[np.ndarray] = [zeros] * nn
+        for u in post:
+            a, b = cs[u], cs[u + 1]
+            if a == b:
+                fw[u] = sp_of_leaf[u]
+                fc[u] = zeros
+            else:
+                c1, c2 = cf[a], cf[a + 1]
+                w1, w2 = fw[c1], fw[c2]
+                w = lca(w1, w2)
+                fw[u] = w
+                dup = 1.0 if (w == w1 or w == w2) else 0.0
+                step = (w_dup * dup - 2.0 * lc) + lc * (bb_depth[w1] + bb_depth[w2] - 2.0 * bb_depth[w])
+                fc[u] = fc[c1] + fc[c2] + step
+        return fw, fc
+
+    def score_gt_for_donor(
+        self,
+        gt_flat: FlatTree,
+        h: int,
+        sp_of_leaf: Dict[int, int],
+        h_species: Set[int],
+        blk: Dict[str, Any],
+        fw: List[int],
+        fc: List['np.ndarray'],
+        pcache: Dict[Tuple, Tuple[Tuple, 'np.ndarray']],
+    ) -> 'np.ndarray':
+        """Exact length-K score vector for (h, G) over all candidates in `blk`."""
+        cs, cf, post = gt_flat.children_start, gt_flat.children_flat, gt_flat.postorder
+        nn = gt_flat.num_nodes
+        K, m = blk['K'], blk['m']
+        lc = self.lc
+        zeros = blk['zeros']
+
+        kind = [0] * nn
+        has_any = False
+        for u in post:
+            a, b = cs[u], cs[u + 1]
+            if a == b:
+                if sp_of_leaf[u] in h_species:
+                    kind[u] = 1
+                    has_any = True
+            else:
+                k1, k2 = kind[cf[a]], kind[cf[a + 1]]
+                if k1 or k2:
+                    kind[u] = k1 if k1 == k2 else 2
+
+        root = post[-1]
+        if not has_any:
+            return fc[root] + lc * blk['bb_depth'][fw[root]]
+
+        tables: Dict[int, Dict[Tuple, np.ndarray]] = {}
+        for u in post:
+            ku = kind[u]
+            if ku == 0:
+                continue
+            a, b = cs[u], cs[u + 1]
+            if ku == 1:
+                if a == b:
+                    sp = sp_of_leaf[u]
+                    tbl = {('B', sp): zeros}
+                    for k in range(1, m + 1):
+                        tbl[('C', k, sp)] = zeros
+                    tables[u] = tbl
+                else:
+                    c1, c2 = cf[a], cf[a + 1]
+                    tables[u] = self._combine_tables(blk, h, tables.pop(c1), tables.pop(c2),
+                                                     pcache, collapse_h=True)
+            else:
+                c1, c2 = cf[a], cf[a + 1]
+                t1 = {('B', fw[c1]): fc[c1]} if kind[c1] == 0 else tables.pop(c1)
+                t2 = {('B', fw[c2]): fc[c2]} if kind[c2] == 0 else tables.pop(c2)
+                tables[u] = self._combine_tables(blk, h, t1, t2, pcache, collapse_h=False)
+
+        best = np.full(K, _INF, dtype=np.float64)
+        for st, vec in tables[root].items():
+            np.minimum(best, vec + lc * self._state_depth(blk, h, st), out=best)
+        return best
+
+
+_MSWDP_ENGINE: Dict[str, Any] = {}
+
+
+def mswdp_engine(st_flat: FlatTree, dup_cost: int, loss_cost: int) -> MultiTargetSweepDP:
+    """Single-slot process-local cache for MultiTargetSweepDP, keyed on st_flat identity."""
+    eng = _MSWDP_ENGINE.get('eng')
+    if (eng is None or _MSWDP_ENGINE.get('st') is not st_flat
+            or eng.dup_cost != dup_cost or eng.loss_cost != loss_cost):
+        eng = MultiTargetSweepDP(SpeciesIndex(st_flat), dup_cost, loss_cost)
+        _MSWDP_ENGINE.update(eng=eng, st=st_flat)
+    return eng
+
 # --------------------------------------------------------------------------
 # Traditioal pairwise reconciliation
 # --------------------------------------------------------------------------

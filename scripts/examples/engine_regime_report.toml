@@ -91,9 +91,10 @@ sw-pw  = "-e sw-pw"
 dp     = "-e dp"
 sw-dp  = "-e sw-dp"
 auto   = "-e auto"
+mswdp  = "-e mswdp"
 
 # Automatically run the regime verification & plotting script once all jobs finish
 # (override with `--report-script` / `--report-args`, or skip with `--no-report`).
 [report]
-script = "scripts/regime_engine_benchmark.py"
+script = "scripts/engine_regime_report.py"
 args   = "--runs {runs} --toml {toml} --out {runs}/report --strict"

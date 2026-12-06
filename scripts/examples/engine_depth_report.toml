@@ -46,9 +46,10 @@ sw-pw  = "-e sw-pw"
 dp     = "-e dp"
 sw-dp  = "-e sw-dp"
 auto   = "-e auto"
+mswdp  = "-e mswdp"
 
 # Automatically run the depth verification & plotting script once all jobs finish
 # (override with `--report-script` / `--report-args`, or skip with `--no-report`).
 [report]
-script = "scripts/depth_benchmark_report.py"
+script = "scripts/engine_depth_report.py"
 args   = "--runs {runs} --toml {toml} --out {runs}/report --strict"
