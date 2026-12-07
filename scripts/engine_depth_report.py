@@ -35,9 +35,9 @@ Engine styles, phase buckets & colors, and the ratio/heatmap and phase-breakdown
 come from `engine_report_common.py` (shared with the regime and regression reports).
 
 Usage:
-  python scripts/depth_benchmark_report.py \
+  python scripts/engine_depth_report.py \
       --runs runs/depth_engine_benchmark \
-      --toml scripts/examples/depth_engine_benchmark.toml \
+      --toml scripts/examples/engine_depth_report.toml \
       --out depth_benchmark_report --strict
 """
 
@@ -128,6 +128,7 @@ def parse_depth_task(task_out_dir: Path) -> dict:
         "n_single_mts": 0,
         "n_multi_mts": 0,
         "n_total_mts": 0,
+        "n_gts_kept": np.nan,
         "gts_filtered": 0,
         "auto_sweep_gts": np.nan,
         "auto_dp_gts": np.nan,
@@ -158,6 +159,10 @@ def parse_depth_task(task_out_dir: Path) -> dict:
         if m_tot:
             rec["n_total_mts"] = int(m_tot.group(1))
             rec["n_single_mts"] = rec["n_total_mts"]
+
+    m_kept = re.findall(r"Success:\s+(\d+)\s+gene trees written", txt)
+    if m_kept:
+        rec["n_gts_kept"] = int(m_kept[-1])
 
     m_filt = re.findall(r"Success:\s+(\d+)\s+gts over cap", txt)
     if m_filt:
@@ -240,10 +245,12 @@ def parse_full_run(run_dir: Path, dataset: str, engine: str) -> Tuple[dict, List
             if out_sub.is_dir():
                 by_depth.setdefault(d, []).append(out_sub)
 
+    cum_filtered = 0
     for d in sorted(by_depth):
         sub_recs = [parse_depth_task(p) for p in by_depth[d]]
         # Primary task is d.0; sum any nested-fix subtasks d.1, d.2 into depth d's total time
         p0 = sub_recs[0]
+        cum_filtered += int(p0["gts_filtered"])
         tot_s = float(np.nansum([r["task_total_s"] for r in sub_recs]))
         depth_rows.append({
             "dataset": dataset,
@@ -265,7 +272,9 @@ def parse_full_run(run_dir: Path, dataset: str, engine: str) -> Tuple[dict, List
             "n_single_mts": p0["n_single_mts"],
             "n_multi_mts": p0["n_multi_mts"],
             "n_total_mts": p0["n_total_mts"],
+            "n_gts_kept": p0["n_gts_kept"],
             "gts_filtered": p0["gts_filtered"],
+            "cum_gts_filtered": cum_filtered,
             "auto_sweep_gts": p0["auto_sweep_gts"],
             "auto_dp_gts": p0["auto_dp_gts"],
             "best_score": sub_recs[-1]["best_score"],
@@ -410,9 +419,9 @@ def _make_plots(df_depth: pd.DataFrame, df_runs: pd.DataFrame, plots_dir: Path) 
     xd = np.arange(len(mt_grp))
     w = 0.38
     ax2.bar(xd - w / 2, mt_grp["n_single_mts"], width=w, label="Single-target MTs (c = 2)",
-            color=rc.NEUTRAL_LIGHT, zorder=3)
+            color=rc.BAR_BLUE, zorder=3)
     ax2.bar(xd + w / 2, mt_grp["n_multi_mts"], width=w, label="Multi-target MTs (c >= 3, unpinned)",
-            color=rc.NEUTRAL_DARK, zorder=3)
+            color=rc.BAR_RED, zorder=3)
     ax2.set_xticks(xd)
     ax2.set_xticklabels([f"Depth {int(d)}" for d in mt_grp["depth"]])
     ax2.set_ylabel(f"Mean Candidate MUL-Trees per Depth (-e {prim})")
@@ -509,20 +518,63 @@ def generate_depth_report(runs_root: Path, out_dir: Path, toml_path: Optional[Pa
     n_ok = int(df_runs["complete"].sum()) if not df_runs.empty else 0
     lines.append(f"- Runs complete: **{n_ok} / {len(df_runs)}** across **{len(ds_list)}** dataset(s) and **{len(eng_list)}** engines (`{', '.join(eng_list)}`)")
 
-    # Exact score parity check across exact engines (on identical gene-tree sets, i.e., when gts_filtered == 0)
+    # Exact score parity check across exact engines grouped by cumulative gene-tree cohort.
+    # In `-m full`, capped engines (`pw`, `sw-pw`, `sw-dp`, default cap=15) filter over-cap GTs
+    # at depth 0 and hand off the reduced GT set to depths d >= 1 (where `gts_filtered == 0`
+    # locally even though fewer GTs are active than in uncapped `dp`, `routed`, `mswdp`).
+    # Therefore parity is checked strictly WITHIN each `(cum_gts_filtered, n_gts_kept)` cohort;
+    # cross-cohort differences are reported below as informational cap-induced splits, not errors.
     mismatches = 0
     checked_pairs = 0
+    mismatch_lines: List[str] = []
+    cohort_split_rows: List[Tuple[str, int, str]] = []
     if not df_depth.empty:
-        for (ds, d), grp in df_depth.groupby(["dataset", "depth"]):
-            ex = grp[grp["engine"].isin(EXACT_ENGINES) & (grp["gts_filtered"] == 0) & grp["best_score"].notna()]
-            if len(ex) >= 2:
-                ref_sc = ex.iloc[0]["best_score"]
-                for _, r in ex.iloc[1:].iterrows():
-                    checked_pairs += 1
-                    if abs(float(r["best_score"]) - float(ref_sc)) > 1e-3:
-                        mismatches += 1
-                        lines.append(f"  - MISMATCH at `{ds}` depth {d}: `{r['engine']}`={r['best_score']} vs `{ex.iloc[0]['engine']}`={ref_sc}")
-    lines.append(f"- Exact-engine per-depth score parity (uncapped / 0-filtered depths): **{checked_pairs}** checks, **{mismatches}** mismatches")
+        has_cum = "cum_gts_filtered" in df_depth.columns
+        has_kept = "n_gts_kept" in df_depth.columns
+        for (ds, d), grp in df_depth.groupby(["dataset", "depth"], sort=False):
+            ex = grp[grp["engine"].isin(EXACT_ENGINES) & grp["best_score"].notna()]
+            if ex.empty:
+                continue
+            cohorts: Dict[Tuple[int, int], List[pd.Series]] = {}
+            for _, r in ex.iterrows():
+                cum_f = int(r["cum_gts_filtered"]) if has_cum and pd.notna(r["cum_gts_filtered"]) else int(r["gts_filtered"])
+                kept_n = int(r["n_gts_kept"]) if has_kept and pd.notna(r["n_gts_kept"]) else -1
+                cohorts.setdefault((cum_f, kept_n), []).append(r)
+
+            for (cum_f, kept_n), members in sorted(cohorts.items()):
+                if len(members) >= 2:
+                    ref = members[0]
+                    ref_sc = float(ref["best_score"])
+                    for r in members[1:]:
+                        checked_pairs += 1
+                        if abs(float(r["best_score"]) - ref_sc) > 1e-3:
+                            mismatches += 1
+                            mismatch_lines.append(
+                                f"  - MISMATCH at `{ds}` depth {int(d)} (cohort cum_filtered={cum_f}): "
+                                f"`{r['engine']}`={r['best_score']} vs `{ref['engine']}`={ref_sc}"
+                            )
+
+            if len(cohorts) > 1:
+                parts = []
+                for (cum_f, kept_n), members in sorted(cohorts.items()):
+                    engs_str = ", ".join(str(m["engine"]) for m in members)
+                    sc_vals = sorted({float(m["best_score"]) for m in members})
+                    sc_str = f"{sc_vals[0]:.1f}" if len(sc_vals) == 1 else "/".join(f"{v:.1f}" for v in sc_vals)
+                    kept_tag = f", kept={kept_n}" if kept_n >= 0 else ""
+                    parts.append(f"cum_filt={cum_f}{kept_tag}: `{engs_str}` (score={sc_str})")
+                cohort_split_rows.append((str(ds), int(d), " vs ".join(parts)))
+
+    lines.extend(mismatch_lines)
+    lines.append(
+        f"- Exact-engine per-depth score parity (within identical cumulative-GT cohorts): "
+        f"**{checked_pairs}** checks, **{mismatches}** mismatches"
+    )
+    if cohort_split_rows:
+        lines.append(
+            f"- Cap-induced gene-tree cohort splits (informational, not errors): "
+            f"**{len(cohort_split_rows)}** (dataset, depth) pair(s) where capped (`-c 15`) and uncapped "
+            f"exact engines ran on different cumulative GT sets"
+        )
 
     # Per-depth mean runtime table across engines
     if not df_depth.empty:
@@ -556,6 +608,18 @@ def generate_depth_report(runs_root: Path, out_dir: Path, toml_path: Optional[Pa
                 f"| `-e {c}` | {int(sr['complete'].sum())}/{len(sr)} | "
                 f"{sr['wall_s'].mean():.2f} | {sr['sum_depth_s'].mean():.2f} | {sr['peak_rss_mb'].mean():.1f} |"
             )
+
+    if cohort_split_rows:
+        lines.append("\n## Cap-Induced Cohort Splits (Informational — Not Errors)")
+        lines.append(
+            "In `-m full`, capped engines (`pw`, `sw-pw`, `sw-dp`, default `-c 15`) filter over-cap gene trees "
+            "at earlier depths and hand off the reduced GT set to subsequent depths, whereas uncapped engines "
+            "(`dp`, `routed`, `mswdp`) retain all gene trees. Exact parity is verified strictly within each cohort.\n"
+        )
+        lines.append("| Dataset | Depth | Exact-Engine Cohorts (Cumulative Filtered GTs & Best Score) |")
+        lines.append("| :--- | ---: | :--- |")
+        for ds_name, d_num, desc in cohort_split_rows:
+            lines.append(f"| `{ds_name}` | {d_num} | {desc} |")
 
     _make_plots(df_depth, df_runs, plots_dir)
     md = "\n".join(lines) + "\n"

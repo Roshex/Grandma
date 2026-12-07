@@ -1,22 +1,22 @@
 # Regime-by-Regime Engine Benchmark (Regimes 1 to 5b):
-# Evaluates all 6 `-e` engines (grampa, pw, sw-pw, dp, sw-dp, auto) across the 6 distinct
-# operational regimes that test GRANDMA v2.7.1's 2-step routing and high-map-demand logic,
-# using ONLY empirical datasets from `scale_regression_test.toml` with regime-specific flags
-# (`-c`, `-n`, etc.).
+# Evaluates all 7 `-e` engines (grampa, pw, sw-pw, dp, sw-dp, routed, mswdp) across the 6
+# operational regimes that test GRANDMA v2.8.0's default mswdp engine, 2-step routing (`routed`),
+# and high-map-demand logic, using ONLY empirical datasets from `engine_regression_report.toml`
+# with regime-specific flags (`-c`, `-n`, etc.).
 #
 # Regimes tested:
 #   1  (r1__)  Easy / small (default cap, 0 filtered GTs, small MT space)
-#   2  (r2__)  Large GT volume + natural heavy tail (default cap: 15 vs uncapped dp/auto)
+#   2  (r2__)  Large GT volume + natural heavy tail (default cap: 15 vs uncapped dp/routed/mswdp)
 #   3  (r3__)  Large species tree / huge MT space (40-60 taxa, 5,607-12,955 MTs)
 #   4  (r4__)  Heavy paralogy with raised cap (-c 18: all engines score the same heavy GTs)
 #   5a (r5a__) Moderate high map demand (-n 100: ~14-25% of MTs, below 0.7 threshold)
-#   5b (r5b__) Map ALL MTs (-n -4: 100% map demand, triggers 1-pass pairwise shortcut in auto)
+#   5b (r5b__) Map ALL MTs (-n -4: 100% map demand, triggers 1-pass pairwise shortcut in mswdp/routed)
 #
 # Usage (from repository root):
-#   python scripts/runner.py run scripts/examples/regime_engine_benchmark.toml
-#   python scripts/regime_engine_benchmark.py \
+#   python scripts/runner.py run scripts/examples/engine_regime_report.toml
+#   python scripts/engine_regime_report.py \
 #       --runs E:/Repos/Grandma/runs/regime_engine_benchmark \
-#       --toml scripts/examples/regime_engine_benchmark.toml \
+#       --toml scripts/examples/engine_regime_report.toml \
 #       --out regime_engine_report --strict
 
 name = "regime_engine_benchmark"

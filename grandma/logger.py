@@ -69,7 +69,8 @@ class LogInheritance(NamedTuple):
 class GranLogger:
 
     __slots__ = ['log_file', 'no_log', 'label', 'verbosity', 'debug', 'step_start_time', 'parent_logger',
-                 'bench', 'benchmarks', 'start_time', 'warnings', 'step_active', 'step_buffer', 'step_interrupt', 'pids']
+                 'bench', 'benchmarks', 'start_time', 'warnings', 'step_active', 'step_buffer', 'step_interrupt',
+                 'pids', '_batch_lines']
     
     def __init__(self, log_file: Path, verbosity: int = 4, debug: bool = False,
                  catch_exceptions: bool = True, parent_logger: Optional['GranLogger'] = None,
@@ -104,9 +105,10 @@ class GranLogger:
         self.step_start_time = 0
         self.step_interrupt = True
 
-        # States for Warning Buffering
+        # States for Warning Buffering & batched block file writes
         self.step_active = False
         self.step_buffer = []
+        self._batch_lines: Optional[List[str]] = None
         
         # Ensure dir exists & clear log file
         if not self.no_log:
@@ -117,6 +119,30 @@ class GranLogger:
 
         if catch_exceptions and not self.no_log and self.log_file:
             self.catch_all_exceptions()
+
+    @contextmanager
+    def _file_batch(self):
+        """Coalesce multi-line banner/report file appends into one open/close per logger."""
+        if self._batch_lines is not None:
+            yield
+            return
+        self._batch_lines = []
+        parent_ctx = self.parent_logger._file_batch() if self.parent_logger else None
+        if parent_ctx is not None:
+            parent_ctx.__enter__()
+        try:
+            yield
+        finally:
+            lines = self._batch_lines
+            self._batch_lines = None
+            if lines and not self.no_log and self.log_file:
+                try:
+                    with open(self.log_file, "a") as f:
+                        f.write("".join(lines))
+                except Exception:
+                    pass
+            if parent_ctx is not None:
+                parent_ctx.__exit__(None, None, None)
 
     @contextmanager
     def silenced(self, mute: bool = True):
@@ -225,15 +251,18 @@ class GranLogger:
             if self.parent_logger:
                 self.parent_logger.log(msg, key, to_screen=False, kill_on_error=False, prefix=prefix)
 
-            try:
-                # Append to log file
-                # No fsync: closing the file hands the line to the OS, which keeps it through any
-                # crash of this process (job kills included); fsync per line only cost time on
-                # network file systems.
-                with open(self.log_file, "a") as f:
-                    f.write(formatted_msg + "\n")
-            except Exception:
-                pass # Fail silently if the logger itself crashes, so it doesn't mask the original error
+            if self._batch_lines is not None:
+                self._batch_lines.append(formatted_msg + "\n")
+            else:
+                try:
+                    # Append to log file
+                    # No fsync: closing the file hands the line to the OS, which keeps it through any
+                    # crash of this process (job kills included); fsync per line only cost time on
+                    # network file systems.
+                    with open(self.log_file, "a") as f:
+                        f.write(formatted_msg + "\n")
+                except Exception:
+                    pass # Fail silently if the logger itself crashes, so it doesn't mask the original error
 
         # Screen Output & Buffering
         if to_screen and self.verbosity >= level:
@@ -423,6 +452,10 @@ class GranLogger:
 
     def log_software_banner(self, meta: 'GranMetadata', argv: Optional[List[str]] = None) -> None:
         """Prints the static software info (Authors, DOI, Version)."""
+        with self._file_batch():
+            self._log_software_banner_body(meta, argv)
+
+    def _log_software_banner_body(self, meta: 'GranMetadata', argv: Optional[List[str]] = None) -> None:
         # This replaces the first half of the old print_start_banner
         key = 'i' if self.verbosity == 0 else 's'
         log_ = lambda msg: self.log(msg, key)
@@ -462,6 +495,10 @@ class GranLogger:
 
     def start_info(self, ctx: 'GlobalContext', tcf: 'TaskConfig') -> None:
         """Prints the overarching configuration once at the start of the entire Engine run."""
+        with self._file_batch():
+            self._start_info_body(ctx, tcf)
+
+    def _start_info_body(self, ctx: 'GlobalContext', tcf: 'TaskConfig') -> None:
         key = 'i' if self.verbosity == 0 else 's'
         pad = 38 # was 40, to account for "# " prefix
         
@@ -643,6 +680,10 @@ class GranLogger:
 
     def end_report(self, min_score: int = 0, min_idx: int = 0, min_tree_str: str = "") -> None:
         """Replicates endProg from reconcore.py"""
+        with self._file_batch():
+            return self._end_report_body(min_score, min_idx, min_tree_str)
+
+    def _end_report_body(self, min_score: int = 0, min_idx: int = 0, min_tree_str: str = "") -> None:
         total_time = time.time() - self.start_time
         output_dir = self.log_file.parent
         fn_prefix = self.log_file.stem
@@ -700,6 +741,15 @@ class GranLogger:
                      task_tree_ascii: Optional[str], 
                      is_iter: bool = False, to_plot: bool = False) -> None:
         """Prints the overarching global summary for the entire GRANDMA run."""
+        with self._file_batch():
+            self._final_report_body(final_tree, orig_tree, ret_tree, task_tree_ascii, is_iter, to_plot)
+
+    def _final_report_body(self,
+                     final_tree: 'SmrtTree',
+                     orig_tree: 'Tree',
+                     ret_tree: Optional[Any],
+                     task_tree_ascii: Optional[str], 
+                     is_iter: bool = False, to_plot: bool = False) -> None:
         key = 'i' if self.verbosity == 0 else 's'
         log_ = lambda msg: self.log(msg, key)
 

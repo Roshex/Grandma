@@ -59,9 +59,9 @@ o8..11 = pw, o12..15 = sw-pw, o24..27 = dp, o28..31 = sw-dp); the 3 families wit
 preset get colors no engine uses. Old GRANDMA runs are dashed with hollow markers.
 
 Usage:
-  python scripts/benchmark_report.py --new scale_test_new --old scale_test_old --out analysis/
-  python scripts/benchmark_report.py --new scale_regression_test --old scale_test --toml scale.toml --out analysis/
-  python scripts/benchmark_report.py --new scale_test_new --out analysis/ --strict
+  python scripts/engine_regression_report.py --new scale_test_new --old scale_test_old --out analysis/
+  python scripts/engine_regression_report.py --new scale_regression_test --old scale_test --toml scripts/examples/engine_regression_report.toml --out analysis/
+  python scripts/engine_regression_report.py --new scale_test_new --out analysis/ --strict
 """
 from __future__ import annotations
 
@@ -1432,13 +1432,13 @@ def _make_plots(
         ax1.set_xticklabels([c.replace("optim_", "") for c in ALL_OPTIM_CONFIGS], rotation=60, ha="right", fontsize=8)
         ax1.set_yticks(np.arange(len(plot_ds)))
         ax1.set_yticklabels(ds_short, fontsize=7.5 if len(plot_ds) > 25 else 8.5)
-        ax1.set_xlabel("Configuration (`optim` bitmask 0..31 [16..31 = DP] & `auto`)")
-        ax1.set_title(f"New GRANDMA Runtime Heatmap (log10 s): {len(plot_ds)} Datasets x 33 Configs")
+        ax1.set_xlabel("Configuration (`optim` bitmask 0..31 [16..31 = DP], `routed`, `mswdp`)")
+        ax1.set_title(f"New GRANDMA Runtime Heatmap (log10 s): {len(plot_ds)} Datasets x {len(ALL_OPTIM_CONFIGS)} Configs")
         fig.colorbar(im, ax=ax1, shrink=0.85, label="log10(Total Time [s])")
 
         y_pos = np.arange(len(df_ablation))
         ax2.barh(y_pos - 0.18, df_ablation["median_total_speedup_all"].fillna(0), height=0.35,
-                 label="Median Total Speedup (all pairs)", color=rc.NEUTRAL_DARK, zorder=3)
+                 label="Median Total Speedup (all pairs)", color=rc.BAR_BLUE, zorder=3)
         ax2.barh(y_pos + 0.18, df_ablation["median_recon_speedup_nonsweep"].fillna(0), height=0.35,
                  label="Median Recon Speedup (non-sweep)", color=rc.PHASES[3].color, zorder=3)
         rc.style_ratio_axis(ax2, np.concatenate([df_ablation["median_total_speedup_all"].to_numpy(dtype=float),
@@ -1461,7 +1461,7 @@ def _make_plots(
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(fig_w, 5.4))
         xd = np.arange(len(df_diff))
         dlabels = [short_label(d) for d in df_diff["dataset"]]
-        colors_bar = [rc.NEUTRAL_LIGHT if s else rc.ALERT for s in df_diff["same_best_mt"]]
+        colors_bar = [rc.BAR_BLUE if s else rc.ALERT for s in df_diff["same_best_mt"]]
         ax1.bar(xd, df_diff["best_score_gap"], color=colors_bar)
         ax1.set_xticks(xd)
         ax1.set_xticklabels(dlabels, rotation=55, ha="right", fontsize=7.5 if len(df_diff) > 25 else 8.5)
@@ -1470,7 +1470,7 @@ def _make_plots(
         ax1.grid(axis="y")
 
         pct_lower = 100.0 * df_diff["mts_exact_lt_const"] / df_diff["n_mts"].replace(0, np.nan)
-        ax2.bar(xd, pct_lower, color=rc.NEUTRAL_DARK)
+        ax2.bar(xd, pct_lower, color=rc.BAR_ORANGE)
         ax2.set_xticks(xd)
         ax2.set_xticklabels(dlabels, rotation=55, ha="right", fontsize=7.5 if len(df_diff) > 25 else 8.5)
         ax2.set_ylabel("% of Candidate MTs with Exact < Constant")

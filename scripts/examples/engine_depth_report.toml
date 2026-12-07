@@ -1,12 +1,12 @@
 # Iterative depth (-m full) engine benchmark:
-# Measures how all 6 `-e` engines (grampa, pw, sw-pw, dp, sw-dp, routed, mswdp) scale across
+# Measures how all 7 `-e` engines (grampa, pw, sw-pw, dp, sw-dp, routed, mswdp) scale across
 # search depths d = 0, 1, 2, ... as nested multi-copy MUL-trees (c >= 3 copies,
 # base > 2 exact unit states, pinning disabled by Thm. 2.7) accumulate under --nesting model.
 #
 # Usage (from repository root):
-#   python scripts/runner.py run scripts/examples/depth_engine_benchmark.toml
-#   python scripts/depth_benchmark_report.py --runs E:/Repos/Grandma/runs/depth_engine_benchmark \
-#       --toml scripts/examples/depth_engine_benchmark.toml --out depth_benchmark_report --strict
+#   python scripts/runner.py run scripts/examples/engine_depth_report.toml
+#   python scripts/engine_depth_report.py --runs E:/Repos/Grandma/runs/depth_engine_benchmark \
+#       --toml scripts/examples/engine_depth_report.toml --out depth_benchmark_report --strict
 
 name = "depth_engine_benchmark"
 runs_dir = "E:/Repos/Grandma/runs"

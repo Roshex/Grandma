@@ -7,7 +7,7 @@ Uses the production MulTreeManager, compute_groups, PairwiseRecon and relabellin
 """
 import random, sys, json
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 import tempfile
 from ete3 import Tree
 from grandma.config import TaskConfig

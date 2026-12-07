@@ -1230,18 +1230,23 @@ class SmrtTree:
     @staticmethod
     def unfold_enewick(enewick_str: str) -> Tree:
         """
-        Unfolds an extended Newick (eNewick) string into a standard MUL-tree.
-        This method is a ReticulateTree wrapper that removes reticulation tags
-        and reconstructs the original tree structure.
+        Unfolds an extended Newick (eNewick, Cardona et al. 2008) string into a standard
+        MUL-tree via `multree.reticulate_tree.ReticulateTree` (requires `multree>=1.0.2`).
+        Raises ValueError on undefined, duplicate, or cyclic `#H` references.
         """
         from multree.reticulate_tree import ReticulateTree
-        t = Tree(ReticulateTree(enewick_str).tree.write(format=9), format=1)
-        for n in list(t.traverse("postorder")):
+
+        s = enewick_str.strip()
+        if not s.endswith(";"):
+            s += ";"
+        unfolded = Tree(ReticulateTree(s).tree.write(format=9), format=1)
+        # Suppress any unary wrapper left by an unreferenced `(leaf)#Hk` definition.
+        for n in list(unfolded.traverse("postorder")):
             if not n.is_root() and len(n.children) == 1:
                 n.delete(prevent_nondicotomic=False)
-        while not t.is_leaf() and len(t.children) == 1:
-            t = t.children[0].detach()
-        return t
+        while not unfolded.is_leaf() and len(unfolded.children) == 1:
+            unfolded = unfolded.children[0].detach()
+        return unfolded
 
     def to_mult_str(self, internals: bool=True) -> str:
         name_to_pure = {n.name: n.pure for n in self.ete_tree.traverse()}

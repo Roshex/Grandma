@@ -18,7 +18,7 @@ By using flattened array-based tree structures and O(1) lowest-common-ancestor l
 * **Tunable parsimony scoring:** duplication and loss weights (`-w`), and options to weigh ('q'/'quota') the effect of each gene tree, or node in it, by its support values.
 * **Biologically constrained:** a ploidy file (`-x`) bounds the number of genome copies per species, pruning the search space and preventing impossible reticulations.
 * **Scalability:** GRANDMA handles large genomic datasets natively and needs little to no gene-tree culling ('cap' step).
-* **MUL-tree and network I/O:** a species tree given as a MUL-tree, or as a network in extended Newick (e.g. `((A,(B)#H1),((C,#H1),D));`), is decomposed via exact prime-block A\* peeling over maximal repeated clades; its events are recovered first, after which the search can continue in any mode or stop at `-m st-only` to score it. Every run also exports an ST-compliant extended Newick (`final_enriched_newick.tre`) whose backbone matches the input species tree and round-trips directly back into `-s`.
+* **MUL-tree and network I/O:** a species tree given as a MUL-tree, or as a network in extended Newick (e.g. `((A,(B)#H1),((C,#H1),D));`), is decomposed via exact prime-block A\* peeling over maximal repeated clades (`--recover-peels all`: every peel and every decomposition, as before 2.8); its events are recovered first, after which the search can continue in any mode or stop at `-m st-only` to score it. Every run also exports an ST-compliant extended Newick (`final_enriched_newick.tre`) whose backbone matches the input species tree and round-trips directly back into `-s`.
 * **Input repair:** GRANDMA can repair inputs into a valid format (`-r`, or `-m repair` to only export the repaired trees): bifurcating trees, valid tip names, and exact joint rooting + $O(d^2)$ polytomy resolution via PolytomySolver (`grandma/polsolver.py`, following Lafond et al. 2012/2015, Zheng & Zhang 2014, and ProfileNJ / Noutahi et al. 2016).
 * **Post-run diagnostics (`--orthologies`, `--assess-backbone`):** classify every pair of gene copies per gene tree as paralog, homeolog or ohnolog against the final MUL-tree (`--orthologies`), and test whether an alternative maximal-clade backbone explains the final MUL-tree in fewer reticulations or with a lower singly-labelled parsimony score than the input species tree (`--assess-backbone`).
 * **Simulation:** `--generate` simulates datasets (species tree with events, gene trees with error rates) and runs GRANDMA configurations on them. To continue an interrupted batch, set `"task": "e"` and `"skip_finished": true` in its JSON and rerun the same command: finished executions are skipped. [TESTING ONLY - simulated "true_multree" is NOT guaranteed to fit the GT set exactly]
@@ -95,6 +95,7 @@ grandma -s data/example/notw/species_tree.tre -g data/example/notw/gene_trees.tr
 | `-r [fast,best]` | Repair the inputs (`best`: exact PolytomySolver rooting & polytomy resolution) |
 | `--root NODE` | Root the species tree on the specified node/leaf or comma-separated clade |
 | `--start {auto,N,0}` | A previous run in `-o`: `auto` resumes it from its last saved frontier, `N` redoes it from depth N, `0` (or `--overwrite`) starts over. Without `--start`, a previous run in `-o` stops the program. A resumed run uses the original settings, read from its log |
+| `--recover-peels {min,all}` | MUL-tree or network input: peel maximal repeated clades and keep the fewest-graft decompositions (`min`, default), or every peel and decomposition (`all`; slower, reaches backbones that split a repeated clade; falls back to `min` above 50,000 intermediate trees) |
 | `--assess-backbone` | Post-run check of the final MUL-tree for alternative backbones with fewer events or lower SL parsimony score than the input ST |
 | `--plot`, `--maps`, `--orthologies`, `--bench`, `--debug` | Extra outputs |
 
@@ -108,7 +109,7 @@ grandma -s data/example/notw/species_tree.tre -g data/example/notw/gene_trees.tr
 | `sw-dp` | Exact, target sweep for single-target candidates plus dynamic programming for multi-target (`c >= 3`) candidates and canonical maps | 15 | As `mswdp` |
 | `sw-pw` | Exact, target sweep for single-target candidates plus pairwise Gray-code enumeration for multi-target candidates and all-tied maps | 15 | Every tied map |
 | `pw` | Exact, pairwise enumeration | 15 | Every tied map |
-| `grampa` | GRAMPA equivalent (constant unit states, ca. 4% overscore bias against autopolyploid) | 15 | Every tied map |
+| `grampa` | GRAMPA equivalent (constant unit states, overscore bias against autopolyploid) | 15 | Every tied map |
 
 All engines but `grampa` give the same scores on the gene trees they keep, and `mswdp`, `routed`, `dp` and `sw-dp` report the same canonical map + tie-count format. De-duplication of identical gene trees and Gray-code enumeration are always on where they apply. `--optim BITS` (developer) replaces `-e` with an explicit combination of the algorithms: 1 de-duplication, 2 Gray code, 4 target sweep, 8 exact unit states, 16 dynamic programming for pairwise scores and canonical maps (the cap applies; without bit 16 every tied map is listed, with bit 16 the canonical map and tie count are reported).
 
@@ -214,8 +215,9 @@ If you use GRANDMA in your research, please cite:
 
 Reconciliation-guided polytomy resolution (`-r best`, `grandma/polsolver.py`) implements the exact compressed-species-tree dynamic programming algorithm of PolytomySolver / ProfileNJ:
 
-* *Lafond, M., Swenson, K.M., & El-Mabrouk, N. (2012). An optimal reconciliation algorithm for gene trees with polytomies. BMC Bioinformatics 13(Suppl 19): S10.*
-* *Zheng, Y., & Zhang, L. (2014). Reconciliation with non-binary gene trees revisited. Journal of Computational Biology 21(3): 229-238.*
+* *Lafond, M., Swenson, K.M., & El-Mabrouk, N. (2012). An optimal reconciliation algorithm for gene trees with polytomies. WABI 2012, LNCS 7534: 106-122.*
+* *Zheng, Y., & Zhang, L. (2017). Reconciliation with non-binary gene trees revisited. Journal of the ACM 64(4) (RECOMB 2014).*
+* *Lafond, M., Noutahi, E., & El-Mabrouk, N. (2016). Efficient non-binary gene tree resolution with weighted reconciliation cost. CPM 2016, LIPIcs 54: 14:1-14:12.*
 * *Noutahi, E., Semeria, M., Lafond, M., Seguin, J., Boussau, B., Guéguen, L., El-Mabrouk, N., & Tannier, E. (2016). Efficient Gene Tree Correction Guided by Genome Evolution (ProfileNJ). PLoS ONE 11(8): e0159559.*
 
 ## License

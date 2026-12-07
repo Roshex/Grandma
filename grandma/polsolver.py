@@ -9,11 +9,11 @@ as developed in PolSolver / PolytomySolver / ProfileNJ:
 
   * Lafond, M., Swenson, K. M., & El-Mabrouk, N. (2012).
     "An optimal reconciliation algorithm for gene trees with polytomies."
-    WABI 2012 / BMC Bioinformatics 13(Suppl 19):S10.
+    WABI 2012, LNCS 7534:106-122.
   * Zheng, Y., & Zhang, L. (2014).
     "Reconciliation with non-binary gene trees revisited."
-    RECOMB 2014 / Journal of Computational Biology 21(3):229-238.
-  * Lafond, M., Noutahi, E., & El-Mabrouk, N. (2015); Noutahi, E., Semeria, M.,
+    RECOMB 2014 / Journal of the ACM 64(4), 2017.
+  * Lafond, M., Noutahi, E., & El-Mabrouk, N. (2016), CPM 2016, LIPIcs 54; Noutahi, E., Semeria, M.,
     Lafond, M., Seguin, J., Boussau, B., Guéguen, L., El-Mabrouk, N., & Tannier, E. (2016).
     "Efficient Gene Tree Correction Guided by Genome Evolution" (ProfileNJ / PolytomySolver,
     https://github.com/UdeM-LBIT/profileNJ, GPL-3.0).
@@ -194,7 +194,7 @@ def resolve_single_polytomy(
                     stack.append((edge[0], False))
 
     # 3. Bottom-up DP: M[s][k] = min cost to reconcile children in S_s into k lineages at s.
-    #    Recurrence (Zheng & Zhang 2014 / Lafond et al. 2012, 2015):
+    #    Recurrence (Zheng & Zhang 2014 / Lafond et al. 2012, 2016):
     #      Leaf of S':     C[s][n_s] = 0
     #      Internal of S': C[s][k]   = edge_M[c1][k - n_s] + edge_M[c2][k - n_s]   (k >= n_s)
     #      Dup sweep:      M[s][k]   = min(M[s][k], M[s][k + 1] + dup_cost)        (k = d-1..1)

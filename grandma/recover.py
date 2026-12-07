@@ -36,6 +36,9 @@ Algorithmic architecture of `RecoveryPlan.from_tree` (maximal_only=True, default
     exceeds `max_nodes` at high k, falls back cleanly (setting `is_heuristic=True`) to
     depth-by-depth Beam-A* ranked by (h(T), excess_leaves), guaranteeing polynomial
     O(k * W * |T|) runtime and valid graft paths to M.
+With maximal_only=False (--recover-peels all) the plan is the full breadth-first peel DAG
+over every repeated clade, with every decomposition (the behaviour before 2.8), bounded by
+`max_nodes` (RecoveryError beyond it).
 
 Everything here works on PURE labels (species names, copy tags stripped), through a
 canonical string: a leaf is its species, an internal node is "(" + its children's
@@ -677,6 +680,8 @@ class RecoveryPlan:
         lo, hi = self.n_events
         n_ev = f"{lo}" if lo == hi else f"{lo} to {hi}"
         tag = " [beam heuristic]" if self.is_heuristic else ""
+        if not self.maximal_only:
+            tag += " [all peels]"
         return (f"{n_ev} graft(s) per decomposition, {len(self.backbones)} possible backbone(s), "
                 f"{len(self.nodes)} intermediate trees{tag}")
 

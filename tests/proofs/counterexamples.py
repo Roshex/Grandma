@@ -1,6 +1,6 @@
 """The two pinning counterexamples quoted in the proofs document, checked by brute force and the engine."""
 import sys
-import os; sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))); sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import os; sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))); sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import verify_engine as V
 import pin_search as P
 from ete3 import Tree

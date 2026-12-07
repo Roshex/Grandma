@@ -1,24 +1,27 @@
-"""Short runs of the proof-check scripts (tests/README.md), with the outcome each statement requires.
+"""Short runs of the standalone proof-check scripts in `tests/proofs/`.
 
-The scripts themselves take larger sizes for the full checks, e.g. `python tests/verify_engine.py 1 300`.
+The scripts themselves accept larger sizes for full verification, e.g.:
+    python tests/proofs/verify_engine.py 1 300
 """
+from __future__ import annotations
+
 import json
 import re
 import sys
 
 import pytest
 
-from conftest import TESTS, run
+from conftest import PROOFS, run
 
 pytestmark = pytest.mark.slow
 
 
 def script(name, *args):
-    return run([sys.executable, TESTS / name, *args], cwd=TESTS).stdout
+    return run([sys.executable, PROOFS / name, *args], cwd=PROOFS).stdout
 
 
 def stats_of(out: str) -> dict:
-    """The JSON line of counters a script prints."""
+    """Extract the JSON line of counters printed by a proof script."""
     for line in out.splitlines():
         if line.startswith("{"):
             return json.loads(line)
@@ -90,3 +93,17 @@ def test_cap_search_runs():
     """Exploratory search for gene trees whose cap metric grows with depth."""
     stats = stats_of(script("cap_search.py", "1", "10"))
     assert stats["trials"] == 10
+
+
+def test_polytomy_solver_vs_brute_force():
+    """Prop. 9.1: joint rooting and polytomy resolution reach the brute-force optimum over every
+    rooted binary refinement (verify_polsolver.py)."""
+    stats = stats_of(script("verify_polsolver.py", "1", "40"))
+    assert stats["trials"] == 40 and stats["mismatch_BAD"] == 0, stats
+
+
+def test_recovery_astar_vs_bfs():
+    """Prop. 5.8: the prime-block A* reports exactly the minimum-graft backbones, and their graft
+    count, of a plain breadth-first search over maximal peels (verify_recovery_astar.py)."""
+    stats = stats_of(script("verify_recovery_astar.py", "1", "60"))
+    assert stats["trees"] > 0 and stats["mismatch_BAD"] == 0, stats

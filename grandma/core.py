@@ -1908,6 +1908,7 @@ class MultiTargetSweepDP:
             't_depth': t_depth,
             'bb_depth': bb_depth,
             'x_depth_cache': {},
+            'bx_cache': {},
             'zeros': np.zeros(K, dtype=np.float64),
         }
         self._block_cache[key] = blk
@@ -1936,9 +1937,10 @@ class MultiTargetSweepDP:
             return blk['t_depth'][:, st[1] - 1] + (1.0 + self.S.depth[st[2]] - self.S.depth[h])
         return self._x_depth(blk, st[1], st[2])
 
-    def _combine_states(self, blk: Dict[str, Any], s1: Tuple, s2: Tuple) -> Tuple[Tuple, 'np.ndarray']:
+    def _combine_states(self, blk: Dict[str, Any], s1: Tuple, s2: Tuple) -> Tuple[Tuple, Any]:
+        """Returns (combined_state, dup) where dup is either a Python float (0.0/1.0,
+        avoiding length-K array allocation) or a length-K float64 ndarray."""
         S = self.S
-        K = blk['K']
         roots = blk['roots']
         lca = self._lca
         k1, k2 = s1[0], s2[0]
@@ -1949,15 +1951,15 @@ class MultiTargetSweepDP:
         if k1 == 'B' and k2 == 'B':
             w1, w2 = s1[1], s2[1]
             w = lca(w1, w2)
-            return ('B', w), np.full(K, 1.0 if (w == w1 or w == w2) else 0.0)
+            return ('B', w), (1.0 if (w == w1 or w == w2) else 0.0)
 
         if k1 == 'C' and k2 == 'C':
             i, y1 = s1[1], s1[2]
             j, y2 = s2[1], s2[2]
             if i == j:
                 y = lca(y1, y2)
-                return ('C', i, y), np.full(K, 1.0 if (y == y1 or y == y2) else 0.0)
-            return ('B', lca(roots[i - 1], roots[j - 1])), blk['zeros']
+                return ('C', i, y), (1.0 if (y == y1 or y == y2) else 0.0)
+            return ('B', lca(roots[i - 1], roots[j - 1])), 0.0
 
         if k1 == 'B' and k2 == 'C':
             w1, k = s1[1], s2[1]
@@ -1967,14 +1969,14 @@ class MultiTargetSweepDP:
                 dup = ((S.tin[w1] < tk_tin) & (tk_tin <= S.tout[w1])).astype(np.float64)
                 return ('X', k, w1), dup
             z = lca(Rk, w1)
-            return ('B', z), np.full(K, 1.0 if z == w1 else 0.0)
+            return ('B', z), (1.0 if z == w1 else 0.0)
 
         if k1 == 'C' and k2 == 'X':
             i = s1[1]
             j = s2[1]
             if i == j:
-                return s2, np.ones(K, dtype=np.float64)
-            return ('B', lca(roots[i - 1], roots[j - 1])), blk['zeros']
+                return s2, 1.0
+            return ('B', lca(roots[i - 1], roots[j - 1])), 0.0
 
         if k1 == 'B' and k2 == 'X':
             w1 = s1[1]
@@ -1983,7 +1985,7 @@ class MultiTargetSweepDP:
             if self._is_desc(w1, Rk):
                 w = lca(w1, w2)
                 if w1 == w or w2 == w:
-                    dup = np.ones(K, dtype=np.float64)
+                    dup: Any = 1.0
                 else:
                     tk_tin = blk['t_tin'][:, k - 1]
                     in_strict_w = (S.tin[w] < tk_tin) & (tk_tin <= S.tout[w])
@@ -1992,14 +1994,58 @@ class MultiTargetSweepDP:
                     dup = (~(in_strict_w & in_cw2)).astype(np.float64)
                 return ('X', k, w), dup
             z = lca(w1, Rk)
-            return ('B', z), np.full(K, 1.0 if w1 == z else 0.0)
+            return ('B', z), (1.0 if w1 == z else 0.0)
 
         # X + X
         i, w1 = s1[1], s1[2]
         j, w2 = s2[1], s2[2]
         if i == j:
-            return ('X', i, lca(w1, w2)), np.ones(K, dtype=np.float64)
-        return ('B', lca(roots[i - 1], roots[j - 1])), blk['zeros']
+            return ('X', i, lca(w1, w2)), 1.0
+        return ('B', lca(roots[i - 1], roots[j - 1])), 0.0
+
+    def _step_for_pair(
+        self,
+        blk: Dict[str, Any],
+        h: int,
+        s1: Tuple,
+        s2: Tuple,
+        pcache: Dict[Tuple, Tuple[Tuple, 'np.ndarray']],
+        collapse_h: bool,
+    ) -> Tuple[Tuple, 'np.ndarray']:
+        """Look up or compute (combined_state, step_vec) for (s1, s2).
+        Donor-invariant B/X transitions (collapse_h=False and neither state is 'C')
+        are shared across ALL donors in blk['bx_cache']."""
+        use_bx = (not collapse_h) and (s1[0] != 'C') and (s2[0] != 'C')
+        if use_bx:
+            bx_cache = blk['bx_cache']
+            pkey = (s1, s2) if s1 <= s2 else (s2, s1)
+            cached = bx_cache.get(pkey)
+            if cached is not None:
+                return cached
+            sp, dup = self._combine_states(blk, s1, s2)
+            d1 = self._state_depth(blk, h, s1)
+            d2 = self._state_depth(blk, h, s2)
+            dp = self._state_depth(blk, h, sp)
+            step = (self.w_dup * dup - 2.0 * self.lc) + self.lc * (d1 + d2 - 2.0 * dp)
+            res = (sp, step)
+            bx_cache[pkey] = res
+            return res
+
+        pkey = (collapse_h, s1, s2) if s1 <= s2 else (collapse_h, s2, s1)
+        cached = pcache.get(pkey)
+        if cached is not None:
+            return cached
+        sp, dup = self._combine_states(blk, s1, s2)
+        if collapse_h and sp[0] == 'X' and self._is_desc(sp[2], h):
+            Rk = blk['roots'][sp[1] - 1]
+            sp = ('X', sp[1], h) if self._is_desc(h, Rk) else ('B', self._lca(Rk, h))
+        d1 = self._state_depth(blk, h, s1)
+        d2 = self._state_depth(blk, h, s2)
+        dp = self._state_depth(blk, h, sp)
+        step = (self.w_dup * dup - 2.0 * self.lc) + self.lc * (d1 + d2 - 2.0 * dp)
+        res = (sp, step)
+        pcache[pkey] = res
+        return res
 
     def _combine_tables(
         self,
@@ -2010,31 +2056,104 @@ class MultiTargetSweepDP:
         pcache: Dict[Tuple, Tuple[Tuple, 'np.ndarray']],
         collapse_h: bool = False,
     ) -> Dict[Tuple, 'np.ndarray']:
-        lc = self.lc
-        w_dup = self.w_dup
         out: Dict[Tuple, np.ndarray] = {}
+        bx_cache = blk['bx_cache']
+        zeros = blk['zeros']
         for s1, c1_vec in t1.items():
+            c1_zero = (c1_vec is zeros)
+            s1_nc = (not collapse_h) and (s1[0] != 'C')
             for s2, c2_vec in t2.items():
-                pkey = (collapse_h, s1, s2) if s1 <= s2 else (collapse_h, s2, s1)
-                cached = pcache.get(pkey)
-                if cached is None:
-                    sp, dup_vec = self._combine_states(blk, s1, s2)
-                    if collapse_h and sp[0] == 'X' and self._is_desc(sp[2], h):
-                        Rk = blk['roots'][sp[1] - 1]
-                        sp = ('X', sp[1], h) if self._is_desc(h, Rk) else ('B', self._lca(Rk, h))
-                    d1 = self._state_depth(blk, h, s1)
-                    d2 = self._state_depth(blk, h, s2)
-                    dp = self._state_depth(blk, h, sp)
-                    step = w_dup * dup_vec + lc * (d1 + d2 - 2.0 * dp - 2.0)
-                    pcache[pkey] = (sp, step)
-                else:
+                if s1_nc and s2[0] != 'C':
+                    pkey = (s1, s2) if s1 <= s2 else (s2, s1)
+                    cached = bx_cache.get(pkey)
+                    if cached is None:
+                        cached = self._step_for_pair(blk, h, s1, s2, pcache, False)
                     sp, step = cached
-                cand = c1_vec + c2_vec + step
-                if sp in out:
-                    np.minimum(out[sp], cand, out=out[sp])
+                else:
+                    pkey = (collapse_h, s1, s2) if s1 <= s2 else (collapse_h, s2, s1)
+                    cached = pcache.get(pkey)
+                    if cached is None:
+                        cached = self._step_for_pair(blk, h, s1, s2, pcache, collapse_h)
+                    sp, step = cached
+                if c1_zero:
+                    cand = step.copy() if c2_vec is zeros else (c2_vec + step)
+                elif c2_vec is zeros:
+                    cand = c1_vec + step
+                else:
+                    cand = c1_vec + c2_vec + step
+                prev = out.get(sp)
+                if prev is not None:
+                    np.minimum(prev, cand, out=prev)
                 else:
                     out[sp] = cand
         return out
+
+    def _combine_fixed_and_table(
+        self,
+        blk: Dict[str, Any],
+        h: int,
+        w_fix: int,
+        c_fix: 'np.ndarray',
+        t_mov: Dict[Tuple, 'np.ndarray'],
+        pcache: Dict[Tuple, Tuple[Tuple, 'np.ndarray']],
+    ) -> Dict[Tuple, 'np.ndarray']:
+        """Fast path for kind=2 nodes where one child is kind=0 (single fixed backbone state)."""
+        s1 = ('B', w_fix)
+        out: Dict[Tuple, np.ndarray] = {}
+        bx_cache = blk['bx_cache']
+        zeros = blk['zeros']
+        fix_zero = (c_fix is zeros)
+        for s2, c2_vec in t_mov.items():
+            if s2[0] != 'C':
+                pkey = (s1, s2) if s1 <= s2 else (s2, s1)
+                cached = bx_cache.get(pkey)
+                if cached is None:
+                    cached = self._step_for_pair(blk, h, s1, s2, pcache, False)
+                sp, step = cached
+            else:
+                pkey = (False, s1, s2) if s1 <= s2 else (False, s2, s1)
+                cached = pcache.get(pkey)
+                if cached is None:
+                    cached = self._step_for_pair(blk, h, s1, s2, pcache, False)
+                sp, step = cached
+            if fix_zero:
+                cand = step.copy() if c2_vec is zeros else (c2_vec + step)
+            elif c2_vec is zeros:
+                cand = c_fix + step
+            else:
+                cand = c_fix + c2_vec + step
+            prev = out.get(sp)
+            if prev is not None:
+                np.minimum(prev, cand, out=prev)
+            else:
+                out[sp] = cand
+        return out
+
+    @staticmethod
+    def prepare_gt(
+        gt_flat: FlatTree,
+        sp_of_leaf: Dict[int, int],
+    ) -> Tuple[Dict[int, List[int]], List[int], List[int]]:
+        """Donor- and block-invariant GT structural index: (leaves_by_sp, parent, post_rank)."""
+        cs, cf, post = gt_flat.children_start, gt_flat.children_flat, gt_flat.postorder
+        nn = gt_flat.num_nodes
+        parent = [-1] * nn
+        post_rank = [0] * nn
+        leaves_by_sp: Dict[int, List[int]] = {}
+        for rank, u in enumerate(post):
+            post_rank[u] = rank
+            a, b = cs[u], cs[u + 1]
+            if a == b:
+                sp = sp_of_leaf[u]
+                lst = leaves_by_sp.get(sp)
+                if lst is None:
+                    leaves_by_sp[sp] = [u]
+                else:
+                    lst.append(u)
+            else:
+                parent[cf[a]] = u
+                parent[cf[a + 1]] = u
+        return leaves_by_sp, parent, post_rank
 
     def precompute_gt_fixed(
         self,
@@ -2064,7 +2183,13 @@ class MultiTargetSweepDP:
                 fw[u] = w
                 dup = 1.0 if (w == w1 or w == w2) else 0.0
                 step = (w_dup * dup - 2.0 * lc) + lc * (bb_depth[w1] + bb_depth[w2] - 2.0 * bb_depth[w])
-                fc[u] = fc[c1] + fc[c2] + step
+                c1_v, c2_v = fc[c1], fc[c2]
+                if c1_v is zeros:
+                    fc[u] = step if c2_v is zeros else (c2_v + step)
+                elif c2_v is zeros:
+                    fc[u] = c1_v + step
+                else:
+                    fc[u] = c1_v + c2_v + step
         return fw, fc
 
     def score_gt_for_donor(
@@ -2077,6 +2202,9 @@ class MultiTargetSweepDP:
         fw: List[int],
         fc: List['np.ndarray'],
         pcache: Dict[Tuple, Tuple[Tuple, 'np.ndarray']],
+        gt_meta: Optional[Tuple[Dict[int, List[int]], List[int], List[int]]] = None,
+        base_vec: Optional['np.ndarray'] = None,
+        mov_leaves: Optional[List[int]] = None,
     ) -> 'np.ndarray':
         """Exact length-K score vector for (h, G) over all candidates in `blk`."""
         cs, cf, post = gt_flat.children_start, gt_flat.children_flat, gt_flat.postorder
@@ -2084,7 +2212,97 @@ class MultiTargetSweepDP:
         K, m = blk['K'], blk['m']
         lc = self.lc
         zeros = blk['zeros']
+        root = post[-1]
 
+        if gt_meta is not None:
+            leaves_by_sp, parent, post_rank = gt_meta
+            if mov_leaves is None:
+                mov_leaves = []
+                for sp in h_species:
+                    lst = leaves_by_sp.get(sp)
+                    if lst is not None:
+                        mov_leaves.extend(lst)
+            if not mov_leaves:
+                return base_vec if base_vec is not None else (fc[root] + lc * blk['bb_depth'][fw[root]])
+
+            # Ultra-fast exact path for m == 1 with a single movable leaf u*:
+            # Copy-0 branch stays ('B', fw[v]) all the way to root (= base_vec),
+            # while copy-1 carries ONE single state up the ancestor chain!
+            if m == 1 and len(mov_leaves) == 1:
+                u0 = mov_leaves[0]
+                bvec = base_vec if base_vec is not None else (fc[root] + lc * blk['bb_depth'][fw[root]])
+                cur_st: Tuple = ('C', 1, sp_of_leaf[u0])
+                if u0 == root:
+                    return np.minimum(bvec, lc * self._state_depth(blk, h, cur_st))
+                cur_cost: np.ndarray = zeros
+                step_fn = self._step_for_pair
+                u = u0
+                p = parent[u]
+                while p != -1:
+                    a = cs[p]
+                    c1, c2 = cf[a], cf[a + 1]
+                    sib = c2 if c1 == u else c1
+                    cur_st, step = step_fn(blk, h, ('B', fw[sib]), cur_st, pcache, False)
+                    fsib = fc[sib]
+                    if cur_cost is zeros:
+                        cur_cost = step if fsib is zeros else (fsib + step)
+                    elif fsib is zeros:
+                        cur_cost = cur_cost + step
+                    else:
+                        cur_cost = cur_cost + fsib + step
+                    u = p
+                    p = parent[u]
+                return np.minimum(bvec, cur_cost + lc * self._state_depth(blk, h, cur_st))
+
+            # Sparse active-ancestor walk when very few movable leaves are present in G:
+            if len(mov_leaves) <= 6 and len(mov_leaves) * 8 <= nn:
+                active_set: Set[int] = set(mov_leaves)
+                for u in mov_leaves:
+                    p = parent[u]
+                    while p != -1 and p not in active_set:
+                        active_set.add(p)
+                        p = parent[p]
+                active_nodes = sorted(active_set, key=post_rank.__getitem__)
+                kind_map: Dict[int, int] = {}
+                tables: Dict[int, Dict[Tuple, np.ndarray]] = {}
+                for u in active_nodes:
+                    a, b = cs[u], cs[u + 1]
+                    if a == b:
+                        kind_map[u] = 1
+                        sp = sp_of_leaf[u]
+                        tbl = {('B', sp): zeros}
+                        for k in range(1, m + 1):
+                            tbl[('C', k, sp)] = zeros
+                        tables[u] = tbl
+                    else:
+                        c1, c2 = cf[a], cf[a + 1]
+                        k1 = kind_map.get(c1, 0)
+                        k2 = kind_map.get(c2, 0)
+                        if k1 == 1 and k2 == 1:
+                            kind_map[u] = 1
+                            tables[u] = self._combine_tables(
+                                blk, h, tables.pop(c1), tables.pop(c2), pcache, collapse_h=True
+                            )
+                        else:
+                            kind_map[u] = 2
+                            if k1 == 0:
+                                tables[u] = self._combine_fixed_and_table(
+                                    blk, h, fw[c1], fc[c1], tables.pop(c2), pcache
+                                )
+                            elif k2 == 0:
+                                tables[u] = self._combine_fixed_and_table(
+                                    blk, h, fw[c2], fc[c2], tables.pop(c1), pcache
+                                )
+                            else:
+                                tables[u] = self._combine_tables(
+                                    blk, h, tables.pop(c1), tables.pop(c2), pcache, collapse_h=False
+                                )
+                best = np.full(K, _INF, dtype=np.float64)
+                for st, vec in tables[root].items():
+                    np.minimum(best, vec + lc * self._state_depth(blk, h, st), out=best)
+                return best
+
+        # Dense postorder path (large donor clade covering >25% of G, or no gt_meta passed)
         kind = [0] * nn
         has_any = False
         for u in post:
@@ -2098,11 +2316,10 @@ class MultiTargetSweepDP:
                 if k1 or k2:
                     kind[u] = k1 if k1 == k2 else 2
 
-        root = post[-1]
         if not has_any:
-            return fc[root] + lc * blk['bb_depth'][fw[root]]
+            return base_vec if base_vec is not None else (fc[root] + lc * blk['bb_depth'][fw[root]])
 
-        tables: Dict[int, Dict[Tuple, np.ndarray]] = {}
+        tables = {}
         for u in post:
             ku = kind[u]
             if ku == 0:
@@ -2121,9 +2338,19 @@ class MultiTargetSweepDP:
                                                      pcache, collapse_h=True)
             else:
                 c1, c2 = cf[a], cf[a + 1]
-                t1 = {('B', fw[c1]): fc[c1]} if kind[c1] == 0 else tables.pop(c1)
-                t2 = {('B', fw[c2]): fc[c2]} if kind[c2] == 0 else tables.pop(c2)
-                tables[u] = self._combine_tables(blk, h, t1, t2, pcache, collapse_h=False)
+                k1, k2 = kind[c1], kind[c2]
+                if k1 == 0:
+                    tables[u] = self._combine_fixed_and_table(
+                        blk, h, fw[c1], fc[c1], tables.pop(c2), pcache
+                    )
+                elif k2 == 0:
+                    tables[u] = self._combine_fixed_and_table(
+                        blk, h, fw[c2], fc[c2], tables.pop(c1), pcache
+                    )
+                else:
+                    tables[u] = self._combine_tables(
+                        blk, h, tables.pop(c1), tables.pop(c2), pcache, collapse_h=False
+                    )
 
         best = np.full(K, _INF, dtype=np.float64)
         for st, vec in tables[root].items():

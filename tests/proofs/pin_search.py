@@ -13,7 +13,7 @@ Usage: python pin_search.py <seed> <n_trees>
 """
 import sys, random, json
 from collections import Counter
-import os; sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))); sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import os; sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))); sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import verify_engine as V
 from ete3 import Tree
 from grandma.models import SmrtTree, NameRegistry

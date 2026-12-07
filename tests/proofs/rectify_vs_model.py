@@ -20,7 +20,7 @@ strict_rectify must equal model when t's lineage is internal, and place nothing 
 import random, sys, json, tempfile
 from pathlib import Path
 from types import SimpleNamespace
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 from ete3 import Tree
 from grandma.config import TaskConfig
 from grandma.logger import GranLogger

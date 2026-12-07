@@ -4,7 +4,7 @@ import os, sys, glob, json, re
 from pathlib import Path
 from collections import Counter
 from ete3 import Tree
-import os; sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")))
+import os; sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")))
 
 def canon(t):
     def rec(n):

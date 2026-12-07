@@ -7,7 +7,7 @@ Usage: python pin_pipeline.py            (the two counterexamples)
 import os, sys, random, json, tempfile, shutil
 from collections import Counter
 from pathlib import Path
-sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")))
+sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import verify_engine as V
 import pin_search as P

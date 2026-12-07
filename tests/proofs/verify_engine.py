@@ -14,7 +14,7 @@ Usage: python verify_engine.py <seed> <n_trees>
 import sys, random, itertools, json, tempfile
 from pathlib import Path
 from collections import Counter
-import os; sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")))
+import os; sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")))
 from ete3 import Tree
 from grandma.config import TaskConfig
 from grandma.logger import GranLogger

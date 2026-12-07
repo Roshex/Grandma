@@ -284,6 +284,7 @@ class TreeLoader:
         
         # Process Trees
         valid_gts = []
+        n_topology = 0           # filtered as unrooted or non-binary
         #st_taxa = set(tcf.st.ete_tree.iter_leaf_names())
         for i, line in enumerate(tree_list):
 
@@ -315,10 +316,17 @@ class TreeLoader:
             is_valid, msg = topo_fixer(gt)
             if not is_valid:
                 logger.log(f"Gene tree {origin}: {msg} -- Filtering.", 'w')
+                n_topology += 1
                 continue
 
             valid_gts.append(gt)
 
+        if n_topology:
+            engine = f"engine {tcf.engine}, like every engine," if tcf.engine != 'custom' else "GRANDMA"
+            logger.log(f"{n_topology} gene tree(s) were filtered for being unrooted or non-binary: {engine} "
+                       f"reconciles rooted binary gene trees only. To keep "
+                       f"them, run with -r best (exact rooting and polytomy resolution by reconciliation, "
+                       f"PolytomySolver) or -r fast (arbitrary resolution).", 'w')
         if len(valid_gts) == 0:
             logger.log(f"No valid gene trees survived filtering (required in {tcf.mode} mode).", 'e')
 
@@ -515,7 +523,7 @@ class TreeLoader:
     def resolve_polytomies_by_recon(gt: Tree, st_wrapper: SmrtTree, weights: Tuple[int, int], registry: NameRegistry, polytomy_size_limit: Optional[int] = None) -> None:
         """
         Exact polynomial-time polytomy resolution under weighted Duplication-Loss
-        reconciliation via PolytomySolver (Lafond et al. 2012, 2015; Zheng & Zhang 2014;
+        reconciliation via PolytomySolver (Lafond et al. 2012, 2016; Zheng & Zhang 2014;
         Noutahi et al. 2016 / ProfileNJ). See grandma.polsolver for details and attribution.
 
         Replaces both the old (2k-3)!! brute-force enumerator and the heuristic large-polytomy
@@ -581,6 +589,8 @@ class TreeLoader:
         from which M is reached by grafts). Returns the tree the run starts from.
         In the other modes, M's events are not used and the backbone stands in for M
         (in 'repair', only as the reference that the gene trees are checked against).
+        --recover-peels: 'min' (maximal peels, fewest grafts) or 'all' (the full peel DAG,
+        falling back to 'min' when it exceeds the node budget).
         """
         from .recover import RecoveryPlan, RecoveryError, backbone_tree
 
@@ -588,7 +598,17 @@ class TreeLoader:
         step = "Decomposing input MUL-tree"
         logger.report_step(step, "In progress...")
         try:
-            plan = RecoveryPlan.from_tree(t)
+            if tcf.recover_peels == 'all':
+                try:
+                    plan = RecoveryPlan.from_tree(t, maximal_only=False)
+                except RecoveryError as e_all:
+                    # A binary MUL-tree always has a maximal peel (Prop. 5.8(a)), so the full DAG
+                    # fails only on its node budget (non-binary input fails 'min' the same way).
+                    plan = RecoveryPlan.from_tree(t)
+                    logger.log(f"--recover-peels all: {e_all}; using the minimum-graft "
+                               f"decompositions over maximal peels instead (--recover-peels min).", 'w')
+            else:
+                plan = RecoveryPlan.from_tree(t)
         except RecoveryError as e:
             if searches:
                 logger.report_step(step, "Failed")
@@ -1509,8 +1529,10 @@ def _sweep_filter_task(state: Dict[str, Any], h_item: Tuple[str, int]) -> List[b
             run_bound = log2_combinations(
                 len(run_units), sum(1 for u in run_units if len(u) > 1), 2,
                 use_exact)
-        if run_bound <= MAX_LG_COMB or state.get('auto_route'):
-            return False                        # auto_route: heavy gene trees go to the DP instead of sweep
+        if run_bound <= MAX_LG_COMB or state.get('no_sweep_enum'):
+            # routed: heavy gene trees go to the DP instead of the sweep; mswdp never
+            # enumerates (target-swept DP), so neither has an enumeration to guard.
+            return False
         if not pinning_is_exact(2, *state['weights']):
             # The sweep then enumerates every unit unpinned (core.score_all_targets), so the
             # un-pinned count IS the work - as the pairwise guard counts it in _collapse_task.
@@ -1874,7 +1896,8 @@ class GeneTreeManager:
         tcf = self.tcf
         state = {'st_flat': st_flat, 'flats_by_sig': flats_by_sig, 'clade_ids': clade_ids, 'valid_t': valid_t,
                  'group_cap': tcf.group_cap, 'rule': tcf.unit_rule, 'cap_by_work': tcf.cap_by_work,
-                 'use_exact': tcf.use_exact, 'weights': tcf.weights, 'auto_route': tcf.auto_route}
+                 'use_exact': tcf.use_exact, 'weights': tcf.weights,
+                 'no_sweep_enum': tcf.auto_route or tcf.engine == 'mswdp'}
         donors = [(name, h_id[name]) for name in clade_ids if name in h_id]
  
         # Under spawn (Windows), skip standing up a fresh pool for tiny filter passes

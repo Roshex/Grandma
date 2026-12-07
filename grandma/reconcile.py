@@ -73,8 +73,8 @@ def _worker_mswdp_chunk(
     eng = mswdp_engine(st_flat, dup_cost, loss_cost)
     node_of_species = eng.S.node_of_species
 
-    # Build sp_of_leaf once per GT in this chunk (shared across all blocks & donors)
-    prepared_gts: List[Tuple[FlatTree, Dict[int, int], float]] = []
+    # Build sp_of_leaf and structural GT index once per GT in this chunk (shared across all blocks & donors)
+    prepared_gts: List[Tuple[FlatTree, Dict[int, int], float, Tuple]] = []
     for _g_idx, gt_flat, weight in gt_chunk:
         cs = gt_flat.children_start
         names = gt_flat.node_to_name_id
@@ -85,24 +85,49 @@ def _worker_mswdp_chunk(
                 if sp not in node_of_species:
                     raise RuntimeError(f"gene-tree species id {sp} is absent from the species tree")
                 sp_of_leaf[u] = node_of_species[sp]
-        prepared_gts.append((gt_flat, sp_of_leaf, weight))
+        gt_meta = eng.prepare_gt(gt_flat, sp_of_leaf)
+        prepared_gts.append((gt_flat, sp_of_leaf, weight, gt_meta))
 
+    lc = eng.lc
     out: Dict[int, float] = {}
     for roots, targets_mat, donor_entries in block_specs:
         blk = eng.get_block(roots, targets_mat)
         K = blk['K']
-        # Donor-invariant fixed-subtree precomputation: ONCE per (GT, block)
-        pre = [eng.precompute_gt_fixed(gf, spm, blk) for gf, spm, _w in prepared_gts]
+        bb_depth = blk['bb_depth']
+        # Donor-invariant fixed-subtree precomputation + base_total: ONCE per (GT, block)
+        pre = []
+        base_total = np.zeros(K, dtype=np.float64)
+        for gf, spm, w, gt_meta in prepared_gts:
+            fw, fc = eng.precompute_gt_fixed(gf, spm, blk)
+            root = gf.postorder[-1]
+            bvec = fc[root] + lc * bb_depth[fw[root]]
+            if w != 1.0:
+                base_total += bvec * w
+            else:
+                base_total += bvec
+            pre.append((fw, fc, bvec))
 
         for h_id, h_sp_ids, cand_mappings in donor_entries:
             pcache: Dict = {}
-            tot = np.zeros(K, dtype=np.float64)
-            for (gf, spm, w), (fw, fc) in zip(prepared_gts, pre):
-                vec = eng.score_gt_for_donor(gf, h_id, spm, h_sp_ids, blk, fw, fc, pcache)
+            tot = base_total.copy()
+            for (gf, spm, w, gt_meta), (fw, fc, bvec) in zip(prepared_gts, pre):
+                leaves_by_sp = gt_meta[0]
+                mov_leaves: List[int] = []
+                for sp in h_sp_ids:
+                    lst = leaves_by_sp.get(sp)
+                    if lst is not None:
+                        mov_leaves.extend(lst)
+                if not mov_leaves:
+                    continue
+                vec = eng.score_gt_for_donor(
+                    gf, h_id, spm, h_sp_ids, blk, fw, fc, pcache,
+                    gt_meta=gt_meta, base_vec=bvec, mov_leaves=mov_leaves,
+                )
+                delta = vec - bvec
                 if w != 1.0:
-                    tot += vec * w
+                    tot += delta * w
                 else:
-                    tot += vec
+                    tot += delta
             for c_idx, q_pos in cand_mappings:
                 val = float(tot[q_pos])
                 if not np.isfinite(val):
@@ -1220,12 +1245,13 @@ class Reconciler:
                         for g_idx, gt_flat in unique_gts.items()]
             n_uniq = len(gt_items)
             n_procs = max(1, self.n_procs)
-            chunk_size = max(1, min(64, math.ceil(n_uniq / n_procs)))
+            # Evenly balance across workers (avoiding 2x tail imbalance when n_uniq > 64 * n_procs)
+            chunk_size = max(1, math.ceil(n_uniq / n_procs))
             chunks = [gt_items[i:i + chunk_size] for i in range(0, n_uniq, chunk_size)]
 
-            # Avoid Windows spawn overhead on tiny inputs where in-process finishes in < 0.5s
+            # Avoid Windows spawn overhead (~2.5s) on small/medium inputs where in-process finishes faster
             min_par: Optional[int] = None
-            if not _USE_FORK and self.pool._pool is None and len(h_id) * n_uniq < 12000:
+            if not _USE_FORK and self.pool._pool is None and len(h_id) * n_uniq < 35000:
                 min_par = len(chunks) + 1
 
             worker_state = {

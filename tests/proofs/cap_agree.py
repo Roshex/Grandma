@@ -6,7 +6,7 @@ donor clades (proofs, Remark 2.9).
 Usage: python cap_agree.py <seed> <n_species_trees>
 """
 import random, sys, tempfile, os
-sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")))
+sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")))
 from pathlib import Path
 from ete3 import Tree
 from grandma.config import TaskConfig

@@ -212,6 +212,9 @@ class TaskConfig:
 
     # Legacy Flags
     is_mul_input: bool = False
+    # MUL-tree (or network) input: 'min' peels maximal repeated clades and keeps the
+    # decompositions with the fewest grafts; 'all' keeps every peel and decomposition
+    recover_peels: str = "min"
 
     # --- Global State Tracking ---
     # For Split/Mixed mode ploidy constraints
@@ -597,6 +600,13 @@ class InitParser:
         
         g_flow.add_argument("--root", type=str, default=None,
             help="Root the species tree on the specified node/leaf string or comma-separated clade.")
+        g_flow.add_argument("--recover-peels", dest="recover_peels", choices=['min', 'all'], default='min',
+            help="How the events of a MUL-tree (or network) species tree are recovered (see --multree). "
+                 "'min' [default]: peel only maximal repeated clades and keep the decompositions with the "
+                 "fewest grafts (exact A*; a beam search on very large blocks). 'all': every peel and every "
+                 "decomposition, as before 2.8 - slower, but it reaches backbones that 'min' does not "
+                 "(e.g. ones that split a repeated clade); when that needs more than 50,000 intermediate "
+                 "trees, the run falls back to 'min' with a warning.")
         g_flow.add_argument("--orthologies", action="store_true",
             help="After the run, classify every pair of gene copies of one species in each input gene tree "
                  "against the final MUL-tree (paralog, homeolog, ohnolog; over every optimal allele map): "
@@ -1121,6 +1131,7 @@ class InitParser:
             n_best        = args.n_best,
             cutoff        = self.parse_cutoff(args.cutoff),
             is_mul_input  = args.is_mul_input,
+            recover_peels = args.recover_peels,
 
             disable_dedup_below = args.disable_dedup_below,
         )

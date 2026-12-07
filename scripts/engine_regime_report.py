@@ -3,7 +3,7 @@
 GRANDMA Regime-by-Regime Engine Benchmark Verification & Reporting Script
 =========================================================================
 
-Parses `-m single` experiment runs from `scripts/examples/regime_engine_benchmark.toml`
+Parses `-m single` experiment runs from `scripts/examples/engine_regime_report.toml`
 across all 7 `-e` engines (`grampa`, `pw`, `sw-pw`, `dp`, `sw-dp`, `routed`, `mswdp`)
 and the 6 operational regimes (`1`, `2`, `3`, `4`, `5a`, `5b`), verifies exact-engine score
 parity, confirms default `-e mswdp` (and legacy 2-step `-e routed`) performance across
@@ -27,9 +27,9 @@ Engine styles, phase buckets & colors, and the ratio/heatmap and phase-breakdown
 come from `engine_report_common.py` (shared with the depth and regression reports).
 
 Usage:
-  python scripts/regime_engine_benchmark.py \
+  python scripts/engine_regime_report.py \
       --runs runs/regime_engine_benchmark \
-      --toml scripts/examples/regime_engine_benchmark.toml \
+      --toml scripts/examples/engine_regime_report.toml \
       --out regime_engine_report --strict
 """
 

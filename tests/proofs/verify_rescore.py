@@ -11,7 +11,7 @@ Checks grandma.rescore (exact scores of glued / compound MUL-trees, proofs Thm. 
      above 2^AUTO_ENUM_WORK assignments (engine routed), gives the same scores, with no
      workload ceiling.
 
-Usage: python tests/test_rescore.py [seed] [cases]      (also run by pytest, with fewer cases)
+Usage: python tests/proofs/verify_rescore.py [seed] [cases]
 """
 import itertools
 import os
@@ -19,7 +19,7 @@ import random
 import sys
 from math import log2
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")))
 
 from ete3 import Tree
 
@@ -179,10 +179,6 @@ def _fixed_map_cost(mul: Tree, gene: Tree, cd: int, cl: int) -> int:
     losses += depth[image[gene]]
     return cd * dups + cl * losses
 
-
-def test_rescore_exact_vs_brute_force():
-    """pytest: the same checks on 30 random compound trees."""
-    main(seed=1, cases=30)
 
 
 if __name__ == "__main__":

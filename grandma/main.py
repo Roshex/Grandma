@@ -397,11 +397,19 @@ class Engine:
                                             self.tcf.run_prefix, self.flow_logger)
         self.flow_logger.report_step(step, f"Success: {len(gene_trees)} gene trees, see {orth_path.name}")
 
+    @staticmethod
+    def enewick_grafts(enewick: str) -> int:
+        """The grafts an eNewick string records: each #Hk is defined once and referenced once
+        per grafted copy, so the references count the grafts (a clade present three times
+        is two grafts under one tag) - the unit the peel count of a RecoveryPlan uses."""
+        import re
+        tags = re.findall(r"#H\d+", enewick)
+        return len(tags) - len(set(tags))
+
     def _assess_backbone(self, final_tree: SmrtTree, orig_tree: Any, max_score_backbones: int = 512) -> Optional[Dict[str, Any]]:
         """--assess-backbone: decompose the final MUL-tree with maximal-only peeling and check
         whether an alternative singly-labelled backbone explains the same MUL-tree in fewer
         events or achieves a strictly lower singly-labelled parsimony score than the input ST."""
-        import re
         import tempfile
         from .core import PairwiseRecon
         from .logger import HAS_PSUTIL
@@ -441,10 +449,8 @@ class Engine:
         if plan.is_heuristic:
             self.flow_logger.log("Backbone assessment used bounded Beam-A* fallback on a large interlocked block.", 'w')
 
-        # Count inferred events recorded in the final tree's eNewick
         try:
-            enewick_str = final_tree.to_enewick()
-            inferred_events = len(set(re.findall(r"#H\d+", enewick_str)))
+            inferred_events = self.enewick_grafts(final_tree.to_enewick())
         except Exception:
             inferred_events = lo
 
@@ -1065,7 +1071,7 @@ class Engine:
                     next_frontier.append((next_mt.mt, next_gts, (depth + 1, 0), state))
                 rec.iter_logger.end_report(*rec.min_repr)
 
-            if next_frontier and hold is None and self._checkpointing:
+            if next_frontier and hold is None and self._checkpointing and (depth + 1) < self.ctx.max_iter:
                 fm.save_checkpoint(depth + 1, 'serial', next_frontier, perm_tcf)
             if not next_frontier and hold is not None:
                 self.flow_logger.log(f"Every active universe reached the input MUL-tree by depth {depth}.", 'i')
@@ -1132,7 +1138,7 @@ class Engine:
             perm_tcf = self._absorb_updates(perm_tcf, batch, serial=False)
 
             next_tasks = fm.process_depth_batch(batch, depth, self.tcf.n_best)
-            if next_tasks and self._checkpointing:
+            if next_tasks and self._checkpointing and (depth + 1) < stop_depth:
                 fm.save_checkpoint(depth + 1, 'split', next_tasks, perm_tcf)
             if next_tasks:
                 self.flow_logger.log(f"Depth {depth} complete: spawning {len(next_tasks)} subproblem(s) "

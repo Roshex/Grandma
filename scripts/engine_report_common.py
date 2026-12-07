@@ -222,8 +222,11 @@ def phase_means(df: pd.DataFrame, cols: Mapping[str, str], engines: Sequence[str
 DPI = 200
 BASELINE_COLOR = "#444444"   # parity lines (1x) that are not tied to one engine
 SLOWER_SHADE = "#ffecec"     # ratio-axis region below 1x
-NEUTRAL_DARK = "#4d4d4d"     # bars that are not an engine or a phase
-NEUTRAL_LIGHT = "#a6a6a6"
+NEUTRAL_DARK = "#4d4d4d"     # muted dark neutral (axes, captions)
+NEUTRAL_LIGHT = "#a6a6a6"    # muted light neutral
+BAR_BLUE = "#1f77b4"         # primary categorical bar accent (e.g. c=2 MTs, total speedup, unchanged best MT)
+BAR_RED = "#d62728"          # secondary high-contrast bar accent (e.g. c>=3 multi-target MTs)
+BAR_ORANGE = "#ff7f0e"       # warm categorical bar accent (e.g. Prop. 2.1 over-count fraction)
 ALERT = "#b00020"            # failed runs, changed answers
 HIGHLIGHT = "#1b7f2a"        # frame around the primary engine's heatmap column
 HEATMAP_CMAP = "YlOrRd"      # darker = slower

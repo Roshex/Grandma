@@ -1,6 +1,6 @@
 """Smallest production 3-copy candidate where pinning loses at unit costs, for gene trees (((x,y),(x,y)),z)."""
 import sys, random
-import os; sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))); sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import os; sys.path.insert(0, os.environ.get("GRANDMA_ROOT", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))); sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import verify_engine as V
 from ete3 import Tree
 from grandma.models import SmrtTree
