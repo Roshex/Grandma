@@ -52,6 +52,12 @@ Outputs (written to `--out`):
       9. `step_breakdown_old_vs_new.png` (when `--old` is given): Phase breakdown on
          representative datasets (old `optim_0..15` vs new).
 
+Styles: engine colors/line styles/markers, the five runtime phases (and their colors) and the
+benchmark parser come from `engine_report_common.py`, shared with the depth and regime reports.
+The 8 optim families take the color of the `-e` preset built on them (o0..3 = grampa,
+o8..11 = pw, o12..15 = sw-pw, o24..27 = dp, o28..31 = sw-dp); the 3 families without a
+preset get colors no engine uses. Old GRANDMA runs are dashed with hollow markers.
+
 Usage:
   python scripts/benchmark_report.py --new scale_test_new --old scale_test_old --out analysis/
   python scripts/benchmark_report.py --new scale_regression_test --old scale_test --toml scale.toml --out analysis/
@@ -60,7 +66,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import re
 import sys
@@ -77,11 +82,14 @@ import numpy as np
 import pandas as pd
 from ete3 import Tree
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import engine_report_common as rc  # noqa: E402
+
 ALL_OPTIM_CONFIGS = [f"optim_{i}" for i in range(32)] + ["routed", "mswdp"]
 OLD_COMPARABLE_MAX_OPTIM = 15  # Only optim_0..15 are comparable to old scale tests (bit 4 != DP in old)
 CONST_CONFIGS = [f"optim_{i}" for i in range(32) if not (i & 8)]
 EXACT_CONFIGS = [f"optim_{i}" for i in range(32) if (i & 8)] + ["routed", "mswdp"]
-ENGINE_DIR_ALIASES = {"routed": ("routed", "auto")}
+ENGINE_DIR_ALIASES = rc.ENGINE_DIR_ALIASES
 
 # Exact dataset binning from scripts/graph_scaling_grandma.py
 TAXA_RANGES: Dict[Tuple[int, int], int] = {
@@ -99,28 +107,31 @@ GT_SCALING_MAX_TAXA = 20             # Keep taxa < 20 (10-19 range) for GT volum
 # Mapping of the 7 `-e` engine presets to their exact `--optim` bitmasks (config.py ENGINES)
 ENGINE_SPECS = [
     # (engine_key, fallback_optim_cfg, display_label, color, linestyle, marker, lw)
-    ("grampa", "optim_3",  "-e grampa (const pw, o3)",       "#8c564b", "--", "^", 2.0),
-    ("pw",     "optim_11", "-e pw (exact pw, o11)",          "#ff7f0e", "-.", "s", 2.0),
-    ("sw-pw",  "optim_15", "-e sw-pw (exact sweep+pw, o15)", "#1f77b4", "-",  "o", 2.2),
-    ("dp",     "optim_27", "-e dp (exact DP, o27)",          "#9467bd", ":",  "P", 2.1),
-    ("sw-dp",  "optim_31", "-e sw-dp (exact sweep+DP, o31)", "#17becf", "-.", "D", 2.1),
-    ("routed", "routed",   "-e routed (exact sweep + DP)",   "#2ca02c", "-",  "*", 2.5),
-    ("mswdp",  "mswdp",    "-e mswdp (default TS-DP)",       "#e31a1c", "-",  "X", 2.7),
+    (e.key, e.optim, rc.engine_label(e.key, with_optim=True), e.color, e.ls, e.marker, e.lw)
+    for e in rc.ENGINES
 ]
 
 # Structured 32-optim visual encoding:
 #   Color      <- macro regime (bit4=DP, bit3=Exact, bit2=Sweep) [8 distinct colors]
 #   Line style <- micro bits   (bit1=Gray, bit0=Dedup)           [4 distinct dash patterns]
+# A family that an `-e` preset is built on takes that engine's color and marker
+# (engine_report_common.ENGINES); the other 3 families use colors/markers no engine uses.
 MACRO_FAMILY_STYLE: Dict[Tuple[int, int, int], Tuple[str, str]] = {
     # (dp, exact, sweep): (hex_color, legend_label)
-    (0, 0, 0): ("#8c564b", "o0..3   Const PW"),
-    (0, 0, 1): ("#1f77b4", "o4..7   Const Sweep"),
-    (0, 1, 0): ("#ff7f0e", "o8..11  Exact PW"),
-    (0, 1, 1): ("#17becf", "o12..15 Exact Sweep"),
-    (1, 0, 0): ("#9467bd", "o16..19 Const DP [new]"),
-    (1, 0, 1): ("#393b79", "o20..23 Const Sweep+DP [new]"),
-    (1, 1, 0): ("#e377c2", "o24..27 Exact DP [new]"),
-    (1, 1, 1): ("#2ca02c", "o28..31 Exact Sweep+DP [new]"),
+    (0, 0, 0): (rc.ENGINE["grampa"].color, "o0..3   Const PW"),
+    (0, 0, 1): ("#bcbd22",                 "o4..7   Const Sweep"),
+    (0, 1, 0): (rc.ENGINE["pw"].color,     "o8..11  Exact PW"),
+    (0, 1, 1): (rc.ENGINE["sw-pw"].color,  "o12..15 Exact Sweep"),
+    (1, 0, 0): ("#e377c2",                 "o16..19 Const DP [new]"),
+    (1, 0, 1): ("#393b79",                 "o20..23 Const Sweep+DP [new]"),
+    (1, 1, 0): (rc.ENGINE["dp"].color,     "o24..27 Exact DP [new]"),
+    (1, 1, 1): (rc.ENGINE["sw-dp"].color,  "o28..31 Exact Sweep+DP [new]"),
+}
+MACRO_FAMILY_MARKER: Dict[Tuple[int, int, int], str] = {
+    (0, 0, 0): rc.ENGINE["grampa"].marker, (0, 0, 1): "v",
+    (0, 1, 0): rc.ENGINE["pw"].marker,     (0, 1, 1): rc.ENGINE["sw-pw"].marker,
+    (1, 0, 0): "h",                        (1, 0, 1): "d",
+    (1, 1, 0): rc.ENGINE["dp"].marker,     (1, 1, 1): rc.ENGINE["sw-dp"].marker,
 }
 MICRO_BIT_STYLE: Dict[Tuple[int, int], Tuple[object, float, float, str]] = {
     # (gray, dedup): (linestyle, linewidth, alpha, legend_label)
@@ -129,6 +140,16 @@ MICRO_BIT_STYLE: Dict[Tuple[int, int], Tuple[object, float, float, str]] = {
     (1, 0): ((0, (5, 2.5)),  1.45, 0.85, "+2  Gray only"),
     (1, 1): ("-",            1.75, 0.95, "+3  dedup + Gray"),
 }
+MICRO_BIT_HATCH: Dict[Tuple[int, int], str] = {(0, 0): "", (0, 1): "///", (1, 0): "...", (1, 1): "xxx"}
+
+
+def config_style(cfg: str) -> Tuple[str, str]:
+    """(color, marker) of a run config: its `-e` engine for routed/mswdp, else its optim family."""
+    if cfg in rc.ENGINE:
+        return rc.ENGINE[cfg].color, rc.ENGINE[cfg].marker
+    i = int(cfg.split("_")[-1])
+    fam = ((i >> 4) & 1, (i >> 3) & 1, (i >> 2) & 1)
+    return MACRO_FAMILY_STYLE[fam][0], MACRO_FAMILY_MARKER[fam]
 
 
 # --------------------------------------------------------------------------------------
@@ -280,18 +301,7 @@ def parse_scores_file(path: Path) -> Dict[int, Tuple[str, str, float]]:
     return out
 
 
-def parse_benchmarks_tsv(path: Path) -> Dict[str, float]:
-    out: Dict[str, float] = {}
-    if not path.is_file():
-        return out
-    with open(path, "r", errors="replace") as f:
-        for row in csv.reader(f, delimiter="\t"):
-            if len(row) >= 2 and row[0] != "Step":
-                try:
-                    out[row[0]] = out.get(row[0], 0.0) + float(row[1])
-                except ValueError:
-                    pass
-    return out
+parse_benchmarks_tsv = rc.parse_benchmarks_tsv
 
 
 def parse_run(run_dir: Path, is_grampa: bool = False) -> dict:
@@ -437,36 +447,35 @@ def parse_run(run_dir: Path, is_grampa: bool = False) -> dict:
 
 
 def step_buckets(steps: Dict[str, float]) -> Dict[str, float]:
-    build = (
-        steps.get("Building MUL-trees", 0.0)
-        + steps.get("Building selected MUL-trees", 0.0)
-        + steps.get("Building heavy MUL-trees", 0.0)
-    )
-    coll_filt = (
-        steps.get("Collapsing gene tree groupings", 0.0)
-        + steps.get("Filtering gene trees over group cap", 0.0)
-        + steps.get("Collapsing selected gene tree groupings", 0.0)
-        + steps.get("Collapsing groups for selected candidates", 0.0)
-        + steps.get("Collapsing heavy gene tree groupings", 0.0)
-        + steps.get("Routing gene trees (sweep or DP)", 0.0)
-    )
-    recon = steps.get("Reconciliation", 0.0) + steps.get("Sweeping candidate placements", 0.0)
-    io_other = (
-        steps.get("Reading species tree", 0.0)
-        + steps.get("Reading gene trees", 0.0)
-        + steps.get("Writing filtered gene trees to file", 0.0)
-        + steps.get("Getting maps for relevant trees", 0.0)
-        + steps.get("Writing detailed output file", 0.0)
-        + steps.get("Writing main output files", 0.0)
-        + steps.get("Plotting score distribution", 0.0)
-        + steps.get("Archiving pickle directory", 0.0)
-    )
+    """The shared five phases (engine_report_common.PHASES) plus this report's long-standing
+    4-bucket columns (`recon_sweep_s` = sweep + reconciliation)."""
+    b = rc.bucket_steps(steps)
     return {
-        "build_s": build,
-        "collapse_filter_s": coll_filt,
-        "recon_sweep_s": recon,
-        "io_other_s": io_other,
+        "build_s": b["build"],
+        "collapse_filter_s": b["coll_filt_route"],
+        "recon_sweep_s": b["sweep"] + b["recon"],
+        "io_other_s": b["maps_io"],
+        "sweep_s": b["sweep"],
+        "recon_s": b["recon"],
     }
+
+
+# step_buckets key of each shared phase, for the phase-breakdown bars
+PHASE_COLS = {"build": "build_s", "coll_filt_route": "collapse_filter_s", "sweep": "sweep_s",
+              "recon": "recon_s", "maps_io": "io_other_s"}
+
+
+def _phase_bars(ax, rows: List[Dict[str, float]], labels: List[str]) -> None:
+    """Stacked shared-phase bars (one per entry of `rows`, a step_buckets dict each)."""
+    xb = np.arange(len(labels))
+    bottoms = np.zeros(len(labels))
+    for p in rc.PHASES:
+        vals = np.nan_to_num(np.array([float(r[PHASE_COLS[p.key]]) for r in rows]), nan=0.0)
+        ax.bar(xb, vals, bottom=bottoms, label=p.label, color=p.color, width=0.62,
+               edgecolor="white", linewidth=0.5, zorder=3)
+        bottoms += vals
+    ax.set_xticks(xb)
+    ax.grid(axis="y", zorder=0)
 
 
 def _resolve_engine_config(new_data: Dict[Tuple[str, str], dict], ds: str,
@@ -1071,7 +1080,7 @@ def _make_plots(
     plots_dir: Path,
     has_old: bool,
 ) -> None:
-    plt.rcParams.update({"font.size": 10, "axes.titlesize": 11, "axes.labelsize": 10})
+    rc.apply_style()
     plot_ds = active_ds if active_ds else ds_list
     ds_short = [short_label(d) for d in plot_ds]
     df_c = df[df["complete"]] if not df.empty else pd.DataFrame()
@@ -1107,59 +1116,48 @@ def _make_plots(
                          marker="o" if (gr_b and dd_b) else None, markersize=3.8)
                 ymax_g = max(ymax_g, float(np.max(gm)))
 
-        # Overlay `-e routed` and `-e mswdp` boldly on top
+        # Overlay `-e routed` and `-e mswdp` boldly on top (engine styles)
         sub_routed = df_new_c[df_new_c["config"] == "routed"]
-        if not sub_routed.empty:
-            tx, tm, _, _ = _aggregate_taxa_bins(sub_routed, "total_s")
-            if tx:
-                ax1.plot(tx, tm, color="#111111", linestyle="-", linewidth=2.4,
-                         marker="*", markersize=8.5, zorder=10, label="-e routed")
-                ymax_t = max(ymax_t, float(np.max(tm)))
-            gx, gm, _, _ = _aggregate_gt_bins(sub_routed, "total_s")
-            if gx:
-                ax2.plot(gx, gm, color="#111111", linestyle="-", linewidth=2.4,
-                         marker="*", markersize=8.5, zorder=10, label="-e routed")
-                ymax_g = max(ymax_g, float(np.max(gm)))
         sub_mswdp = df_new_c[df_new_c["config"] == "mswdp"]
-        if not sub_mswdp.empty:
-            tx, tm, _, _ = _aggregate_taxa_bins(sub_mswdp, "total_s")
+        for ekey, sub_e, z in (("routed", sub_routed, 10), ("mswdp", sub_mswdp, 11)):
+            if sub_e.empty:
+                continue
+            st = rc.ENGINE[ekey]
+            tx, tm, _, _ = _aggregate_taxa_bins(sub_e, "total_s")
             if tx:
-                ax1.plot(tx, tm, color="#e31a1c", linestyle="-", linewidth=2.6,
-                         marker="X", markersize=8.0, zorder=11, label="-e mswdp")
+                ax1.plot(tx, tm, color=st.color, linestyle=st.ls, linewidth=st.lw,
+                         marker=st.marker, markersize=8.5, zorder=z, label=f"-e {ekey}")
                 ymax_t = max(ymax_t, float(np.max(tm)))
-            gx, gm, _, _ = _aggregate_gt_bins(sub_mswdp, "total_s")
+            gx, gm, _, _ = _aggregate_gt_bins(sub_e, "total_s")
             if gx:
-                ax2.plot(gx, gm, color="#e31a1c", linestyle="-", linewidth=2.6,
-                         marker="X", markersize=8.0, zorder=11, label="-e mswdp")
+                ax2.plot(gx, gm, color=st.color, linestyle=st.ls, linewidth=st.lw,
+                         marker=st.marker, markersize=8.5, zorder=z, label=f"-e {ekey}")
                 ymax_g = max(ymax_g, float(np.max(gm)))
 
         _apply_human_log_yaxis(ax1, y_max=ymax_t if ymax_t > 0 else None)
-        ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)", fontweight="bold")
-        ax1.set_ylabel("Mean Total Time [Log Scale]", fontweight="bold")
+        ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)")
+        ax1.set_ylabel("Mean Total Time [Log Scale]")
         ax1.set_title("New GRANDMA (All 32 optims + routed/mswdp): Taxa Scaling")
-        ax1.grid(True, which="both", ls="--", alpha=0.4)
+        ax1.grid(True, which="both")
 
         _apply_human_linear_yaxis(ax2, y_max=ymax_g)
-        ax2.set_xlabel("Number of Gene Trees (averaged over Taxa < 20)", fontweight="bold")
-        ax2.set_ylabel("Mean Total Time [Linear Scale]", fontweight="bold")
+        ax2.set_xlabel("Number of Gene Trees (averaged over Taxa < 20)")
+        ax2.set_ylabel("Mean Total Time [Linear Scale]")
         ax2.set_title("New GRANDMA (All 32 optims + routed/mswdp): Gene-Tree Volume Scaling")
-        ax2.grid(True, which="both", ls="--", alpha=0.4)
+        ax2.grid(True, which="both")
 
         # Dual structured legend outside right edge (8 macro colors + routed/mswdp, 4 micro dash styles)
         fam_handles = [
             mlines.Line2D([], [], color=col, linestyle="-", linewidth=2.2, label=lbl)
             for _, (col, lbl) in MACRO_FAMILY_STYLE.items()
         ]
-        if not sub_routed.empty:
-            fam_handles.append(
-                mlines.Line2D([], [], color="#111111", linestyle="-", linewidth=2.4,
-                              marker="*", markersize=8, label="-e routed (exact sweep + DP)")
-            )
-        if not sub_mswdp.empty:
-            fam_handles.append(
-                mlines.Line2D([], [], color="#e31a1c", linestyle="-", linewidth=2.6,
-                              marker="X", markersize=8, label="-e mswdp (default TS-DP)")
-            )
+        for ekey, sub_e in (("routed", sub_routed), ("mswdp", sub_mswdp)):
+            if not sub_e.empty:
+                st = rc.ENGINE[ekey]
+                fam_handles.append(
+                    mlines.Line2D([], [], color=st.color, linestyle=st.ls, linewidth=st.lw,
+                                  marker=st.marker, markersize=8, label=rc.engine_label(ekey))
+                )
         micro_handles = [
             mlines.Line2D([], [], color="#333333", linestyle=ls, linewidth=lw, alpha=alpha,
                           marker="o" if (k == (1, 1)) else None, markersize=4, label=lbl)
@@ -1171,10 +1169,8 @@ def _make_plots(
         leg2 = ax2.legend(handles=micro_handles, title="Dashing = Bits [Gray, Dedup]",
                           fontsize=8, title_fontsize=8.5, loc="upper left", bbox_to_anchor=(1.02, 0.42))
 
-        plt.tight_layout()
-        plt.savefig(plots_dir / "new_scaling_all_optims.png", dpi=240,
-                    bbox_inches="tight", bbox_extra_artists=(leg1, leg2))
-        plt.close()
+        fig.tight_layout()
+        rc.save(fig, plots_dir / "new_scaling_all_optims.png", extra_artists=(leg1, leg2))
 
         # ==============================================================================
         # PLOT 1b (NEW ONLY — BITS [Gray, Dedup] = 3 ONLY + AUTO):
@@ -1183,10 +1179,6 @@ def _make_plots(
         # ==============================================================================
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(17.5, 6.8))
         ymax_t, ymax_g = 0.0, 0.0
-        fam_markers = {
-            (0, 0, 0): "^", (0, 0, 1): "o", (0, 1, 0): "s", (0, 1, 1): "D",
-            (1, 0, 0): "v", (1, 0, 1): "P", (1, 1, 0): "X", (1, 1, 1): "h",
-        }
         fam_handles_3 = []
         for (dp_b, ex_b, sw_b), (col, lbl) in MACRO_FAMILY_STYLE.items():
             opt_idx = (dp_b << 4) | (ex_b << 3) | (sw_b << 2) | 3
@@ -1194,7 +1186,7 @@ def _make_plots(
             sub = df_new_c[df_new_c["config"] == cfg]
             if sub.empty:
                 continue
-            mk = fam_markers[(dp_b, ex_b, sw_b)]
+            mk = MACRO_FAMILY_MARKER[(dp_b, ex_b, sw_b)]
             tx, tm, _, _ = _aggregate_taxa_bins(sub, "total_s")
             if tx:
                 ax1.plot(tx, tm, color=col, linestyle="-", linewidth=2.1, alpha=0.95,
@@ -1211,56 +1203,42 @@ def _make_plots(
                               marker=mk, markersize=5.5, label=short_lbl)
             )
 
-        if not sub_routed.empty:
-            tx, tm, _, _ = _aggregate_taxa_bins(sub_routed, "total_s")
+        for ekey, sub_e, z in (("routed", sub_routed, 10), ("mswdp", sub_mswdp, 11)):
+            if sub_e.empty:
+                continue
+            st = rc.ENGINE[ekey]
+            tx, tm, _, _ = _aggregate_taxa_bins(sub_e, "total_s")
             if tx:
-                ax1.plot(tx, tm, color="#111111", linestyle="-", linewidth=2.5,
-                         marker="*", markersize=9.0, zorder=10, label="-e routed")
+                ax1.plot(tx, tm, color=st.color, linestyle=st.ls, linewidth=st.lw,
+                         marker=st.marker, markersize=9.0, zorder=z, label=f"-e {ekey}")
                 ymax_t = max(ymax_t, float(np.max(tm)))
-            gx, gm, _, _ = _aggregate_gt_bins(sub_routed, "total_s")
+            gx, gm, _, _ = _aggregate_gt_bins(sub_e, "total_s")
             if gx:
-                ax2.plot(gx, gm, color="#111111", linestyle="-", linewidth=2.5,
-                         marker="*", markersize=9.0, zorder=10, label="-e routed")
+                ax2.plot(gx, gm, color=st.color, linestyle=st.ls, linewidth=st.lw,
+                         marker=st.marker, markersize=9.0, zorder=z, label=f"-e {ekey}")
                 ymax_g = max(ymax_g, float(np.max(gm)))
             fam_handles_3.append(
-                mlines.Line2D([], [], color="#111111", linestyle="-", linewidth=2.5,
-                              marker="*", markersize=8.5, label="-e routed (exact sweep + DP)")
-            )
-        if not sub_mswdp.empty:
-            tx, tm, _, _ = _aggregate_taxa_bins(sub_mswdp, "total_s")
-            if tx:
-                ax1.plot(tx, tm, color="#e31a1c", linestyle="-", linewidth=2.7,
-                         marker="X", markersize=8.5, zorder=11, label="-e mswdp")
-                ymax_t = max(ymax_t, float(np.max(tm)))
-            gx, gm, _, _ = _aggregate_gt_bins(sub_mswdp, "total_s")
-            if gx:
-                ax2.plot(gx, gm, color="#e31a1c", linestyle="-", linewidth=2.7,
-                         marker="X", markersize=8.5, zorder=11, label="-e mswdp")
-                ymax_g = max(ymax_g, float(np.max(gm)))
-            fam_handles_3.append(
-                mlines.Line2D([], [], color="#e31a1c", linestyle="-", linewidth=2.7,
-                              marker="X", markersize=8.5, label="-e mswdp (default TS-DP)")
+                mlines.Line2D([], [], color=st.color, linestyle=st.ls, linewidth=st.lw,
+                              marker=st.marker, markersize=8.5, label=rc.engine_label(ekey))
             )
 
         _apply_human_log_yaxis(ax1, y_max=ymax_t if ymax_t > 0 else None)
-        ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)", fontweight="bold")
-        ax1.set_ylabel("Mean Total Time [Log Scale]", fontweight="bold")
+        ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)")
+        ax1.set_ylabel("Mean Total Time [Log Scale]")
         ax1.set_title("New GRANDMA (Bits [Gray, Dedup] = 3 + routed/mswdp): Taxa Scaling")
-        ax1.grid(True, which="both", ls="--", alpha=0.4)
+        ax1.grid(True, which="both")
 
         _apply_human_linear_yaxis(ax2, y_max=ymax_g)
-        ax2.set_xlabel("Number of Gene Trees (averaged over Taxa < 20)", fontweight="bold")
-        ax2.set_ylabel("Mean Total Time [Linear Scale]", fontweight="bold")
+        ax2.set_xlabel("Number of Gene Trees (averaged over Taxa < 20)")
+        ax2.set_ylabel("Mean Total Time [Linear Scale]")
         ax2.set_title("New GRANDMA (Bits [Gray, Dedup] = 3 + routed/mswdp): Gene-Tree Volume Scaling")
-        ax2.grid(True, which="both", ls="--", alpha=0.4)
+        ax2.grid(True, which="both")
 
         leg3 = ax2.legend(handles=fam_handles_3, title="Macro Family (Gray=1, Dedup=1)",
                           fontsize=8.5, title_fontsize=9.0, loc="upper left", bbox_to_anchor=(1.02, 1.0))
 
-        plt.tight_layout()
-        plt.savefig(plots_dir / "new_scaling_gray_dedup_only.png", dpi=240,
-                    bbox_inches="tight", bbox_extra_artists=(leg3,))
-        plt.close()
+        fig.tight_layout()
+        rc.save(fig, plots_dir / "new_scaling_gray_dedup_only.png", extra_artists=(leg3,))
 
     # ==================================================================================
     # PLOT 2 (ENGINES ONLY): Original GRAMPA 1.4 (from --old) + all 5 `-e` engines
@@ -1273,7 +1251,9 @@ def _make_plots(
         if has_old:
             sub_g = df_c[(df_c["version"] == "grampa") & (df_c["config"] == "grampa")]
             if not sub_g.empty:
-                engine_series.append(("GRAMPA 1.4 (original)", "#d62728", "-", "D", 2.3, sub_g))
+                g14 = rc.GRAMPA14_STYLE
+                engine_series.append((rc.GRAMPA14_LABEL, g14["color"], g14["linestyle"], g14["marker"],
+                                      g14["linewidth"], sub_g))
         for ekey, fb_cfg, lbl, col, ls, mk, lw in ENGINE_SPECS:
             sub = df_new_c[df_new_c["config"] == fb_cfg]
             if not sub.empty:
@@ -1300,22 +1280,21 @@ def _make_plots(
                 ymax_g = max(ymax_g, float(np.max(gm + gs)))
 
         _apply_human_log_yaxis(ax1, y_max=ymax_t if ymax_t > 0 else None)
-        ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)", fontweight="bold")
-        ax1.set_ylabel("Total Elapsed Time [Log Scale, Mean +/- SD]", fontweight="bold")
+        ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)")
+        ax1.set_ylabel("Total Elapsed Time [Log Scale, Mean +/- SD]")
         ax1.set_title(f"Engines vs. Original GRAMPA: Taxa Scaling ({taxa_fams_n} dataset families)")
-        ax1.grid(True, which="both", ls="--", alpha=0.45)
+        ax1.grid(True, which="both")
         ax1.legend(fontsize=8, loc="upper left")
 
         _apply_human_linear_yaxis(ax2, y_max=ymax_g)
-        ax2.set_xlabel("Number of Gene Trees (averaged over Taxa < 20)", fontweight="bold")
-        ax2.set_ylabel("Total Elapsed Time [Linear Scale, Mean +/- SD]", fontweight="bold")
+        ax2.set_xlabel("Number of Gene Trees (averaged over Taxa < 20)")
+        ax2.set_ylabel("Total Elapsed Time [Linear Scale, Mean +/- SD]")
         ax2.set_title(f"Engines vs. Original GRAMPA: GT Volume Scaling ({gt_fams_n} dataset families)")
-        ax2.grid(True, which="both", ls="--", alpha=0.45)
+        ax2.grid(True, which="both")
         ax2.legend(fontsize=8, loc="upper left")
 
-        plt.tight_layout()
-        plt.savefig(plots_dir / "new_scaling_engines_vs_grampa.png", dpi=240, bbox_inches="tight")
-        plt.close()
+        fig.tight_layout()
+        rc.save(fig, plots_dir / "new_scaling_engines_vs_grampa.png")
 
     # ==================================================================================
     # PLOT 3 (NEW ONLY — EXTRA INFORMATIVE): Engine Phase Breakdown & Peak RSS Memory
@@ -1323,29 +1302,20 @@ def _make_plots(
     if not df_new_c.empty:
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.5, 5.8))
         # Left: Mean runtime breakdown across the 5 -e engines over all active datasets
-        e_labels, b_build, b_cf, b_rec, b_io = [], [], [], [], []
+        e_labels, e_rows = [], []
         for ekey, fb_cfg, lbl, *_ in ENGINE_SPECS:
             sub = df_new_c[df_new_c["config"] == fb_cfg]
             if sub.empty:
                 continue
             e_labels.append(f"-e {ekey}\n({fb_cfg})")
-            b_build.append(float(sub["build_s"].mean()))
-            b_cf.append(float(sub["collapse_filter_s"].mean()))
-            b_rec.append(float(sub["recon_sweep_s"].mean()))
-            b_io.append(float(sub["io_other_s"].mean()))
+            e_rows.append({c: float(sub[c].mean()) for c in PHASE_COLS.values()})
         if e_labels:
-            xb = np.arange(len(e_labels))
-            b_build, b_cf, b_rec, b_io = map(np.array, (b_build, b_cf, b_rec, b_io))
-            ax1.bar(xb, b_build, label="Build MTs", color="#8c564b")
-            ax1.bar(xb, b_cf, bottom=b_build, label="Collapse/Filter/Route", color="#ff7f0e")
-            ax1.bar(xb, b_rec, bottom=b_build + b_cf, label="Reconcile/Sweep", color="#1f77b4")
-            ax1.bar(xb, b_io, bottom=b_build + b_cf + b_rec, label="Map/I/O/Plot/Archive", color="#7f7f7f")
-            ax1.set_xticks(xb)
+            _phase_bars(ax1, e_rows, e_labels)
             ax1.set_xticklabels(e_labels, fontsize=9)
-            ax1.set_ylabel("Mean Step Time Across Datasets (s)", fontweight="bold")
+            ax1.set_ylabel("Mean Step Time Across Datasets (s)")
             ax1.set_title("New GRANDMA Engines: Mean Phase Breakdown")
-            ax1.grid(axis="y", ls="--", alpha=0.4)
-            ax1.legend(fontsize=8)
+            h, l = ax1.get_legend_handles_labels()
+            ax1.legend(h[::-1], l[::-1], fontsize=8)
 
         # Right: Peak RSS Memory vs. Taxa Bins across the 5 -e engines
         has_mem = False
@@ -1356,16 +1326,15 @@ def _make_plots(
                 has_mem = True
                 ax2.plot(tx, tm, color=col, linestyle=ls, marker=mk, linewidth=lw, markersize=6, label=lbl)
                 ax2.fill_between(tx, np.maximum(tm - ts, 0.0), tm + ts, color=col, alpha=0.14)
-        ax2.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)", fontweight="bold")
-        ax2.set_ylabel("Peak RSS Memory (MB, Mean +/- SD)", fontweight="bold")
+        ax2.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)")
+        ax2.set_ylabel("Peak RSS Memory (MB, Mean +/- SD)")
         ax2.set_title("New GRANDMA Engines: Peak Memory Scaling vs. Taxa")
-        ax2.grid(True, ls="--", alpha=0.4)
+        ax2.grid(True)
         if has_mem:
             ax2.legend(fontsize=8, loc="upper left")
 
-        plt.tight_layout()
-        plt.savefig(plots_dir / "new_engines_step_breakdown_and_memory.png", dpi=220, bbox_inches="tight")
-        plt.close()
+        fig.tight_layout()
+        rc.save(fig, plots_dir / "new_engines_step_breakdown_and_memory.png")
 
     # ==================================================================================
     # PLOT 4 (NEW ONLY — EXTRA INFORMATIVE): Speedup vs GRAMPA (Binned) & Family Comparison
@@ -1376,6 +1345,7 @@ def _make_plots(
         # Left: Binned speedup over legacy GRAMPA vs Taxa (for all 5 -e engines)
         sub_g = df_c[(df_c["version"] == "grampa") & (df_c["config"] == "grampa")] if has_old else pd.DataFrame()
         has_sp = False
+        sp_vals: List[float] = []
         if not sub_g.empty:
             g_map = sub_g.set_index("dataset")["total_s"].to_dict()
             for ekey, fb_cfg, lbl, col, ls, mk, lw in ENGINE_SPECS:
@@ -1389,15 +1359,15 @@ def _make_plots(
                 tx, tm, _, _ = _aggregate_taxa_bins(sub, "sp_vs_grampa")
                 if tx:
                     has_sp = True
+                    sp_vals.extend(tm.tolist())
                     ax1.plot(tx, tm, color=col, linestyle=ls, marker=mk, linewidth=lw, markersize=6, label=lbl)
-            ax1.axhline(1.0, color="black", linestyle="--", linewidth=1.0, label="Parity (1x)")
-            ax1.set_yscale("log")
-            ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)", fontweight="bold")
-            ax1.set_ylabel("Speedup Over GRAMPA 1.4 (log scale)", fontweight="bold")
+            rc.style_ratio_axis(ax1, sp_vals, baseline_label="Parity (1x)")
+            ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)")
+            ax1.set_ylabel("Speedup Over GRAMPA 1.4 (log scale)")
             ax1.set_title("Engine Speedup Over Original GRAMPA vs. Taxa")
-            ax1.grid(True, which="both", ls="--", alpha=0.4)
+            ax1.grid(True, which="both")
             if has_sp:
-                ax1.legend(fontsize=8, loc="upper left")
+                ax1.legend(fontsize=8, loc="upper left", ncol=2)
         else:
             # No --old GRAMPA: show speedup of engines over baseline optim_0 instead
             o0_map = df_new_c[df_new_c["config"] == "optim_0"].set_index("dataset")["total_s"].to_dict()
@@ -1412,15 +1382,15 @@ def _make_plots(
                 tx, tm, _, _ = _aggregate_taxa_bins(sub, "sp_vs_o0")
                 if tx:
                     has_sp = True
+                    sp_vals.extend(tm.tolist())
                     ax1.plot(tx, tm, color=col, linestyle=ls, marker=mk, linewidth=lw, markersize=6, label=lbl)
-            ax1.axhline(1.0, color="black", linestyle="--", linewidth=1.0)
-            ax1.set_yscale("log")
-            ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)", fontweight="bold")
-            ax1.set_ylabel("Speedup Over optim_0 (log scale)", fontweight="bold")
+            rc.style_ratio_axis(ax1, sp_vals, baseline_label="Parity (1x)")
+            ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)")
+            ax1.set_ylabel("Speedup Over optim_0 (log scale)")
             ax1.set_title("Engine Speedup Over Unoptimized optim_0 vs. Taxa")
-            ax1.grid(True, which="both", ls="--", alpha=0.4)
+            ax1.grid(True, which="both")
             if has_sp:
-                ax1.legend(fontsize=8, loc="upper left")
+                ax1.legend(fontsize=8, loc="upper left", ncol=2)
 
         # Right: Per-family mean runtime comparison across dataset families
         fams = sorted(df_new_c["family"].unique())
@@ -1433,18 +1403,17 @@ def _make_plots(
                 vals = [float(sub[sub["family"] == f]["total_s"].mean()) if not sub[sub["family"] == f].empty else 0.0
                         for f in fams]
                 offset = (idx_e - (len(bar_specs) - 1) / 2.0) * w
-                ax2.bar(xf + offset, vals, width=w, label=f"-e {ekey}", color=col)
+                ax2.bar(xf + offset, vals, width=w, label=f"-e {ekey}", color=col, zorder=3)
             ax2.set_yscale("log")
             ax2.set_xticks(xf)
             ax2.set_xticklabels(fams, fontsize=9, fontweight="bold")
-            ax2.set_ylabel("Mean Total Time per Family [s, log scale]", fontweight="bold")
+            ax2.set_ylabel("Mean Total Time per Family [s, log scale]")
             ax2.set_title("Per-Dataset-Family Mean Runtime Across Engines")
-            ax2.grid(axis="y", which="both", ls="--", alpha=0.4)
+            ax2.grid(axis="y", which="both")
             ax2.legend(fontsize=8)
 
-        plt.tight_layout()
-        plt.savefig(plots_dir / "new_family_comparison_and_speedup_vs_grampa.png", dpi=220, bbox_inches="tight")
-        plt.close()
+        fig.tight_layout()
+        rc.save(fig, plots_dir / "new_family_comparison_and_speedup_vs_grampa.png")
 
     # ==================================================================================
     # PLOT 5: 33-Config Runtime Heatmap + 5-Bit Optimization Ablation (scales to 50 datasets)
@@ -1454,32 +1423,35 @@ def _make_plots(
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(18.5, fig_h), gridspec_kw={"width_ratios": [2.2, 1.0]})
         mat = piv_total.reindex(index=plot_ds, columns=ALL_OPTIM_CONFIGS).values
         log_mat = np.log10(np.maximum(mat, 0.1))
-        cmap_hm = plt.cm.viridis_r.copy()
-        cmap_hm.set_bad(color="#dddddd")
+        cmap_hm = plt.get_cmap(rc.HEATMAP_CMAP).copy()
+        cmap_hm.set_bad(color=rc.MISSING_CELL)
         im = ax1.imshow(np.ma.masked_invalid(log_mat), aspect="auto", cmap=cmap_hm)
+        for sp in ax1.spines.values():
+            sp.set_visible(False)
         ax1.set_xticks(np.arange(len(ALL_OPTIM_CONFIGS)))
         ax1.set_xticklabels([c.replace("optim_", "") for c in ALL_OPTIM_CONFIGS], rotation=60, ha="right", fontsize=8)
         ax1.set_yticks(np.arange(len(plot_ds)))
         ax1.set_yticklabels(ds_short, fontsize=7.5 if len(plot_ds) > 25 else 8.5)
-        ax1.set_xlabel("Configuration (`optim` bitmask 0..31 [16..31 = DP] & `auto`)", fontweight="bold")
+        ax1.set_xlabel("Configuration (`optim` bitmask 0..31 [16..31 = DP] & `auto`)")
         ax1.set_title(f"New GRANDMA Runtime Heatmap (log10 s): {len(plot_ds)} Datasets x 33 Configs")
         fig.colorbar(im, ax=ax1, shrink=0.85, label="log10(Total Time [s])")
 
         y_pos = np.arange(len(df_ablation))
         ax2.barh(y_pos - 0.18, df_ablation["median_total_speedup_all"].fillna(0), height=0.35,
-                 label="Median Total Speedup (all pairs)", color="#1f77b4")
+                 label="Median Total Speedup (all pairs)", color=rc.NEUTRAL_DARK, zorder=3)
         ax2.barh(y_pos + 0.18, df_ablation["median_recon_speedup_nonsweep"].fillna(0), height=0.35,
-                 label="Median Recon Speedup (non-sweep)", color="#2ca02c")
-        ax2.axvline(1.0, color="black", linestyle="--", linewidth=1.0)
+                 label="Median Recon Speedup (non-sweep)", color=rc.PHASES[3].color, zorder=3)
+        rc.style_ratio_axis(ax2, np.concatenate([df_ablation["median_total_speedup_all"].to_numpy(dtype=float),
+                                                 df_ablation["median_recon_speedup_nonsweep"].to_numpy(dtype=float)]),
+                            log=False, axis="x")
         ax2.set_yticks(y_pos)
         ax2.set_yticklabels(df_ablation["bit"], fontsize=8.5)
-        ax2.set_xlabel("Speedup Factor (>1 = faster when bit ON)", fontweight="bold")
+        ax2.set_xlabel("Speedup Factor (>1 = faster when bit ON)")
         ax2.set_title("5-Bit Optimization Ablation (New Runs)")
-        ax2.grid(axis="x", ls="--", alpha=0.4)
+        ax2.grid(axis="x")
         ax2.legend(fontsize=8, loc="lower right")
-        plt.tight_layout()
-        plt.savefig(plots_dir / "optim_32_heatmap_and_ablation.png", dpi=220, bbox_inches="tight")
-        plt.close()
+        fig.tight_layout()
+        rc.save(fig, plots_dir / "optim_32_heatmap_and_ablation.png")
 
     # ==================================================================================
     # PLOT 6: Exact vs Constant Score Differences (Prop. 2.1(b))
@@ -1489,73 +1461,86 @@ def _make_plots(
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(fig_w, 5.4))
         xd = np.arange(len(df_diff))
         dlabels = [short_label(d) for d in df_diff["dataset"]]
-        colors_bar = ["#2ca02c" if s else "#d62728" for s in df_diff["same_best_mt"]]
+        colors_bar = [rc.NEUTRAL_LIGHT if s else rc.ALERT for s in df_diff["same_best_mt"]]
         ax1.bar(xd, df_diff["best_score_gap"], color=colors_bar)
         ax1.set_xticks(xd)
         ax1.set_xticklabels(dlabels, rotation=55, ha="right", fontsize=7.5 if len(df_diff) > 25 else 8.5)
-        ax1.set_ylabel("Best Score Reduction (Const - Exact)", fontweight="bold")
+        ax1.set_ylabel("Best Score Reduction (Const - Exact)")
         ax1.set_title("Best-MT Score Over-Estimation by Constant States (Red = Best MT Changed)")
-        ax1.grid(axis="y", ls="--", alpha=0.4)
+        ax1.grid(axis="y")
 
         pct_lower = 100.0 * df_diff["mts_exact_lt_const"] / df_diff["n_mts"].replace(0, np.nan)
-        ax2.bar(xd, pct_lower, color="#1f77b4")
+        ax2.bar(xd, pct_lower, color=rc.NEUTRAL_DARK)
         ax2.set_xticks(xd)
         ax2.set_xticklabels(dlabels, rotation=55, ha="right", fontsize=7.5 if len(df_diff) > 25 else 8.5)
-        ax2.set_ylabel("% of Candidate MTs with Exact < Constant", fontweight="bold")
+        ax2.set_ylabel("% of Candidate MTs with Exact < Constant")
         ax2.set_title("Fraction of Candidate MUL-Trees Where GRAMPA Over-Counts (Prop. 2.1)")
-        ax2.grid(axis="y", ls="--", alpha=0.4)
-        plt.tight_layout()
-        plt.savefig(plots_dir / "exact_vs_const_score_diff.png", dpi=220, bbox_inches="tight")
-        plt.close()
+        ax2.grid(axis="y")
+        fig.tight_layout()
+        rc.save(fig, plots_dir / "exact_vs_const_score_diff.png")
 
     # ==================================================================================
     # OLD vs NEW COMPARISON PLOTS (strictly old optim_0..15 + legacy GRAMPA, same binning!)
     # ==================================================================================
     if has_old and not df_c.empty:
         # Plot 7: Old vs New Binned Scaling (graph_scaling_grandma.py aggregation!)
+        # Color & marker = optim family / engine (config_style); old = dashed + hollow markers
+        g14 = rc.GRAMPA14_STYLE
         old_vs_new_series = [
-            ("grampa", "grampa",   "GRAMPA 1.4 (legacy)",           "#d62728", "-",  "s", 2.2),
-            ("old",    "optim_0",  "Old GRANDMA o0",                "#ff7f0e", "--", "^", 1.7),
-            ("old",    "optim_7",  "Old GRANDMA o7 (const sweep)",  "#9467bd", "--", "v", 1.9),
-            ("old",    "optim_15", "Old GRANDMA o15 (exact sweep)", "#e377c2", "--", "d", 1.9),
-            ("new",    "optim_0",  "New GRANDMA o0",                "#8c564b", ":",  "o", 1.6),
-            ("new",    "optim_7",  "New GRANDMA o7 (const sweep)",  "#1f77b4", "-",  "o", 2.0),
-            ("new",    "optim_15", "New GRANDMA o15 (exact sweep)", "#17becf", "-.", "D", 1.9),
-            ("new",    "optim_27", "New GRANDMA o27 (exact DP)",    "#bcbd22", ":",  "P", 1.9),
-            ("new",    "routed",   "New GRANDMA -e routed (exact)", "#2ca02c", "-",  "*", 2.4),
-            ("new",    "mswdp",    "New GRANDMA -e mswdp (default)", "#e31a1c", "-", "X", 2.6),
+            ("grampa", "grampa", "GRAMPA 1.4 (legacy)", g14["color"], g14["linestyle"], g14["marker"], g14["linewidth"]),
         ]
+        for ver, cfg, lbl in [
+            ("old", "optim_0",  "Old GRANDMA o0"),
+            ("old", "optim_7",  "Old GRANDMA o7 (const sweep)"),
+            ("old", "optim_15", "Old GRANDMA o15 (exact sweep)"),
+            ("new", "optim_0",  "New GRANDMA o0"),
+            ("new", "optim_7",  "New GRANDMA o7 (const sweep)"),
+            ("new", "optim_15", "New GRANDMA o15 (exact sweep)"),
+            ("new", "optim_27", "New GRANDMA o27 (exact DP)"),
+            ("new", "routed",   "New GRANDMA -e routed (exact)"),
+            ("new", "mswdp",    "New GRANDMA -e mswdp (default)"),
+        ]:
+            col, mk = config_style(cfg)
+            if ver == "old":
+                ls, lw = "--", 1.7
+            elif cfg in rc.ENGINE:
+                ls, lw = rc.ENGINE[cfg].ls, rc.ENGINE[cfg].lw
+            else:
+                ls, lw = "-", 2.0
+            old_vs_new_series.append((ver, cfg, lbl, col, ls, mk, lw))
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.5, 6.2))
         ymax_t, ymax_g = 0.0, 0.0
         for ver, cfg, lbl, col, ls, mk, lw in old_vs_new_series:
             sub = df_c[(df_c["version"] == ver) & (df_c["config"] == cfg)]
             if sub.empty:
                 continue
+            mfc = "white" if ver == "old" else col
             tx, tm, _, _ = _aggregate_taxa_bins(sub, "total_s")
             if tx:
-                ax1.plot(tx, tm, label=lbl, color=col, linestyle=ls, marker=mk, linewidth=lw, markersize=5.5)
+                ax1.plot(tx, tm, label=lbl, color=col, linestyle=ls, marker=mk, linewidth=lw, markersize=5.5,
+                         markerfacecolor=mfc)
                 ymax_t = max(ymax_t, float(np.max(tm)))
             gx, gm, _, _ = _aggregate_gt_bins(sub, "total_s")
             if gx:
-                ax2.plot(gx, gm, label=lbl, color=col, linestyle=ls, marker=mk, linewidth=lw, markersize=5.5)
+                ax2.plot(gx, gm, label=lbl, color=col, linestyle=ls, marker=mk, linewidth=lw, markersize=5.5,
+                         markerfacecolor=mfc)
                 ymax_g = max(ymax_g, float(np.max(gm)))
 
         _apply_human_log_yaxis(ax1, y_max=ymax_t if ymax_t > 0 else None)
-        ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)", fontweight="bold")
-        ax1.set_ylabel("Mean Total Time [Log Scale]", fontweight="bold")
+        ax1.set_xlabel("Number of Taxa in Species Tree (binned, ~250 GTs)")
+        ax1.set_ylabel("Mean Total Time [Log Scale]")
         ax1.set_title("Old (o0..15) vs. New GRANDMA & GRAMPA: Taxa Scaling")
-        ax1.grid(True, which="both", ls="--", alpha=0.4)
+        ax1.grid(True, which="both")
         ax1.legend(fontsize=8, loc="upper left")
 
         _apply_human_linear_yaxis(ax2, y_max=ymax_g)
-        ax2.set_xlabel("Number of Gene Trees (averaged over Taxa < 20)", fontweight="bold")
-        ax2.set_ylabel("Mean Total Time [Linear Scale]", fontweight="bold")
+        ax2.set_xlabel("Number of Gene Trees (averaged over Taxa < 20)")
+        ax2.set_ylabel("Mean Total Time [Linear Scale]")
         ax2.set_title("Old (o0..15) vs. New GRANDMA & GRAMPA: GT Volume Scaling")
-        ax2.grid(True, which="both", ls="--", alpha=0.4)
+        ax2.grid(True, which="both")
         ax2.legend(fontsize=8, loc="upper left")
-        plt.tight_layout()
-        plt.savefig(plots_dir / "scaling_old_vs_new_binned.png", dpi=220, bbox_inches="tight")
-        plt.close()
+        fig.tight_layout()
+        rc.save(fig, plots_dir / "scaling_old_vs_new_binned.png")
 
         # Plot 8: Speedup vs Old (strictly optim_0..15) & GRAMPA
         if old_optims and not df_speed.empty:
@@ -1566,44 +1551,52 @@ def _make_plots(
             # Pick up to 6 key comparable old optims if there are many (so bars stay readable)
             key_old = [c for c in ("optim_0", "optim_1", "optim_3", "optim_7", "optim_11", "optim_15") if c in old_optims]
             bar_optims = key_old if len(old_optims) > 6 and key_old else old_optims[:6]
-            palette = ["#8c564b", "#ff7f0e", "#9467bd", "#17becf", "#1f77b4", "#2ca02c"]
+            # Bar color = optim family, hatch = micro bits [Gray, Dedup] (as in the all-optims plot)
             width = 0.8 / max(1, len(bar_optims))
+            bar_vals: List[float] = []
             for idx_c, cfg in enumerate(bar_optims):
                 vals = df_sp[f"speedup_{cfg}"].values
+                bar_vals.extend(np.asarray(vals, dtype=float).tolist())
                 offset = (idx_c - (len(bar_optims) - 1) / 2.0) * width
+                i_cfg = int(cfg.split("_")[-1])
                 ax1.bar(x + offset, np.nan_to_num(vals, nan=0.0), width=width, label=cfg,
-                        color=palette[idx_c % len(palette)])
-            ax1.axhline(1.0, color="black", linestyle="--", linewidth=1.2, label="Parity (1.0x)")
+                        color=config_style(cfg)[0], hatch=MICRO_BIT_HATCH[((i_cfg >> 1) & 1, i_cfg & 1)],
+                        edgecolor="white", linewidth=0.4, zorder=3)
+            rc.style_ratio_axis(ax1, bar_vals, baseline_label="Parity (1.0x)", log=False)
             ax1.set_xticks(x)
             ax1.set_xticklabels(ds_short, rotation=55, ha="right", fontsize=7.5 if len(plot_ds) > 25 else 8.5)
-            ax1.set_ylabel("Speedup Ratio (Old Time / New Time)", fontweight="bold")
+            ax1.set_ylabel("Speedup Ratio (Old Time / New Time)")
             ax1.set_title("New vs. Old GRANDMA (optim_0..15) Total-Time Speedup (>1 = New Faster)")
-            ax1.grid(axis="y", ls="--", alpha=0.4)
-            ax1.legend(fontsize=8)
+            ax1.grid(axis="y")
+            ax1.legend(fontsize=8, loc="upper center", ncol=4)
 
-            for cfg, col, mk in [("optim_0", "#8c564b", "o"), ("optim_3", "#ff7f0e", "s"),
-                                 ("optim_7", "#1f77b4", "^"), ("optim_15", "#17becf", "D")]:
+            line_vals: List[float] = []
+            for cfg in ("optim_0", "optim_3", "optim_7", "optim_15"):
                 if f"old_{cfg}_recon_s" in df_sp.columns:
                     ratio = df_sp[f"old_{cfg}_recon_s"] / df_sp[f"new_{cfg}_recon_s"].replace(0, np.nan)
                     if ratio.notna().any():
-                        ax2.plot(x, ratio, marker=mk, color=col, label=f"Old/New {cfg} (Recon/Sweep only)", linewidth=1.8)
-            if "speedup_grampa_vs_routed" in df_sp.columns and df_sp["speedup_grampa_vs_routed"].notna().any():
-                ax2.plot(x, df_sp["speedup_grampa_vs_routed"], marker="*", color="#2ca02c",
-                         linewidth=2.2, markersize=8, label="GRAMPA / New -e routed (Total)")
-            if "speedup_grampa_vs_mswdp" in df_sp.columns and df_sp["speedup_grampa_vs_mswdp"].notna().any():
-                ax2.plot(x, df_sp["speedup_grampa_vs_mswdp"], marker="X", color="#e31a1c",
-                         linewidth=2.3, markersize=8, label="GRAMPA / New -e mswdp (Total)")
-            ax2.axhline(1.0, color="black", linestyle="--", linewidth=1.0)
-            ax2.set_yscale("log")
+                        col, mk = config_style(cfg)
+                        i_cfg = int(cfg.split("_")[-1])
+                        ls = MICRO_BIT_STYLE[((i_cfg >> 1) & 1, i_cfg & 1)][0]
+                        line_vals.extend(ratio.to_numpy(dtype=float).tolist())
+                        ax2.plot(x, ratio, marker=mk, color=col, linestyle=ls,
+                                 label=f"Old/New {cfg} (Recon/Sweep only)", linewidth=1.8)
+            for ekey in ("routed", "mswdp"):
+                col_sp = f"speedup_grampa_vs_{ekey}"
+                if col_sp in df_sp.columns and df_sp[col_sp].notna().any():
+                    st = rc.ENGINE[ekey]
+                    line_vals.extend(df_sp[col_sp].to_numpy(dtype=float).tolist())
+                    ax2.plot(x, df_sp[col_sp], marker=st.marker, color=st.color, linestyle=st.ls,
+                             linewidth=st.lw, markersize=8, label=f"GRAMPA / New -e {ekey} (Total)")
+            rc.style_ratio_axis(ax2, line_vals)
             ax2.set_xticks(x)
             ax2.set_xticklabels(ds_short, rotation=55, ha="right", fontsize=7.5 if len(plot_ds) > 25 else 8.5)
-            ax2.set_ylabel("Speedup Ratio (log scale)", fontweight="bold")
+            ax2.set_ylabel("Speedup Ratio (log scale)")
             ax2.set_title("Core Reconciliation Speedup (optim_0..15) & GRAMPA vs. New Routed/MSWDP")
-            ax2.grid(True, which="both", ls="--", alpha=0.4)
-            ax2.legend(fontsize=8, loc="upper left")
-            plt.tight_layout()
-            plt.savefig(plots_dir / "speedup_new_vs_old_and_grampa.png", dpi=220, bbox_inches="tight")
-            plt.close()
+            ax2.grid(True, which="both")
+            ax2.legend(fontsize=8, loc="upper left", ncol=2)
+            fig.tight_layout()
+            rc.save(fig, plots_dir / "speedup_new_vs_old_and_grampa.png")
 
         # Plot 9: Phase-level breakdown on up to 6 representative datasets
         rep_pool = completed_ds if completed_ds else plot_ds
@@ -1624,35 +1617,24 @@ def _make_plots(
                 ("new", "mswdp",    "New mswdp"),
             ]
             for ax, ds in zip(axes, rep_ds):
-                labels_b, b_build, b_cf, b_rec, b_io = [], [], [], [], []
+                labels_b, rows_b = [], []
                 for ver, cfg, lbl in cfgs_bar:
                     src = old_data.get((ds, cfg)) if ver == "old" else new_data.get((ds, cfg))
                     if not src or not src["complete"]:
                         continue
-                    bk = step_buckets(src["steps"])
                     labels_b.append(lbl)
-                    b_build.append(bk["build_s"])
-                    b_cf.append(bk["collapse_filter_s"])
-                    b_rec.append(bk["recon_sweep_s"])
-                    b_io.append(bk["io_other_s"])
+                    rows_b.append(step_buckets(src["steps"]))
                 if not labels_b:
                     continue
-                xb = np.arange(len(labels_b))
-                b_build, b_cf, b_rec, b_io = map(np.array, (b_build, b_cf, b_rec, b_io))
-                ax.bar(xb, b_build, label="Build MTs", color="#8c564b")
-                ax.bar(xb, b_cf, bottom=b_build, label="Collapse/Filter/Route", color="#ff7f0e")
-                ax.bar(xb, b_rec, bottom=b_build + b_cf, label="Reconcile/Sweep", color="#1f77b4")
-                ax.bar(xb, b_io, bottom=b_build + b_cf + b_rec, label="Map/I/O/Archive", color="#7f7f7f")
-                ax.set_xticks(xb)
+                _phase_bars(ax, rows_b, labels_b)
                 ax.set_xticklabels(labels_b, rotation=45, ha="right", fontsize=8)
                 ax.set_title(short_label(ds), fontsize=9.5)
                 ax.set_ylabel("Seconds")
-                ax.grid(axis="y", ls="--", alpha=0.4)
-            axes[0].legend(fontsize=7, loc="upper right")
-            fig.suptitle("Phase-Level Runtime Breakdown: Old (o0..15) vs. New GRANDMA", fontweight="bold")
-            plt.tight_layout()
-            plt.savefig(plots_dir / "step_breakdown_old_vs_new.png", dpi=220, bbox_inches="tight")
-            plt.close()
+            h, l = axes[0].get_legend_handles_labels()
+            axes[0].legend(h[::-1], l[::-1], fontsize=7, loc="upper right")
+            fig.suptitle("Phase-Level Runtime Breakdown: Old (o0..15) vs. New GRANDMA")
+            fig.tight_layout()
+            rc.save(fig, plots_dir / "step_breakdown_old_vs_new.png")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
