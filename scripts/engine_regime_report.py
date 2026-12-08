@@ -525,7 +525,7 @@ def plot_ratio_and_heatmap(df: pd.DataFrame, out_path: Path) -> None:
         times, out_path, prim=prim,
         suptitle=f"Does `-e {prim}` Stay Optimal Across Regimes 1 to 5b?",
         group_labels=[REGIME_BY_KEY[r][1] for r in regimes],
-        ratio_stat="Wall Time Ratio", status=status,
+        ratio_stat="Mean Wall Time Ratio", status=status,
         heat_title="Exact-Engine Rank & Slowdown vs Regime Best",
     )
 

@@ -1054,7 +1054,7 @@ class MulTreeManager:
             # but this is not a bug! It can still graft above itself... And the root node is not effected...
             # Allow_redundant (false by default) is for recreating this **wrong** behavior if desired or for testing.
             
-            # Mark as seen regardless of ploidy / redundancy check results - to block the entire subtree
+            # Mark as seen regardless of ploidy / redundancy check results - to block the entire lineage
             if nesting == 'model': processed_targets.add(h2_node.pure)
             
             # Ploidy check and redundancy blocking

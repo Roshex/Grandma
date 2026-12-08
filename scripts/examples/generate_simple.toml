@@ -1,0 +1,62 @@
+# This is a TOML file for generating test data with Grandma.
+# the "generate" section specifies the species tree and other parameters.
+# the "configs" section specifies the command-line options to test.
+# it generates and runs 247 combinations in about 15 minutes (on 10 cpus)
+#
+# Note that these configs are used here for testing, and most of them are **not** the best options for real data.
+# The generator, too, is not meant to produce realistic simulation data, but rather to test the software.
+#
+# To summarize the results run: python scripts/runner.py report runs/gen_test
+
+name = "gen_test"
+procs = 10
+ploidies = "ploidies.txt"          # next to this TOML (or any path)
+
+[generate]
+species_tree = "spectree.tre"      # next to this TOML (auto-detected if omitted)
+seed = 42
+# out = "generated"                # optional; default: runs/<name>/_generated
+config = "to_generate.json"        # loads n, rates, datasets; ignores "task": "e"
+
+### Or, instead of a config file, you can specify n, rates, and datasets directly in this TOML: ###
+# n = 50
+# rates = { h_err = 0.2, dup_err = 0.005, loss_err = 0.01 }
+#
+# [generate.datasets]
+# none     = []
+# notw     = [["<2>", "b"]]
+# inpd     = [["<2>", "b"], ["w", "d"]]
+# semi     = [["<2>", "b"], ["w", "<1>"]]
+# full     = [["<2>", "b"], ["y", "x"]]
+# ils_w    = [["<2>", "b"], ["w", "c"]]
+# auto_w   = [["<2>", "b"], ["w", "w"]]
+# d_auto_w = [["<2>", "b"], ["w", "w"], ["w", "w"]]
+# atal_w   = [["<2>", "b"], ["w", "d"], ["w", "w"]]
+# ils_r    = [["<2>", "b"], ["w", "d"], ["<6>", "<7>"]]
+# auto_r   = [["<2>", "b"], ["w", "d"], ["<7>", "<7>"]]
+# cmplx    = [["<2>", "b"], ["w", "d"], ["y", "w"]]
+# cmplx2   = [["<2>", "b"], ["w", "d"], ["w", "<1>"], ["y", "z"]]
+
+[configs]
+nolog              = "--nolog"
+norun              = "--norun"
+split              = "-m split"
+full_r             = "-m full --nesting r"
+full_m             = "-m full --nesting m"
+full_s             = "-m full --nesting s"
+full_i_ploidies    = "-m full --nesting i -x {ploidies}"
+single             = "-m single"
+label_sp           = "-m label-sp"
+count_mts          = "-m count-mts"
+build_mts          = "-m build-mts"
+check_nums         = "-m check-nums"
+no_st              = "-m no-st"
+st_only            = "-m st-only"
+mixed2_r           = "-m mixed-2 --nesting r"
+mixed2_m           = "-m mixed-2 --nesting m"
+mixed2_s_beam      = "-m mixed-2 --nesting s -n 3 -l 2 -b 5"
+split_beam_rescore = "-m split -n 3 -l 2 -b 5 --rescore 5"
+serial_beam        = "-m serial -n 3 -l 2 -b 5"
+
+[report]
+weights = [1, 1, 1]

@@ -2768,7 +2768,7 @@ class PairwiseRecon:
 
         # ---------------- incremental path -----------------------------------
         else:
-            contrib = array.array('i', [0] * n)
+            contrib = array.array('i', [0] * n) if isinstance(dup_cost, int) and isinstance(loss_cost, int) else array.array('d', [0.0] * n)
             total = PairwiseRecon._scan(gt_flat, mul_flat, dup_cost, loss_cost,
                                      gt_flat.postorder, lca_maps, contrib=contrib,
                                      add_root=False)
@@ -2988,7 +2988,7 @@ class PairwiseRecon:
                                  mul_flat.euler_tour, mul_flat.rmq_table)
 
         # _prepare_groups already placed group_assign[gi][0] in lca_maps.
-        contrib = array.array('i', [0] * n)
+        contrib = array.array('i', [0] * n) if isinstance(dup_cost, int) and isinstance(loss_cost, int) else array.array('d', [0.0] * n)
         PairwiseRecon._scan(gt_flat, mul_flat, dup_cost, loss_cost, post, lca_maps,
                             contrib=contrib, add_root=False)
 
@@ -3153,7 +3153,7 @@ class PairwiseRecon:
         for gi, leaves in enumerate(group_leaves):
             for nid, node in zip(leaves, group_assign[gi][0]):
                 lca_maps[nid] = node
-        contrib = array.array('i', [0] * n)
+        contrib = array.array('i', [0] * n) if isinstance(dup_cost, int) and isinstance(loss_cost, int) else array.array('d', [0.0] * n)
         PairwiseRecon._scan(gt_flat, mul_flat, dup_cost, loss_cost, post, lca_maps,
                             contrib=contrib, add_root=False)
         if not unit_root:

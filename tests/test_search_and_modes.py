@@ -162,6 +162,158 @@ def test_lookahead_prunes_depth_zero_and_blocks_descendants(tmp_path):
     assert not bt.state["nodes"][c_in].get("blocked", False)
 
 
+def test_beam_symlinks_exact_dp_and_top_k_merge(tmp_path):
+    """Verify read-only symlink resolution, symlink-safe blocking, O(K log K) top-K merge,
+    exact get_bulk_histories beyond max_combs, and breadth non-starvation by finished branches."""
+    import itertools
+
+    # 1. Lookahead sees live symlink delta, spares shared child b3 when blocking b1, and blocks b3 once b2 is blocked
+    ctx = GlobalContext(root_dir=tmp_path / "sym", lookahead=1, breadth_max=0, verbosity=0, nolog=True)
+    (tmp_path / "sym").mkdir()
+    fm = FlowManager(ctx, "split", GranLogger.dummy(), is_beam=True)
+    ctx.history[(0, 0)]["S0"]["In"] = {"score": 100.0, "sp_tree": "", "num_gts": 1}
+    b1 = fm.tracker.spawn_child("S0", "0.0", 1)
+    b2 = fm.tracker.spawn_child("S0", "0.0", 2)
+    ctx.history[(0, 0)]["S0"][b1] = {"score": 90.0, "passed": True}
+    ctx.history[(0, 0)]["S0"][b2] = {"score": 89.0, "passed": True}
+    ctx.history[(1, 0)][b1]["In"] = {"score": 50.0, "sp_tree": "", "num_gts": 1}
+    b3 = fm.tracker.spawn_child(b1, "1.0", 1)
+    ctx.history[(1, 0)][b1][b3] = {"score": 40.0, "passed": True}
+    ctx.history[(1, 0)][b2] = {"__symlink__": b1}
+    ctx.history[(1, 1)][b1]["In"] = {"score": 60.0, "sp_tree": "", "num_gts": 1}
+    b4 = fm.tracker.spawn_child(b1, "1.1", 1)
+    ctx.history[(1, 1)][b1][b4] = {"score": 55.0, "passed": True}
+    ctx.history[(1, 1)][b2]["In"] = {"score": 60.0, "sp_tree": "", "num_gts": 1}
+    b5 = fm.tracker.spawn_child(b2, "1.1", 1)
+    ctx.history[(1, 1)][b2][b5] = {"score": 10.0, "passed": True}
+
+    # Mid-run query must NOT inject stale `is_copy` clones
+    _ = fm.navigator.get_bulk_histories({b1, b2, b3})
+    assert not any(n.get("is_copy") for n in fm.tracker.state["nodes"].values())
+
+    fm.apply_universe_filters(depth=1, current_active_states=[b3, b4, b5])
+    assert fm.is_blocked(b1) and fm.is_blocked(b4)
+    assert not fm.is_blocked(b2) and not fm.is_blocked(b3) and not fm.is_blocked(b5)
+
+    # Depth-2 growth under shared b3 flows into surviving b2's universe
+    ctx.history[(2, 0)][b3]["In"] = {"score": 40.0, "sp_tree": "", "num_gts": 1}
+    b6 = fm.tracker.spawn_child(b3, "2.0", 1)
+    ctx.history[(2, 0)][b3][b6] = {"score": 15.0, "passed": True}
+    assert not fm.is_blocked(b6)
+    u, _ = fm.navigator.compute_all_universes("S0")
+    assert u[0][0] == -96.0 and u[0][1] == {"S0", b2, b3, b5, b6}
+    fm.tracker.block_branch(b2, history=ctx.history)
+    assert fm.is_blocked(b2) and fm.is_blocked(b3) and fm.is_blocked(b6)
+
+    # 2. O(K log K) top-K merge matches brute force & get_bulk_histories is exact beyond max_combs
+    ctx2 = GlobalContext(root_dir=tmp_path / "topk", lookahead=0, breadth_max=0, verbosity=0, nolog=True)
+    (tmp_path / "topk").mkdir()
+    fm2 = FlowManager(ctx2, "split", GranLogger.dummy(), is_beam=True)
+    fm2.navigator.max_combs = 3
+    ctx2.history[(0, 0)]["S0"]["In"] = {"score": 100.0, "sp_tree": "", "num_gts": 1}
+    r1 = fm2.tracker.spawn_child("S0", "0.0", 1)
+    ctx2.history[(0, 0)]["S0"][r1] = {"score": 90.0, "passed": True}
+    ctx2.history[(1, 0)][r1]["In"] = {"score": 50.0, "sp_tree": "", "num_gts": 1}
+    ctx2.history[(1, 1)][r1]["In"] = {"score": 50.0, "sp_tree": "", "num_gts": 1}
+    outs, inns = [], []
+    for i in range(6):
+        co = fm2.tracker.spawn_child(r1, "1.0", i + 1)
+        ci = fm2.tracker.spawn_child(r1, "1.1", i + 1)
+        ctx2.history[(1, 0)][r1][co] = {"score": 50.0 - (10 - i), "passed": True}
+        ctx2.history[(1, 1)][r1][ci] = {"score": 50.0 - (20 - 2 * i), "passed": True}
+        outs.append((co, -(10 - i)))
+        inns.append((ci, -(20 - 2 * i)))
+    top3, _ = fm2.navigator.compute_all_universes("S0")
+    bf_all = sorted(-10.0 + do + di for (_, do), (_, di) in itertools.product(outs, inns))
+    assert [x[0] for x in top3] == bf_all[:3]
+    worst_out = outs[-1][0]
+    bulk = fm2.navigator.get_bulk_histories({worst_out})
+    assert worst_out in bulk and bulk[worst_out][2] == {"S0", r1, worst_out, inns[0][0]}
+
+    # 3. Breadth -b 1 keeps best active branch even when an earlier-depth finished branch scores better
+    ctx3 = GlobalContext(root_dir=tmp_path / "br", lookahead=0, breadth_max=1, verbosity=0, nolog=True)
+    (tmp_path / "br").mkdir()
+    fm3 = FlowManager(ctx3, "full", GranLogger.dummy(), is_beam=True)
+    ctx3.history[(0, 0)]["S0"]["In"] = {"score": 100.0, "sp_tree": "", "num_gts": 1}
+    f1 = fm3.tracker.spawn_child("S0", "0.0", 1)
+    f2 = fm3.tracker.spawn_child("S0", "0.0", 2)
+    ctx3.history[(0, 0)]["S0"][f1] = {"score": 70.0, "passed": True}
+    ctx3.history[(0, 0)]["S0"][f2] = {"score": 90.0, "passed": True}
+    ctx3.history[(1, 0)][f2]["In"] = {"score": 90.0, "sp_tree": "", "num_gts": 1}
+    f3 = fm3.tracker.spawn_child(f2, "1.0", 1)
+    f4 = fm3.tracker.spawn_child(f2, "1.0", 2)
+    ctx3.history[(1, 0)][f2][f3] = {"score": 75.0, "passed": True}
+    ctx3.history[(1, 0)][f2][f4] = {"score": 80.0, "passed": True}
+    fm3.apply_universe_filters(depth=1, current_active_states=[f3, f4])
+    assert not fm3.is_blocked(f3) and fm3.is_blocked(f4)
+
+
+def test_model_and_rectify_multicopy_targets_regression(tmp_path):
+    """Regression test: nesting 'model' must always co-target ALL copies of h2.pure (including when
+    h1 and h2 belong to the same duplicated clade), and 'rectify'/'strict_rectify' must find and
+    place the missing sibling copy on all copies of t.pure."""
+    from grandma.config import TaskConfig
+    from grandma.logger import GranLogger
+    from grandma.ops import MulTreeManager
+    from grandma.recover import tree_canon
+
+    # Depth-1 species tree after <2>=(x,(y,z)) -> b
+    st1 = SmrtTree(tree_obj=Tree(
+        "(((a,(x,(y,z)<1>)<2>)<3>,(b,(x|0.1,(y|0.1,z|0.1)<1|0.1>)<2|0.1>)<P0|0.1>)<4>,((c,w)<5>,d)<6>)<7>;",
+        format=1,
+    ))
+    tcf = TaskConfig(st=st1, gts=None, output_dir=tmp_path, mode="single")
+    meta, *_ = MulTreeManager(tcf, st1, GranLogger.dummy()).index(
+        nesting="model", strict_constraint=False, allow_redundant_mts=False, sweep_mode=True
+    )
+    x_targets_by_h1 = {}
+    for _idx, (h1_name, matches) in meta[0].items():
+        t_names = tuple(sorted(m.name for m in matches))
+        if any(m.pure == "x" for m in matches):
+            x_targets_by_h1.setdefault(h1_name, []).append(t_names)
+
+    # In model mode, y, y|0.1, z, z|0.1 MUST target ('x', 'x|0.1') jointly — NEVER ('x',) or ('x|0.1',) alone!
+    for donor in ("y", "y|0.1", "z", "z|0.1"):
+        assert x_targets_by_h1.get(donor) == [("x", "x|0.1")], (donor, x_targets_by_h1.get(donor))
+
+    # End-to-end check on simulated `full` (<2>->b, y->x) and `semi` (<2>->b, w-><1>):
+    # full_m places y|0.1 -> [x, x|0.1] in one step; full_r/full_s place y|0.1 -> x|0.1 + nested fix -> x.
+    gen_dir = REPO / "data" / "gen_test"
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({
+        "task": "g", "n": 15, "rates": {"h_err": 0.0, "dup_err": 0.0, "loss_err": 0.0},
+        "datasets": {"full": [["<2>", "b"], ["y", "x"]], "semi": [["<2>", "b"], ["w", "<1>"]]},
+    }))
+    sim_dir = tmp_path / "sim"
+    grandma("-s", gen_dir / "spectree.tre", "--generate", plan, "-o", sim_dir, "--seed", "42", "-v", "0")
+
+    for ds in ("full", "semi"):
+        d = sim_dir / ds
+        truth = tree_canon(Tree((d / "true_mul_tree.tre").read_text().strip(), format=1))
+        for nest in ("model", "rectify", "strict_rectify"):
+            out = tmp_path / f"{ds}_{nest}"
+            grandma("-s", d / "species_tree.tre", "-g", d / "gene_trees.tre",
+                    "-o", out, "-m", "full", "--nesting", nest, "-i", "4", "-v", "0")
+            got = tree_canon(Tree((out / "final_multree.tre").read_text().strip(), format=1))
+            assert got == truth, (ds, nest, got, truth)
+
+    # Directly verify find_missing_targets: internal target x|0.1 -> missing {'x'} under BOTH
+    # rectify and strict_rectify; external root <2|0.1> -> missing {'<2>'} under rectify, empty under strict_rectify.
+    from grandma.config import GlobalContext
+    from grandma.flow import FlowManager
+    from grandma.models import MulTree
+    mt_int, h1_o, hx_o = st1.to_multi_mul_tree("y|0.1", ["x|0.1"])
+    md_int = MulTree(mt_int, ["y|0.1"], h1_o, hx_nodes=hx_o)
+    mt_ext, h1_e, hx_e = st1.to_multi_mul_tree("w", ["<2|0.1>"])
+    md_ext = MulTree(mt_ext, ["w"], h1_e, hx_nodes=hx_e)
+    for nest, exp_int, exp_ext in [("rectify", {"x"}, {"<2>"}), ("strict_rectify", {"x"}, set())]:
+        ctx = GlobalContext(root_dir=tmp_path / f"ctx_{nest}", log_file=tmp_path / f"ctx_{nest}.log",
+                            nesting=nest, nolog=True)
+        fm = FlowManager(ctx, "full", GranLogger.dummy(), is_beam=False)
+        assert fm.find_missing_targets(md_int) == exp_int, (nest, fm.find_missing_targets(md_int))
+        assert fm.find_missing_targets(md_ext) == exp_ext, (nest, fm.find_missing_targets(md_ext))
+
+
 # ================================================================================================
 # Checkpointing & resume
 # ================================================================================================

@@ -103,10 +103,36 @@ def expand(p: str) -> str:
     return os.path.expandvars(os.path.expanduser(str(p)))
 
 
-def fill(text: str, ds: dict) -> str:
+def resolve_exp_path(raw: str, exp_dir: Optional[Path]) -> Path:
+    """Resolve a path from an experiment file: absolute as-is; otherwise prefer relative to
+    the experiment file's folder, then CWD, then the repository root."""
+    p = Path(expand(str(raw)))
+    if p.is_absolute():
+        return p.resolve()
+    if exp_dir is not None and (exp_dir / p).exists():
+        return (exp_dir / p).resolve()
+    if p.exists():
+        return p.resolve()
+    if (REPO / p).exists():
+        return (REPO / p).resolve()
+    return (exp_dir / p).resolve() if exp_dir is not None else p.resolve()
+
+
+def fill(text: str, ds: dict, extra: Optional[dict] = None) -> str:
     """The placeholders an argument or a dataset file may use."""
-    return (text.replace("{dataset}", ds["dir"]).replace("{name}", ds["name"])
-                .replace("{basename}", Path(ds["dir"]).name))
+    out = (text.replace("{dataset}", ds["dir"]).replace("{name}", ds["name"])
+               .replace("{basename}", Path(ds["dir"]).name))
+    ploidies = ds.get("ploidies") or (extra.get("ploidies") if extra else None)
+    if "{ploidies}" in out:
+        if not ploidies:
+            sys.exit("Placeholder {ploidies} used, but no `ploidies = ...` path was set.")
+        out = out.replace("{ploidies}", str(ploidies))
+    if extra:
+        for key in ("toml_dir", "generated"):
+            tok = "{" + key + "}"
+            if tok in out and extra.get(key):
+                out = out.replace(tok, str(extra[key]))
+    return out
 
 
 def dataset_groups(spec) -> list:
@@ -142,17 +168,24 @@ def glob_name(pattern: str, match: str) -> str:
         return Path(match).name
 
 
-def resolve_datasets(groups: list) -> list:
-    """Every dataset: {name, dir, species_tree, gene_trees, truth (or None), args}."""
+def resolve_datasets(groups: list, exp_dir: Optional[Path] = None,
+                     default_ploidies: Optional[str] = None, extra: Optional[dict] = None) -> list:
+    """Every dataset: {name, dir, species_tree, gene_trees, truth (or None), args, ploidies (or None)}."""
     out, seen = [], {}
     for g in groups:
         names = {k: g.get(k, v) for k, v in DEFAULT_FILES.items()}
         prefix = str(g.get("prefix") or "")
         ds_args = str(g.get("args") or "")
+        g_ploidies = g.get("ploidies")
         candidates = []
         if g.get("paths"):
             for pattern in g["paths"]:
-                pat = expand(pattern)
+                pat = str(pattern)
+                if extra:
+                    for key in ("toml_dir", "generated"):
+                        if extra.get(key):
+                            pat = pat.replace("{" + key + "}", str(extra[key]))
+                pat = expand(pat)
                 if glob.has_magic(pat):
                     hits = sorted(h for h in glob.glob(pat) if Path(h).is_dir())
                     if not hits:
@@ -167,9 +200,20 @@ def resolve_datasets(groups: list) -> list:
             if prefix:
                 name = f"{prefix}{name}"
             ds = {"name": name, "dir": str(Path(d).resolve())}
+            if g_ploidies:
+                pf_raw = fill(str(g_ploidies), ds, extra)
+                pf = Path(expand(pf_raw))
+                if not pf.is_absolute():
+                    pf = (Path(ds["dir"]) / pf).resolve() if (Path(ds["dir"]) / pf).exists() else resolve_exp_path(pf_raw, exp_dir)
+                if not pf.is_file():
+                    sys.exit(f"Ploidies file not found for dataset {name}: {g_ploidies} (checked {pf})")
+                ds_ploidies = str(pf.resolve())
+            else:
+                ds_ploidies = default_ploidies
+            ds["ploidies"] = ds_ploidies
             files = {}
             for key in DEFAULT_FILES:
-                f = Path(expand(fill(str(names[key]), ds)))
+                f = Path(expand(fill(str(names[key]), ds, extra)))
                 files[key] = f if f.is_absolute() else Path(ds["dir"]) / f
             missing = [k for k in ("species_tree", "gene_trees") if not files[k].is_file()]
             if missing:
@@ -185,8 +229,107 @@ def resolve_datasets(groups: list) -> list:
             out.append({"name": name, "dir": ds["dir"], "species_tree": str(files["species_tree"].resolve()),
                         "gene_trees": str(files["gene_trees"].resolve()),
                         "truth": str(files["truth"].resolve()) if files["truth"].is_file() else None,
-                        "args": ds_args})
+                        "args": ds_args, "ploidies": ds_ploidies})
     return out
+
+
+def prepare_generated_datasets(exp: dict, root: Path, exp_dir: Optional[Path],
+                               default_ploidies: Optional[str] = None,
+                               dry_run: bool = False) -> tuple:
+    """Optional `[generate]` section: simulate missing datasets via `grandma --generate` (task='g')
+    before jobs run. Supports inline `datasets`/`n`/`rates` OR `config = 'to_generate.json'`.
+    Returns (gen_out_path_or_None, generated_dataset_dicts)."""
+    raw_gen = exp.get("generate")
+    if not raw_gen:
+        return None, []
+    gen = dict(raw_gen) if isinstance(raw_gen, dict) else {"config": str(raw_gen)}
+
+    cfg_dir = exp_dir
+    jcfg: dict = {}
+    if gen.get("config"):
+        cfg_path = resolve_exp_path(gen["config"], exp_dir)
+        if not cfg_path.is_file():
+            sys.exit(f"[generate].config not found: {gen['config']} (checked {cfg_path})")
+        jcfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg_dir = cfg_path.parent
+
+    st_raw = gen.get("species_tree")
+    if st_raw:
+        st_path = resolve_exp_path(st_raw, exp_dir)
+    else:
+        st_path = None
+        if cfg_dir is not None:
+            for cand in ("spectree.tre", "species_tree.tre"):
+                if (cfg_dir / cand).is_file():
+                    st_path = (cfg_dir / cand).resolve()
+                    break
+        if st_path is None:
+            sys.exit("[generate] needs `species_tree = ...` (path or filename in the TOML folder).")
+    if not st_path.is_file():
+        sys.exit(f"[generate].species_tree not found: {st_raw} (checked {st_path})")
+
+    gen_datasets = gen.get("datasets") if "datasets" in gen else jcfg.get("datasets")
+    if not gen_datasets or not isinstance(gen_datasets, dict):
+        sys.exit("[generate] needs a non-empty `datasets` table (inline `[generate.datasets]` or via `config`).")
+
+    gen_n = gen.get("n", jcfg.get("n", 50))
+    gen_rates = gen.get("rates", jcfg.get("rates", 0.1))
+    gen_seed = gen.get("seed", 42)
+    force_gen = bool(gen.get("force", False))
+    gen_out = resolve_exp_path(gen["out"], exp_dir) if gen.get("out") else (root / "_generated").resolve()
+
+    missing = {
+        ds_name: events
+        for ds_name, events in gen_datasets.items()
+        if force_gen or not (
+            (gen_out / ds_name / "species_tree.tre").is_file()
+            and (gen_out / ds_name / "gene_trees.tre").is_file()
+        )
+    }
+    if missing:
+        if dry_run:
+            print(f"Generate (dry-run): {len(missing)}/{len(gen_datasets)} dataset(s) into {gen_out} "
+                  f"(species_tree={st_path}, seed={gen_seed})")
+        else:
+            gen_out.mkdir(parents=True, exist_ok=True)
+            plan_path = gen_out / ".runner_generate.json"
+            plan = {"task": "g", "n": gen_n, "rates": gen_rates, "datasets": missing}
+            plan_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+            env = dict(os.environ)
+            env["PYTHONPATH"] = os.pathsep.join(p for p in (str(REPO), env.get("PYTHONPATH", "")) if p)
+            cmd = [sys.executable, "-m", "grandma", "-s", str(st_path),
+                   "--generate", str(plan_path), "-o", str(gen_out),
+                   "--seed", str(gen_seed), "-v", "0"]
+            try:
+                print(f"Generating {len(missing)}/{len(gen_datasets)} dataset(s) into {gen_out} (seed={gen_seed})...",
+                      flush=True)
+                res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                if res.returncode != 0:
+                    tail = (res.stderr or res.stdout or "").strip()[-2000:]
+                    sys.exit(f"Dataset generation failed (exit code {res.returncode}):\n{tail}")
+            finally:
+                plan_path.unlink(missing_ok=True)
+
+    ds_args = str(gen.get("args") or "")
+    prefix = str(gen.get("prefix") or "")
+    generated: list = []
+    for ds_name in gen_datasets:
+        d = (gen_out / ds_name).resolve()
+        st_f, gt_f, tr_f = d / "species_tree.tre", d / "gene_trees.tre", d / "true_mul_tree.tre"
+        if not (dry_run and ds_name in missing):
+            if not (st_f.is_file() and gt_f.is_file()):
+                sys.exit(f"Generated dataset {ds_name!r} missing species_tree.tre or gene_trees.tre in {d}")
+        has_truth = True if (dry_run and ds_name in missing) else tr_f.is_file()
+        generated.append({
+            "name": f"{prefix}{ds_name}",
+            "dir": str(d),
+            "species_tree": str(st_f),
+            "gene_trees": str(gt_f),
+            "truth": str(tr_f) if has_truth else None,
+            "args": ds_args,
+            "ploidies": default_ploidies,
+        })
+    return gen_out, generated
 
 
 def flag_part(flag: str, value) -> tuple:
@@ -230,13 +373,36 @@ def tool_command(cmd: str) -> list:
     return [sys.executable, "-m", "grandma"] if cmd.strip() == "grandma" else shlex.split(expand(cmd))
 
 
-def build_experiment(exp: dict, runs_root: Optional[str]) -> dict:
+def build_experiment(exp: dict, runs_root: Optional[str], dry_run: bool = False) -> dict:
     """The manifest: the experiment as resolved, and one entry per (dataset, configuration, tool)."""
     name = exp.get("name")
     if not name or not NAME_OK.match(name):
         sys.exit("The experiment needs a name (letters, digits, . _ - ...): `name = ...` or --name.")
     root = Path(expand(runs_root or exp.get("runs_dir") or DEFAULT_RUNS)).resolve() / name
-    datasets = resolve_datasets(dataset_groups(exp.get("datasets")))
+    exp_dir = Path(exp["_file"]).parent if exp.get("_file") else None
+
+    default_ploidies = None
+    if exp.get("ploidies"):
+        p_path = resolve_exp_path(exp["ploidies"], exp_dir)
+        if not p_path.is_file():
+            sys.exit(f"Ploidies file not found: {exp['ploidies']} (checked {p_path})")
+        default_ploidies = str(p_path)
+
+    gen_out, generated_ds = prepare_generated_datasets(
+        exp, root, exp_dir, default_ploidies=default_ploidies, dry_run=dry_run
+    )
+    extra = {
+        "ploidies": default_ploidies,
+        "toml_dir": str(exp_dir) if exp_dir is not None else None,
+        "generated": str(gen_out) if gen_out is not None else None,
+    }
+    if exp.get("datasets"):
+        datasets = resolve_datasets(
+            dataset_groups(exp.get("datasets")), exp_dir=exp_dir,
+            default_ploidies=default_ploidies, extra=extra,
+        )
+    else:
+        datasets = generated_ds
     if not datasets:
         sys.exit("No dataset found.")
     configs = resolve_configs(exp)
@@ -251,9 +417,9 @@ def build_experiment(exp: dict, runs_root: Optional[str]) -> dict:
         for cname, cargs in configs.items():
             for tname, tcmd in tools.items():
                 label = f"{tname}.{cname}" if len(tools) > 1 else cname
-                args = [fill(a, ds) for a in shlex.split(f"{cargs} {common} {ds_args}")]
+                args = [fill(a, ds, extra) for a in shlex.split(f"{cargs} {common} {ds_args}")]
                 if out_tpl:                                  # e.g. "{dataset}/../results/{config}"
-                    o = Path(expand(fill(out_tpl, ds).replace("{config}", cname).replace("{tool}", tname)
+                    o = Path(expand(fill(out_tpl, ds, extra).replace("{config}", cname).replace("{tool}", tname)
                                     .replace("{run}", label)))
                     out = (o if o.is_absolute() else root / o).resolve()
                 else:
@@ -310,6 +476,8 @@ def experiment_from_args(args) -> dict:
         exp["timeout"] = args.timeout
     if args.out is not None:
         exp["out"] = args.out
+    if getattr(args, "ploidies", None) is not None:
+        exp["ploidies"] = args.ploidies
     if getattr(args, "report_script", None) or getattr(args, "report_args", None):
         rep = dict(exp.get("report") or {})
         if getattr(args, "report_script", None):
@@ -317,8 +485,8 @@ def experiment_from_args(args) -> dict:
         if getattr(args, "report_args", None):
             rep["args"] = " ".join(args.report_args)
         exp["report"] = rep
-    if not exp.get("datasets"):
-        sys.exit("Give an experiment file, or --data (and --config) on the command line.")
+    if not exp.get("datasets") and not exp.get("generate"):
+        sys.exit("Give an experiment file (with datasets or [generate]), or --data (and --config) on the command line.")
     return exp
 
 
@@ -754,7 +922,7 @@ def to_run(man: dict, only, force: bool) -> list:
 
 
 def cmd_run(args):
-    man = build_experiment(experiment_from_args(args), args.runs_dir)
+    man = build_experiment(experiment_from_args(args), args.runs_dir, dry_run=args.dry_run)
     path = write_manifest(man)
     todo = to_run(man, args.only, args.force)
     n_sel = len(select(man["jobs"], args.only))
@@ -861,7 +1029,7 @@ def sbatch_script(man: dict, manifest: Path, mapfile: Path, n: int, s: dict) -> 
 
 def cmd_sbatch(args):
     exp = experiment_from_args(args)
-    man = build_experiment(exp, args.runs_dir)
+    man = build_experiment(exp, args.runs_dir, dry_run=args.dry_run)
     s = dict(man["slurm"])
     for key in ("partition", "account", "qos", "time", "mem", "gres", "conda_env", "scratch", "job_name"):
         if getattr(args, key) is not None:
@@ -1218,6 +1386,7 @@ def main(argv=None):
         p.add_argument("--runs-dir", help=f"where experiments go (default {DEFAULT_RUNS})")
         p.add_argument("--out", help="output folder per job, a template: {name}, {dataset}, {basename}, {config}, "
                                      "{tool}, {run}; relative = inside runs/<name> (default {name}/{run})")
+        p.add_argument("--ploidies", help="ploidy file path for {ploidies} placeholder (overrides `ploidies = ...`)")
         p.add_argument("--only", action="append", metavar="PATTERN",
                        help="only jobs whose id (dataset/config) or config matches (wildcards; repeatable)")
         p.add_argument("--force", action="store_true", help="rerun finished jobs too")

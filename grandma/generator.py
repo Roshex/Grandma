@@ -278,10 +278,11 @@ class DatasetGenerator:
 
                 tag = f"" 
                 
-                # Graft onto ALL perturbed targets
+                # Graft onto ALL perturbed targets (pass the TreeNode object itself — not target_node.name,
+                # which collides across copies when tag == "" and would stack every graft onto one copy)
                 for target_node in raw_targets:
                     # Perturb this specific target location
-                    p_target = self._perturb_location(gt_wrapper, target_node.name)
+                    p_target = self._perturb_location(gt_wrapper, target_node)
                     
                     # If perturbation moved off tree or node lost, try to stick to original
                     if not p_target: p_target = target_node
@@ -330,9 +331,9 @@ class DatasetGenerator:
                 
         self.logger.log(f"  Saved {len(all_simulated_gts)} gene trees to {ds_dir}", 'i')
 
-    def _perturb_location(self, tree: SmrtTree, start_name: str) -> Optional[TreeNode]:
+    def _perturb_location(self, tree: SmrtTree, start: Union[str, TreeNode]) -> Optional[TreeNode]:
         """Randomly walks up or down from start_node based on h_err."""
-        curr = tree.get_node(start_name)
+        curr = start if isinstance(start, TreeNode) else tree.get_node(start)
         if not curr: return None
         
         # Simple geometric walk

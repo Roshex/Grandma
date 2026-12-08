@@ -1,6 +1,5 @@
 {
-    "task": "e",
-    "skip_finished": true,
+    "task": "g+e",
     "executions": [
         "--nolog",
         "--norun",
@@ -14,12 +13,11 @@
         "-m count-mts",
         "-m build-mts",
         "-m check-nums",
-        "-m no-recon",
         "-m no-st",
         "-m st-only",
         "-m mixed-2 --nesting r",
         "-m mixed-2 --nesting m",
-        "-m split -n 3 -l 2 -b 5",
+        "-m mixed-2 --nesting s -n 3 -l 2 -b 5",
         "-m split -n 3 -l 2 -b 5 --rescore 5",
         "-m serial -n 3 -l 2 -b 5"
     ],

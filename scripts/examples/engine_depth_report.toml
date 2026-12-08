@@ -13,7 +13,7 @@ runs_dir = "E:/Repos/Grandma/runs"
 procs = 10
 # Note: no explicit -c flag so each engine uses its natural cap (15 for grampa/pw/sw-pw/sw-dp;
 # uncapped for dp/routed/mswdp). Default --nesting model creates multi-target MTs (c >= 3) at depth >= 1.
-common = "--debug --bench -v 3 -m full -i 5 --sample 0"
+common = "--debug --bench -v 3 -m full -i 3 --sample 0"
 
 # 4 dataset bins:
 #   - Taxa Low  (~15 taxa, 250 GTs): kall_250_gts_15_lvs, mb_250_gts_15_lvs

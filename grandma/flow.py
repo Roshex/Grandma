@@ -56,7 +56,7 @@ class BeamTracker:
         with open(self.filepath, 'w') as f:
             json.dump(self.state, f, indent=4)
 
-    def spawn_child(self, parent_id: str, task: str, mt_idx: int) -> str:
+    def spawn_child(self, parent_id: str, task: str, mt_idx: int, save: bool = True) -> str:
         """Registers a new branch in the search space and returns its unique ID (e.g. 'S42')."""
         child_id = f"S{self.state['next_id']}"
         self.state['next_id'] += 1
@@ -70,7 +70,8 @@ class BeamTracker:
         if parent_id in self.state['nodes']:
             self.state['nodes'][parent_id]['children'].append(child_id)
             
-        self.save()
+        if save:
+            self.save()
         return child_id
 
     def get_descendants(self, node_id: str) -> List[str]:
@@ -97,93 +98,131 @@ class BeamTracker:
                 stack.extend(children)
         return leaves
     
-    def block_branch(self, node_id: str) -> Set[str]:
-        """Marks node and all its descendants as blocked natively in the BeamTracker."""
+    @staticmethod
+    def _index_symlinks(history: Optional[HistoryType]) -> Tuple[Dict[Tuple[str, str], str], Dict[Tuple[str, str], List[str]]]:
+        """Build forward `(task_str, sym_parent) -> src_parent` and reverse `(task_str, src_parent) -> [sym_parent]` maps."""
+        fwd: Dict[Tuple[str, str], str] = {}
+        rev: Dict[Tuple[str, str], List[str]] = defaultdict(list)
+        if not history:
+            return fwd, rev
+        for task_tuple, parent_dict in history.items():
+            t_str = f"{task_tuple[0]}.{task_tuple[1]}"
+            for p_id, events in parent_dict.items():
+                if isinstance(events, dict) and "__symlink__" in events:
+                    src = events["__symlink__"]
+                    fwd[(t_str, p_id)] = src
+                    rev[(t_str, src)].append(p_id)
+        return fwd, rev
+
+    def is_node_blocked(self, node_id: str, history: Optional[HistoryType] = None,
+                        _rev_sym: Optional[Dict[Tuple[str, str], List[str]]] = None) -> bool:
+        """True iff `node_id` is marked blocked OR has no unblocked path from root (including symlink edges)."""
         nodes = self.state['nodes']
-        bad_descendants = set(self.get_descendants(node_id))
-        bad_descendants.add(node_id)
-        if node_id in nodes:
+        if node_id not in nodes:
+            return False
+        if _rev_sym is None:
+            _, _rev_sym = self._index_symlinks(history)
+
+        memo: Dict[str, bool] = {}
+
+        def _is_alive(nid: str, visiting: Set[str]) -> bool:
+            if nid in memo:
+                return memo[nid]
+            if nid in visiting:
+                return False
+            nd = nodes.get(nid)
+            if nd is None or nd.get('blocked', False):
+                memo[nid] = False
+                return False
+            parent = nd.get('parent')
+            if not parent:
+                memo[nid] = True
+                return True
+            visiting.add(nid)
+            # Alive if direct parent is alive OR any symlink parent pointing to direct parent for this task is alive
+            alive = _is_alive(parent, visiting)
+            if not alive and _rev_sym:
+                for sp in _rev_sym.get((nd['task'], parent), ()):
+                    if _is_alive(sp, visiting):
+                        alive = True
+                        break
+            visiting.remove(nid)
+            memo[nid] = alive
+            return alive
+
+        return not _is_alive(node_id, set())
+
+    def block_branch(self, node_id: str, history: Optional[HistoryType] = None, save: bool = True) -> Set[str]:
+        """Marks `node_id` and all descendants not kept alive by an unblocked symlink parent as blocked."""
+        nodes = self.state['nodes']
+        if node_id not in nodes:
+            return set()
+        if history is None:
+            bad_descendants = set(self.get_descendants(node_id))
+            bad_descendants.add(node_id)
             for nid in bad_descendants:
                 if nid in nodes:
                     nodes[nid]['blocked'] = True
+            if save:
+                self.save()
+            return bad_descendants
+
+        fwd_sym, rev_sym = self._index_symlinks(history)
+        nodes[node_id]['blocked'] = True
+        blocked_set: Set[str] = {node_id}
+
+        # Traverse both direct children and any symlinked task children whose last live parent just got blocked.
+        queue = list(nodes[node_id]['children'])
+        for (t_str, sym_p), src_p in fwd_sym.items():
+            if sym_p == node_id and src_p in nodes:
+                for cid in nodes[src_p]['children']:
+                    if nodes[cid]['task'] == t_str:
+                        queue.append(cid)
+
+        seen_q: Set[str] = set()
+        while queue:
+            cid = queue.pop()
+            if cid in seen_q or cid not in nodes:
+                continue
+            seen_q.add(cid)
+            if nodes[cid].get('blocked', False):
+                continue
+            # Check if cid still has ANY unblocked path from root (e.g. via an unblocked symlink sibling)
+            if not self.is_node_blocked(cid, history, _rev_sym=rev_sym):
+                continue
+            nodes[cid]['blocked'] = True
+            blocked_set.add(cid)
+            queue.extend(nodes[cid]['children'])
+            for (t_str, sym_p), src_p in fwd_sym.items():
+                if sym_p == cid and src_p in nodes:
+                    for scid in nodes[src_p]['children']:
+                        if nodes[scid]['task'] == t_str:
+                            queue.append(scid)
+
+        if save:
             self.save()
-        return bad_descendants
+        return blocked_set
 
     def build_virtual_graph(self, history: HistoryType):
-        """Cross-references History to generate missing symmetric nodes for downstream DP math."""
+        """Refreshes read-only symlink indices (`symlink_anchors`, legacy `fake_to_real`) from `history`
+        without mutating `self.state['nodes']` (preventing stale/frozen virtual clones across depths)."""
         self.fake_to_real.clear()
         self.symlink_anchors.clear()
         nodes = self.state['nodes']
-        
-        # Restore mapping from previously generated & saved fake nodes
-        for nid, ndata in list(nodes.items()):
+
+        # Backward compatibility if loading an older checkpoint/beam_tracker.json containing `is_copy` nodes.
+        for nid, ndata in nodes.items():
             if ndata.get('is_copy'):
-                p = ndata['parent']
-                if p and not nodes[p].get('is_copy'):
+                p = ndata.get('parent')
+                if p and p in nodes and not nodes[p].get('is_copy'):
                     self.symlink_anchors.add(p)
                 if 'real_source' in ndata:
                     self.fake_to_real[nid] = ndata['real_source']
-                    
-        # Find all symlinks recorded in history
-        symlinks = []
-        for task_tuple, parent_dict in history.items():
+
+        for _task_tuple, parent_dict in history.items():
             for p_id, events in parent_dict.items():
                 if isinstance(events, dict) and "__symlink__" in events:
-                    symlinks.append((task_tuple, p_id, events["__symlink__"]))
                     self.symlink_anchors.add(p_id)
-
-        # Sort from Highest Depth (Deepest) to Lowest Depth (Root)
-        # x[0] is the task_tuple (depth, idx). x[0][0] is the depth.
-        symlinks.sort(key=lambda x: x[0][0], reverse=True)
-
-        def clone_subtree(real_node_id, new_parent_id):
-            fake_id = f"S{self.state['next_id']}"
-            self.state['next_id'] += 1
-
-            # Resolve the ultimate real source for chained copies
-            # If the node we are copying is already a copy, grab its original source
-            ultimate_source = nodes[real_node_id].get('real_source', real_node_id)
-            
-            self.fake_to_real[fake_id] = ultimate_source
-            
-            real_node = nodes[real_node_id]
-            fake_node = real_node.copy()
-            fake_node['parent'] = new_parent_id
-            fake_node['children'] = []
-            fake_node['is_copy'] = True
-            fake_node['real_source'] = ultimate_source 
-            nodes[fake_id] = fake_node
-            
-            if new_parent_id in nodes:
-                nodes[new_parent_id]['children'].append(fake_id)
-                
-            for child_id in real_node.get('children', []):
-                clone_subtree(child_id, fake_id)
-
-        # Generate missing fake nodes dynamically
-        graph_modified = False
-        for task_tuple, sym_parent, src_parent in symlinks:
-            sym_parent_node = nodes[sym_parent]
-            
-            task_str = f"{task_tuple[0]}.{task_tuple[1]}"
-            
-            already_generated = any(
-                nodes[cid].get('is_copy') and nodes[cid]['task'] == task_str
-                for cid in sym_parent_node['children']
-            )
-            if already_generated: continue
-
-            self.symlink_anchors.add(sym_parent)
-            src_node = nodes[src_parent]
-            
-            for child_id in src_node['children']:
-                child_node = nodes[child_id]
-                if child_node['task'] == task_str:
-                    clone_subtree(child_id, sym_parent)
-                    graph_modified = True
-                        
-        if graph_modified:
-            self.save()
 
 class PathNavigator:
     """Handles all Dynamic Programming, Greedy Pathing, and Graph Visualizations."""
@@ -222,169 +261,285 @@ class PathNavigator:
             
         return parent_data.get(real_node, {})
 
-    def compute_all_universes(self, start_node: str = "S0", max_depth: Optional[int] = None) -> Tuple[List[Tuple[float, Set[str], str]], Dict[str, float]]:
-        """
-        Computes all combinatorial paths optimally using Delta Scoring (Parsimony Savings).
-        Returns a sorted list of: (Absolute Score, Set of Node IDs, Formatted Lineage String)
-        """
-        from itertools import product
-        from collections import defaultdict
-        import heapq
-        
+    def _build_dag_indices(self):
+        """Build read-only symlink-aware indices over `self.history` and `self.tracker.state['nodes']`
+        in O(|history| + |V|), without mutating `tracker.state['nodes']`."""
         nodes = self.tracker.state['nodes']
-        memo = {}
-
-        # The history tasks that list each state as a parent, in history order: built once,
-        # instead of scanning the whole history at every node (O(nodes x history)).
         hist_pos = {t: k for k, t in enumerate(self.history)}
-        tasks_of = defaultdict(list)
+        tasks_of: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
+        symlink_map: Dict[Tuple[Tuple[int, int], str], str] = {}
         for t_tuple, parent_dict in self.history.items():
-            for parent in parent_dict:
+            for parent, events in parent_dict.items():
                 tasks_of[parent].append(t_tuple)
-        
-        def traverse(node_id: str) -> List[Tuple[float, Set[str], str]]:
+                if isinstance(events, dict) and "__symlink__" in events:
+                    symlink_map[(t_tuple, parent)] = events["__symlink__"]
+
+        children_by_task: Dict[Tuple[str, str], List[str]] = defaultdict(list)
+        for nid, ndata in nodes.items():
+            if ndata.get('is_copy'):
+                continue
+            for cid in ndata.get('children', ()):
+                cnode = nodes.get(cid)
+                if cnode is not None and not cnode.get('is_copy'):
+                    children_by_task[(nid, cnode['task'])].append(cid)
+
+        return hist_pos, tasks_of, symlink_map, children_by_task
+
+    @staticmethod
+    def _resolve_owner(symlink_map: Dict[Tuple[Tuple[int, int], str], str],
+                       t_tuple: Tuple[int, int], node_id: str) -> str:
+        curr = node_id
+        seen: Set[str] = set()
+        while (t_tuple, curr) in symlink_map and curr not in seen:
+            seen.add(curr)
+            curr = symlink_map[(t_tuple, curr)]
+        return curr
+
+    @staticmethod
+    def _merge_sorted_top_k(option_lists: List[List[Tuple[float, Set[str], str]]], k: int
+                            ) -> List[Tuple[float, List[Tuple[float, Set[str], str]]]]:
+        """Exact O(K log K) best-first merge of sorted option lists to top-k combinations.
+        Returns `[(sum_delta, [chosen_opt_per_task, ...]), ...]` sorted ascending by sum_delta."""
+        import heapq
+
+        if not option_lists or any(not lst for lst in option_lists):
+            return []
+        acc: List[Tuple[float, List[Tuple[float, Set[str], str]]]] = [
+            (opt[0], [opt]) for opt in option_lists[0][:k]
+        ]
+        for nxt in option_lists[1:]:
+            if not acc or not nxt:
+                return []
+            heap = [(acc[0][0] + nxt[0][0], 0, 0)]
+            visited = {(0, 0)}
+            merged: List[Tuple[float, List[Tuple[float, Set[str], str]]]] = []
+            while heap and len(merged) < k:
+                s, i, j = heapq.heappop(heap)
+                merged.append((s, acc[i][1] + [nxt[j]]))
+                if i + 1 < len(acc) and (i + 1, j) not in visited:
+                    visited.add((i + 1, j))
+                    heapq.heappush(heap, (acc[i + 1][0] + nxt[j][0], i + 1, j))
+                if j + 1 < len(nxt) and (i, j + 1) not in visited:
+                    visited.add((i, j + 1))
+                    heapq.heappush(heap, (acc[i][0] + nxt[j + 1][0], i, j + 1))
+            acc = merged
+        return acc
+
+    def compute_exact_dp(self, start_node: str = "S0", max_depth: Optional[int] = None
+                         ) -> Tuple[Dict[str, float], Dict[str, Dict[Tuple[int, int], Optional[str]]],
+                                    Dict[str, float], Dict[str, List[Tuple[Tuple[int, int], str]]],
+                                    Dict[Tuple[Tuple[int, int], str], str]]:
+        """Exact O(|V| + |E|) bottom-up DAG DP (zero `max_combs` truncation, live symlink resolution).
+        Returns `(best_down, best_choice, local_deltas, expected_tasks_of, symlink_map)`."""
+        self.tracker.build_virtual_graph(self.history)
+        nodes = self.tracker.state['nodes']
+        hist_pos, tasks_of, symlink_map, children_by_task = self._build_dag_indices()
+
+        best_down: Dict[str, float] = {}
+        best_choice: Dict[str, Dict[Tuple[int, int], Optional[str]]] = {}
+        local_deltas: Dict[str, float] = {}
+        expected_tasks_of: Dict[str, List[Tuple[Tuple[int, int], str]]] = {}
+
+        def dfs(node_id: str) -> float:
+            if node_id in best_down:
+                return best_down[node_id]
             node = nodes[node_id]
-            
             task = self._parse_task(node['task'])
             parent_id = node['parent']
             current_depth = task[0]
-            
-            # --- Calculate Local Delta (Parsimony Savings) ---
+
             passed = True
             blocked = node.get('blocked', False)
             local_delta = 0.0
-            
             if parent_id:
                 ev = self._get_hist_node(task, parent_id, node_id)
                 in_data = self._get_hist_node(task, parent_id, "In")
                 in_score = in_data['score']
                 passed = ev.get('passed', True)
-                
-                if passed:
-                    out_score = ev['score']
-                    # Delta is negative if parsimony improves (score drops)
-                    local_delta = out_score - in_score
+                local_delta = (ev['score'] - in_score) if passed else 0.0
+            local_deltas[node_id] = local_delta
+
+            if not passed or blocked or (max_depth is not None and current_depth >= max_depth):
+                val = float('inf') if node_id in self.dead_states else local_delta
+                best_down[node_id] = val
+                best_choice[node_id] = {}
+                expected_tasks_of[node_id] = []
+                return val
+
+            real_node = self.tracker.fake_to_real.get(node_id, node_id)
+            listed = set(tasks_of.get(real_node, ())) | set(tasks_of.get(node_id, ()))
+            expected_tasks = [
+                (t_tuple, f"{t_tuple[0]}.{t_tuple[1]}")
+                for t_tuple in sorted(listed, key=hist_pos.__getitem__)
+            ]
+            expected_tasks_of[node_id] = expected_tasks
+
+            if not expected_tasks:
+                val = float('inf') if node_id in self.dead_states else local_delta
+                best_down[node_id] = val
+                best_choice[node_id] = {}
+                return val
+
+            total = local_delta
+            choices: Dict[Tuple[int, int], Optional[str]] = {}
+            for t_tuple, t_str in expected_tasks:
+                owner = self._resolve_owner(symlink_map, t_tuple, real_node)
+                cids = children_by_task.get((owner, t_str), [])
+                if cids:
+                    best_c = min(cids, key=dfs)
+                    choices[t_tuple] = best_c
+                    total += dfs(best_c)
                 else:
-                    local_delta = 0.0
+                    choices[t_tuple] = None  # failed branch: delta 0.0
+
+            best_down[node_id] = total
+            best_choice[node_id] = choices
+            return total
+
+        if start_node in nodes:
+            dfs(start_node)
+        return best_down, best_choice, local_deltas, expected_tasks_of, symlink_map
+
+    def compute_all_universes(self, start_node: str = "S0", max_depth: Optional[int] = None,
+                              max_combs: Optional[int] = None
+                              ) -> Tuple[List[Tuple[float, Set[str], str]], Dict[str, float]]:
+        """
+        Computes top-k combinatorial universes using Delta Scoring (Parsimony Savings),
+        read-only live symlink resolution, per-node DAG memoization, and O(K log K) top-K merge.
+        Returns a sorted list of: (Delta Score, Set of Node IDs, Formatted Lineage String)
+        """
+        self.tracker.build_virtual_graph(self.history)
+        k_limit = self.max_combs if max_combs is None else max_combs
+        nodes = self.tracker.state['nodes']
+        memo: Dict[str, float] = {}
+        results_cache: Dict[str, List[Tuple[float, Set[str], str]]] = {}
+        hist_pos, tasks_of, symlink_map, children_by_task = self._build_dag_indices()
+
+        def traverse(node_id: str) -> List[Tuple[float, Set[str], str]]:
+            if node_id in results_cache:
+                return results_cache[node_id]
+
+            node = nodes[node_id]
+            task = self._parse_task(node['task'])
+            parent_id = node['parent']
+            current_depth = task[0]
+
+            # --- Calculate Local Delta (Parsimony Savings) ---
+            passed = True
+            blocked = node.get('blocked', False)
+            local_delta = 0.0
+            if parent_id:
+                ev = self._get_hist_node(task, parent_id, node_id)
+                in_data = self._get_hist_node(task, parent_id, "In")
+                in_score = in_data['score']
+                passed = ev.get('passed', True)
+                local_delta = (ev['score'] - in_score) if passed else 0.0
 
             # --- Base Case: Forced Leaf ---
             if not passed or blocked or (max_depth is not None and current_depth >= max_depth):
                 if node_id in self.dead_states:
                     local_delta = float('inf')
                 memo[node_id] = local_delta
-                return [(local_delta, {node_id}, node_id)]
-
-            # --- Identify Surviving Children in the Graph ---
-            children = node['children']
-            groups = defaultdict(list)
-            for cid in children:
-                c_node = nodes[cid]
-                groups[c_node['task']].append(cid)
+                res = [(local_delta, {node_id}, node_id)]
+                results_cache[node_id] = res
+                return res
 
             # --- Identify Expected Tasks from History ---
             real_node = self.tracker.fake_to_real.get(node_id, node_id)
             listed = set(tasks_of.get(real_node, ())) | set(tasks_of.get(node_id, ()))
-            expected_tasks = [(t_tuple, f"{t_tuple[0]}.{t_tuple[1]}")
-                              for t_tuple in sorted(listed, key=hist_pos.__getitem__)]
+            expected_tasks = [
+                (t_tuple, f"{t_tuple[0]}.{t_tuple[1]}")
+                for t_tuple in sorted(listed, key=hist_pos.__getitem__)
+            ]
 
             # --- Base Case: Natural Leaf ---
-            if not expected_tasks and not children:
+            if not expected_tasks:
+                if node_id in self.dead_states:
+                    local_delta = float('inf')
                 memo[node_id] = local_delta
-                return [(local_delta, {node_id}, node_id)]
+                res = [(local_delta, {node_id}, node_id)]
+                results_cache[node_id] = res
+                return res
 
-            # --- Build Options for ALL Expected Branches ---
-            task_options = []
+            # --- Build Sorted Options for ALL Expected Branches (resolving symlinks read-only) ---
+            task_options: List[List[Tuple[float, Set[str], str]]] = []
             for t_tuple, t_str in expected_tasks:
-                if t_str in groups and groups[t_str]:
-                    # Branch survived: Traverse its children
-                    options = []
-                    for cid in groups[t_str]:
+                owner = self._resolve_owner(symlink_map, t_tuple, real_node)
+                cids = children_by_task.get((owner, t_str), [])
+                if cids:
+                    options: List[Tuple[float, Set[str], str]] = []
+                    for cid in cids:
                         options.extend(traverse(cid))
-                    task_options.append(options)
+                    options.sort(key=lambda x: x[0])
+                    task_options.append(options[:k_limit])
                 else:
-                    # Branch failed entirely: Delta is exactly 0.0
                     task_options.append([(0.0, set(), f"FAIL({t_str})")])
 
-            # --- Dynamic Yielding (Memory Optimization) ---
-            def combo_generator():
-                for combo in product(*task_options):
-                    # Universe Delta = My Delta + Sum of Children Deltas
-                    delta_sum = local_delta + sum(c[0] for c in combo)
-                    
-                    combined_nodes = {node_id}
-                    for c in combo:
-                        combined_nodes.update(c[1])
-                    
-                    if len(combo) == 1:
-                        lineage_str = f"{node_id} -> {combo[0][2]}"
-                    else:
-                        branches = " & ".join(f"({c[2]})" for c in combo)
-                        lineage_str = f"{node_id} -> [{branches}]"
-                        
-                    yield (delta_sum, combined_nodes, lineage_str)
-            
-            # Keep Top max_combs combinations based on best (lowest/most negative) delta
-            pruned = heapq.nsmallest(self.max_combs, combo_generator(), key=lambda x: x[0])
-            
+            # --- Exact O(K log K) Merge ---
+            merged = self._merge_sorted_top_k(task_options, k_limit)
+            pruned: List[Tuple[float, Set[str], str]] = []
+            for child_delta_sum, combo in merged:
+                delta_sum = local_delta + child_delta_sum
+                combined_nodes = {node_id}
+                for c in combo:
+                    combined_nodes.update(c[1])
+                if len(combo) == 1:
+                    lineage_str = f"{node_id} -> {combo[0][2]}"
+                else:
+                    branches = " & ".join(f"({c[2]})" for c in combo)
+                    lineage_str = f"{node_id} -> [{branches}]"
+                pruned.append((delta_sum, combined_nodes, lineage_str))
+
             memo[node_id] = pruned[0][0] if pruned else float('inf')
+            results_cache[node_id] = pruned
             return pruned
 
-        # Run traversal to get delta-based universes
-        delta_universes = traverse(start_node)
-        
-        # --- Convert Deltas back to Absolute Scores ---
-        final_universes = []
-        for delta, nodes_set, lineage in delta_universes:
-            final_universes.append((delta, nodes_set, lineage))
-
+        final_universes = traverse(start_node)
         return final_universes, memo
         
     def _get_greedy_universe(self, start_node: str = "S0", max_depth: Optional[int] = None) -> Set[str]:
-        """Fast, top-down extraction of the purely greedy path, ignoring DP lookahead."""
+        """Fast, top-down extraction of the purely greedy path, symlink- and block-aware."""
         nodes = self.tracker.state['nodes']
+        hist_pos, tasks_of, symlink_map, children_by_task = self._build_dag_indices()
         greedy_states = set()
         active = [start_node]
         
         while active:
             next_active = []
             for node_id in active:
+                if node_id in greedy_states or node_id not in nodes:
+                    continue
                 greedy_states.add(node_id)
                 node = nodes[node_id]
-                
+                if node.get('blocked', False):
+                    continue
                 task = self._parse_task(node['task'])
+                if node['parent']:
+                    ev = self._get_hist_node(task, node['parent'], node_id)
+                    if not ev.get('passed', True):
+                        continue
                 if max_depth is not None and task[0] >= max_depth:
                     continue
-                
-                children = node['children']
-                if not children: continue
-                
-                # Group children by task (AND logic for splits)
-                groups = defaultdict(list)
-                for cid in children:
-                    c_node = nodes[cid]
-                    groups[c_node['task']].append(cid)
-                        
-                # For each required sub-task, greedily pick the lowest *immediate* score
-                for t_str, cids in groups.items():
+
+                real_node = self.tracker.fake_to_real.get(node_id, node_id)
+                listed = set(tasks_of.get(real_node, ())) | set(tasks_of.get(node_id, ()))
+                expected_tasks = sorted(listed, key=hist_pos.__getitem__)
+
+                for t_tuple in expected_tasks:
+                    t_str = f"{t_tuple[0]}.{t_tuple[1]}"
+                    owner = self._resolve_owner(symlink_map, t_tuple, real_node)
+                    cids = children_by_task.get((owner, t_str), [])
                     best_score = float('inf')
                     best_cid = None
                     for cid in cids:
-                        c_node = nodes[cid]
-                        c_task = self._parse_task(c_node['task'])
-                        
-                        ev = self._get_hist_node(c_task, node_id, cid)
-                        passed = ev.get('passed', True)
-                        
-                        if passed:
+                        ev = self._get_hist_node(t_tuple, owner, cid)
+                        if ev.get('passed', True):
                             s = ev['score']
                         else:
-                            in_data = self._get_hist_node(c_task, node_id, "In")
-                            s = in_data['score']
-                            
+                            s = self._get_hist_node(t_tuple, owner, "In")['score']
                         if s < best_score:
                             best_score = s
                             best_cid = cid
-                            
                     if best_cid:
                         next_active.append(best_cid)
             active = next_active
@@ -417,26 +572,92 @@ class PathNavigator:
         return dict(sorted(flat_hist.items()))
 
     def get_bulk_histories(self, target_states: Set[str]) -> Dict[str, Tuple[Dict, str, Set[str]]]:
-        """Computes DP math exactly ONCE, then extracts, per target state, the flat history,
-        lineage and state set of the best universe containing it."""
-        self.tracker.build_virtual_graph(self.history)
-        all_universes, _ = self.compute_all_universes(start_node="S0")
+        """Computes exact O(|V| + |E|) rerooting DP ONCE (no `max_combs` truncation), then
+        reconstructs the exact best universe containing each target state in O(|V_univ|)."""
         nodes = self.tracker.state['nodes']
-        
-        results = {}
-        
+        best_down, best_choice, local_deltas, expected_tasks_of, symlink_map = self.compute_exact_dp(start_node="S0")
+        if "S0" not in best_down:
+            return {}
+
+        # Top-down DP over the symlink DAG: compute exact `best_up[u]` = minimum delta of a valid
+        # universe from "S0" down to `u` (excluding `best_down[u]`, including all sibling AND-branches),
+        # and record the optimal incoming edge `(parent_id, t_tuple)` into `u`.
+        _, _, _, children_by_task = self._build_dag_indices()
+        best_up: Dict[str, float] = {"S0": 0.0}
+        best_in_edge: Dict[str, Tuple[str, Tuple[int, int]]] = {}
+
+        # Process reachable nodes in topological order: S0 first, then ascending (depth, task_idx),
+        # so Rectify fix chains (d, 0) -> (d, 1) -> (d, 2) at the same depth stay strictly parent-before-child.
+        def _topo_key(nid: str):
+            if nid == "S0":
+                return (-1, -1, 0)
+            t = self._parse_task(nodes[nid]['task'])
+            num = int(nid[1:]) if nid.startswith('S') and nid[1:].isdigit() else 0
+            return (t[0], t[1], num)
+
+        topo = sorted(best_down.keys(), key=_topo_key)
+        for u in topo:
+            if u not in best_up or best_up[u] == float('inf'):
+                continue
+            exp_tasks = expected_tasks_of.get(u, [])
+            if not exp_tasks:
+                continue
+            task_best = {}
+            for t_tuple, _t_str in exp_tasks:
+                bc = best_choice[u].get(t_tuple)
+                task_best[t_tuple] = best_down[bc] if bc is not None else 0.0
+            sum_all = sum(task_best.values())
+            base_u = best_up[u] + local_deltas[u]
+            real_u = self.tracker.fake_to_real.get(u, u)
+            for t_tuple, t_str in exp_tasks:
+                sib_sum = sum_all - task_best[t_tuple]
+                cand_up = base_u + sib_sum
+                owner = self._resolve_owner(symlink_map, t_tuple, real_u)
+                for cid in children_by_task.get((owner, t_str), ()):
+                    if cid not in best_down:
+                        continue
+                    if cand_up < best_up.get(cid, float('inf')):
+                        best_up[cid] = cand_up
+                        best_in_edge[cid] = (u, t_tuple)
+
+        def _reconstruct_with_forced(forced: Dict[Tuple[str, Tuple[int, int]], str]) -> Tuple[Set[str], str]:
+            state_set: Set[str] = set()
+
+            def build(u: str) -> str:
+                state_set.add(u)
+                exp_tasks = expected_tasks_of.get(u, [])
+                if not exp_tasks:
+                    return u
+                parts = []
+                for t_tuple, t_str in exp_tasks:
+                    chosen = forced.get((u, t_tuple), best_choice[u].get(t_tuple))
+                    if chosen is not None:
+                        parts.append(build(chosen))
+                    else:
+                        parts.append(f"FAIL({t_str})")
+                if len(parts) == 1:
+                    return f"{u} -> {parts[0]}"
+                return f"{u} -> [" + " & ".join(f"({p})" for p in parts) + "]"
+
+            lineage = build("S0")
+            return state_set, lineage
+
+        results: Dict[str, Tuple[Dict, str, Set[str]]] = {}
         for s_id in target_states:
-            # Instantly filter the pre-computed math
-            valid_universes = [u for u in all_universes if s_id in u[1]]
-            if not valid_universes: continue
-                
-            # Extract the nodes for this specific target
-            _, best_states, lineage_str = valid_universes[0]
-            
+            if s_id not in best_up or best_down.get(s_id, float('inf')) == float('inf'):
+                continue
+            forced: Dict[Tuple[str, Tuple[int, int]], str] = {}
+            curr = s_id
+            while curr in best_in_edge:
+                p_id, t_tuple = best_in_edge[curr]
+                forced[(p_id, t_tuple)] = curr
+                curr = p_id
+            if curr != "S0":
+                continue
+            best_states, lineage_str = _reconstruct_with_forced(forced)
             flat_hist = self._flatten_history(best_states, nodes)
-                
-            results[s_id] = (flat_hist, lineage_str, set(best_states))
-            
+            results[s_id] = (flat_hist, lineage_str, best_states)
+
         return results
 
     def get_multiverse_history(self, target_state_id: Optional[str] = None, start_node: str = "S0", max_depth: Optional[int] = None) -> Tuple[Dict[Tuple[int, int], Dict], str]:
@@ -801,7 +1022,7 @@ class FlowManager:
             h_nodes = [nonin_mt.h1_node] + nonin_mt.hx_nodes
             transform_result = transform(nonin_mt, i, j) if transform else None
             sister_nodes = [nonin_mt.mt.get_sis(n) for n in h_nodes]
-            new_state_id = self.tracker.spawn_child(search_state_id, f"{i}.{j}", nonin_idx)
+            new_state_id = self.tracker.spawn_child(search_state_id, f"{i}.{j}", nonin_idx, save=False)
 
             self.ctx.history[(i, j)][search_state_id][new_state_id] = {
                 'mt_idx': nonin_idx,
@@ -816,6 +1037,7 @@ class FlowManager:
             if passed:
                 passed_events.append((nonin_idx, nonin_mt, new_state_id, transform_result, nonin_score))
 
+        self.tracker.save()
         self.ctx.history.save()
         return passed_events
         
@@ -918,7 +1140,7 @@ class FlowManager:
         if missing and self.ctx.nesting == "strict_rectify":
             # t's own parent is the new <P> node, so test the lineage on another copy
             up = missing[0].up
-            parental_count = len(mt.match(up.pure)) if up is not None else 0
+            parental_count = len(mt.get_targets(up)) if up is not None else 0
             if parental_count != len(copies):
                 self.logger.log(f"Nested Fix: target lineage '{t.pure}' is the root of a duplicated lineage "
                                 f"(external); strict_rectify places no extra copies.", 'd')
@@ -1051,15 +1273,7 @@ class FlowManager:
     # --- Shared batch assimilation (serial and split regimes) ---
 
     def is_blocked(self, state_id: str) -> bool:
-        nodes = self.tracker.state['nodes']
-        curr = state_id
-        seen = set()
-        while curr and curr in nodes and curr not in seen:
-            if nodes[curr].get('blocked', False):
-                return True
-            seen.add(curr)
-            curr = nodes[curr].get('parent')
-        return False
+        return self.tracker.is_node_blocked(state_id, self.ctx.history)
 
     # Scores are stored rounded to 3 decimals (reconcile): fractional weights (harmonic
     # quota) differ from the exact sum of map costs by up to 5e-4.
@@ -1480,74 +1694,70 @@ class FlowManager:
 
         if l_val <= 0 and b_val <= 0: return
 
-        # Optimization: only query the global universes once to execute both filters
         graph_mutated = False
-        all_universes = []
         blocked_str = lambda lst: f"branches {', '.join(lst)}" if len(lst) <= 5 else f"branch {len(lst)} states"
 
-        # Lookahead Filtration
+        # Lookahead Filtration (exact O(|V|+|E|) symlink-aware DP; zero max_combs truncation)
         if l_val > 0 and depth >= l_val:
-            all_universes, _ = self.navigator.compute_all_universes(start_node="S0")
-            valid_universes = [u for u in all_universes if u[0] != float('inf')]
-            
-            # If no valid universes, quit this filter
-            target_prune_depth = depth - l_val if valid_universes else None
-            
+            best_down, _, _, _, _ = self.navigator.compute_exact_dp(start_node="S0")
+            target_prune_depth = depth - l_val if best_down.get("S0", float('inf')) != float('inf') else None
+
             if target_prune_depth is not None and target_prune_depth >= 0:
                 nodes = self.tracker.state['nodes']
+                _, rev_sym = self.tracker._index_symlinks(self.ctx.history)
                 prune_candidates = defaultdict(list)
                 blocked = []
-                
-                # Group sibling OR-choices at target prune depth by (parent, task)
+
+                # Group live, real sibling OR-choices at target_prune_depth by (parent, task)
                 for nid, ndata in nodes.items():
+                    if ndata.get('is_copy') or ndata.get('blocked'):
+                        continue
+                    p_id = ndata['parent']
+                    if not p_id or self.tracker.is_node_blocked(p_id, self.ctx.history, _rev_sym=rev_sym):
+                        continue
                     task = self.navigator._parse_task(ndata['task'])
                     if task[0] == target_prune_depth:
-                        p_id = ndata['parent']
-                        if p_id: prune_candidates[(p_id, ndata['task'])].append(nid)
+                        prune_candidates[(p_id, ndata['task'])].append(nid)
 
-                # Pre-compute the best score for every node in O(Universes) time
-                node_best_scores = defaultdict(lambda: float('inf'))
-                for score, nodes_set, _ in valid_universes:
-                    for node in nodes_set:
-                        if score < node_best_scores[node]:
-                            node_best_scores[node] = score
-                            
                 for _, children in prune_candidates.items():
-                    if len(children) <= 1: continue # No sibling choices to prune
-
-                    # O(Children) lookup instead of O(Children * Universes)
-                    best_child = min(children, key=lambda c: node_best_scores[c])
-                    
-                    if node_best_scores[best_child] != float('inf'):
+                    if len(children) <= 1:
+                        continue  # No sibling choices to prune
+                    best_child = min(children, key=lambda c: best_down.get(c, float('inf')))
+                    if best_down.get(best_child, float('inf')) != float('inf'):
                         for child_id in children:
                             if child_id != best_child:
-                                bad_descendants = self.tracker.block_branch(child_id)
+                                self.tracker.block_branch(child_id, history=self.ctx.history, save=False)
                                 blocked.append(child_id)
 
                 if blocked:
+                    self.tracker.save()
                     graph_mutated = True
                     self.logger.log(f"Lookahead ({l_val}): Blocked sub-optimal {blocked_str(blocked)} originating from depth {target_prune_depth}", 'i')
 
-        # Max Breadth Filtration
+        # Max Breadth Filtration (ranks active universes only so finished/blocked branches cannot starve active ones)
         if b_val > 0:
-            if graph_mutated or not all_universes:
-                all_universes, _ = self.navigator.compute_all_universes(start_node="S0")
-                
-            valid_universes = [u for u in all_universes if u[0] != float('inf')]
-            
-            if len(valid_universes) > b_val:
-                top_universes = valid_universes[:b_val]
-                allowed_active_nodes = set()
-                for score, nodes_set, _ in top_universes:
+            active_set = {s for s in current_active_states if not self.is_blocked(s)}
+            if not active_set:
+                return
+            all_universes, _ = self.navigator.compute_all_universes(
+                start_node="S0", max_combs=max(self.navigator.max_combs, b_val)
+            )
+            active_universes = [u for u in all_universes if u[0] != float('inf') and (u[1] & active_set)]
+
+            if len(active_universes) > b_val:
+                top_universes = active_universes[:b_val]
+                allowed_active_nodes: Set[str] = set()
+                for _score, nodes_set, _ in top_universes:
                     allowed_active_nodes.update(nodes_set)
                 blocked = []
 
                 for state_id in current_active_states:
-                    if state_id not in allowed_active_nodes:
-                        bad_descendants = self.tracker.block_branch(state_id)
+                    if state_id in active_set and state_id not in allowed_active_nodes:
+                        self.tracker.block_branch(state_id, history=self.ctx.history, save=False)
                         blocked.append(state_id)
-                        
+
                 if blocked:
+                    self.tracker.save()
                     graph_mutated = True
                     self.logger.log(f"Breadth ({b_val}): Blocked {blocked_str(blocked)} from depth {depth+1} (capping at {b_val} top branches)", 'i')
 

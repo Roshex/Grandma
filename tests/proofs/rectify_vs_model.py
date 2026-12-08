@@ -141,22 +141,24 @@ if __name__ == "__main__":
                 stats['model_absent'] += 1
                 tree, nfix, ok = rectify_final(st, h1, t, depth, "rectify", "new")
                 key = 'absent_rect_' + ('unplaced' if not ok else f'fixes{min(nfix, 2)}')
-                # model defines no reference here (some copy of t's lineage already has H1 as
-                # its sister): check directly that H1 ends up beside EVERY copy, using exactly
-                # one new H1 copy per copy that lacked one.
-                h1p, tp = st.get_node(h1).pure, st.get_node(t).pure
-                lacking = [v for v in st.match(tp) if not (st.get_sis(v) is not None and st.get_sis(v).pure == h1p)]
+                # model defines no reference here (some copy of t's lineage already has H1 as its
+                # sister): check directly that H1 ends up beside EVERY copy of t's lineage, using
+                # exactly one new H1 copy per copy that lacked one.
+                h1n, tn = st.get_node(h1), st.get_node(t)
+                h1p, tp = h1n.pure, tn.pure
+                t_group = st.get_targets(tn)
+                lacking = [v for v in t_group if not (st.get_sis(v) is not None and st.get_sis(v).pure == h1p)]
                 n_h1 = lambda tr: sum(1 for x in tr.ete_tree.traverse() if x.pure == h1p)
-                fin_copies = [x for x in tree.ete_tree.traverse() if x.pure == tp] if ok else []
+                t_group_names = {v.name for v in t_group}
+                fin_copies = [x for x in tree.ete_tree.traverse() if x.name in t_group_names] if ok else []
                 complete = ok and all(any(sx.pure == h1p for sx in x.get_sisters()) for x in fin_copies)
                 # when H1 is itself a copy of t's lineage, each new H1 copy is also a new copy of it
-                exact = ok and n_h1(tree) - n_h1(st) == len(lacking) and \
-                    len(fin_copies) == len(st.match(tp)) + (len(lacking) if h1p == tp else 0)
+                exact = ok and n_h1(tree) - n_h1(st) == len(lacking) and len(fin_copies) == len(t_group)
                 if not (complete and exact) and len(bad_ex) < 6:
                     bad_ex.append(dict(st=st.ete_tree.write(format=9), h1=h1, t=t, nfix=nfix, ok=ok,
                                        complete=complete, lacking=[v.name for v in lacking],
                                        added=(n_h1(tree) - n_h1(st)) if ok else None,
-                                       copies_in=len(st.match(tp)), copies_out=len(fin_copies),
+                                       copies_in=len(t_group), copies_out=len(fin_copies),
                                        rect=canon(tree) if tree else None))
                 stats['absent_direct_ok' if (complete and exact) else 'absent_direct_bad'] = \
                     stats.get('absent_direct_ok' if (complete and exact) else 'absent_direct_bad', 0) + 1
@@ -172,7 +174,7 @@ if __name__ == "__main__":
             miss = [v for v in cps if v is not tt and (mt_.get_sis(v) is None or mt_.get_sis(v).pure != md.h1_node.pure)]
             internal = True                    # nothing missing: strict and rectify coincide
             if miss:
-                verdicts = {len(mt_.match(v.up.pure)) == len(cps) for v in miss}
+                verdicts = {len(mt_.get_targets(v.up)) == len(cps) for v in miss}
                 stats['strict_order_dependent' if len(verdicts) > 1 else 'strict_order_independent'] += 1
                 internal = all(verdicts)
             ref_c = canon(ref)

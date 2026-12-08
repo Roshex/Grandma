@@ -444,7 +444,7 @@ def _make_plots(df_depth: pd.DataFrame, df_runs: pd.DataFrame, plots_dir: Path) 
     for (d, eng), _ in df_depth[df_depth["depth"].isin(depths)].groupby(["depth", "engine"]):
         if pd.isna(times.loc[d, eng]):
             status.loc[d, eng] = "incomplete"
-    # Median over datasets of the per-dataset ratio (robust to the mix of small and large datasets)
+    # Mean over datasets of the per-dataset ratio (robust to the mix of small and large datasets)
     piv = by_eng.pivot_table(index=["dataset", "depth"], columns="engine", values="depth_s", aggfunc="mean")
     ratio = pd.DataFrame(np.nan, index=depths, columns=engines_present)
     if prim in piv.columns:
@@ -452,11 +452,11 @@ def _make_plots(df_depth: pd.DataFrame, df_runs: pd.DataFrame, plots_dir: Path) 
             if eng in piv.columns:
                 r = (piv[eng] / piv[prim].replace(0, np.nan)).dropna()
                 if not r.empty:
-                    ratio[eng] = r.groupby(level="depth").median().reindex(depths)
+                    ratio[eng] = r.groupby(level="depth").mean().reindex(depths)
     rc.plot_ratio_and_heatmap(
         times, plots_dir / "depth_ratio_and_rank_heatmap.png", prim=prim,
         suptitle=f"Does `-e {prim}` Stay Optimal Across Iteration Depths (-m full)?",
-        group_labels=depth_labels, ratio=ratio, ratio_stat="Median per-Dataset Ratio", status=status,
+        group_labels=depth_labels, ratio=ratio, ratio_stat="Mean per-Dataset Ratio", status=status,
         heat_title="Exact-Engine Rank & Slowdown vs Depth Best (Mean Depth Time)", xrot=0,
         note=ALL_RUNS_NOTE + " INCOMPLETE = some runs of that engine did not finish the depth.",
     )

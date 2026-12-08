@@ -321,6 +321,101 @@ def test_runner_windows_liveness_and_peak_rss():
         assert rss is not None and rss > 5.0
 
 
+def test_runner_inline_generate_and_ploidies(tmp_path):
+    """[generate] runs step 1 inside runner (both inline and config=JSON) and resolves `ploidies`/`{ploidies}`
+    relative to the TOML directory regardless of CWD."""
+    exp_dir = tmp_path / "exp_bundle"
+    exp_dir.mkdir()
+    (exp_dir / "spectree.tre").write_text("(((a,(x,(y,z)<1>)<2>)<3>,b)<4>,((c,w)<5>,d)<6>)<7>;\n", encoding="utf-8")
+    (exp_dir / "ploidies.txt").write_text("x 1\n", encoding="utf-8")
+    runs_dir = tmp_path / "runs"
+
+    # 1. Inline [generate] + bare `ploidies = "ploidies.txt"` next to the TOML
+    toml_path = exp_dir / "gen_exp.toml"
+    toml_path.write_text(
+        f'name = "gen_inline"\n'
+        f'runs_dir = "{runs_dir.as_posix()}"\n'
+        f'procs = 1\n'
+        f'ploidies = "ploidies.txt"\n'
+        f'common = "-v 0"\n\n'
+        f'[generate]\n'
+        f'species_tree = "spectree.tre"\n'
+        f'seed = 7\n'
+        f'n = 6\n'
+        f'rates = {{ h_err = 0.0, dup_err = 0.0, loss_err = 0.0 }}\n\n'
+        f'[generate.datasets]\n'
+        f'none = []\n'
+        f'notw = [["<2>", "b"]]\n\n'
+        f'[configs]\n'
+        f'single = "-m single"\n'
+        f'full_pl = "-m full --nesting i -x {{ploidies}}"\n',
+        encoding="utf-8",
+    )
+
+    # Dry-run must NOT create generated datasets, yet must resolve all jobs and {ploidies}
+    dry = _call_runner("run", str(toml_path), "--dry-run").stdout
+    assert "Generate (dry-run): 2/2 dataset(s)" in dry, dry
+    assert "4 jobs (4 selected, 4 to run)" in dry, dry
+    assert not (runs_dir / "gen_inline" / "_generated").exists()
+    man_dry = json.loads((runs_dir / "gen_inline" / "manifest.json").read_text(encoding="utf-8"))
+    pl_job = next(j for j in man_dry["jobs"] if j["config"] == "full_pl")
+    x_idx = pl_job["args"].index("-x")
+    assert Path(pl_job["args"][x_idx + 1]).resolve() == (exp_dir / "ploidies.txt").resolve()
+
+    # Real run generates datasets, executes all 4 jobs, and writes distance report
+    csv_out = tmp_path / "gen_inline.csv"
+    out = _call_runner("run", str(toml_path), "-j", "2", "--csv", str(csv_out)).stdout
+    assert "Generating 2/2 dataset(s)" in out, out
+    assert (runs_dir / "gen_inline" / "_generated" / "notw" / "true_mul_tree.tre").is_file()
+    with open(csv_out, encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 4 and all(r["status"] == "ok" for r in rows), rows
+    notw_single = next(r for r in rows if r["dataset"] == "notw" and r["config"] == "single")
+    assert float(notw_single["distance"]) == 0.0
+    # ploidies.txt caps `x` at 1, so full_pl must NOT duplicate clade <2>=(x,(y,z))
+    pl_tree = (runs_dir / "gen_inline" / "notw" / "full_pl" / "final_multree.tre").read_text(encoding="utf-8")
+    assert pl_tree.count("x") == 1, pl_tree
+
+    # Re-run skips BOTH generation and finished jobs
+    again = _call_runner("run", str(toml_path), "--no-report").stdout
+    assert "Generating " not in again and "0 to run" in again, again
+
+    # 2. `[generate]` pointing at an existing JSON with `"task": "e"` (auto-picks spectree.tre beside JSON)
+    json_cfg = exp_dir / "to_generate.json"
+    json_cfg.write_text(json.dumps({
+        "task": "e", "n": 5, "rates": 0.0,
+        "datasets": {"none": [], "notw": [["<2>", "b"]]},
+    }), encoding="utf-8")
+    toml_json = exp_dir / "from_json.toml"
+    toml_json.write_text(
+        f'name = "gen_from_json"\n'
+        f'runs_dir = "{runs_dir.as_posix()}"\n'
+        f'ploidies = "ploidies.txt"\n\n'
+        f'[generate]\n'
+        f'config = "to_generate.json"\n'
+        f'seed = 9\n\n'
+        f'[configs]\n'
+        f'full_pl = "-m full --nesting i -x {{ploidies}} -v 0"\n',
+        encoding="utf-8",
+    )
+    out2 = _call_runner("run", str(toml_json), "--no-report").stdout
+    assert "Generating 2/2 dataset(s)" in out2 and "2 jobs (2 selected, 2 to run)" in out2, out2
+    assert (runs_dir / "gen_from_json" / "notw" / "full_pl" / "final_multree.tre").is_file()
+
+    # 3. Missing `ploidies` when `{ploidies}` is referenced fails cleanly
+    bad_toml = exp_dir / "bad_pl.toml"
+    bad_toml.write_text(
+        f'name = "bad_pl"\n'
+        f'runs_dir = "{runs_dir.as_posix()}"\n'
+        f'datasets = ["{(EXAMPLE / "notw").as_posix()}"]\n\n'
+        f'[configs]\n'
+        f'c = "-m single -x {{ploidies}}"\n',
+        encoding="utf-8",
+    )
+    bad = _call_runner("run", str(bad_toml), "--dry-run", check=False)
+    assert bad.returncode != 0 and "{ploidies}" in (bad.stderr + bad.stdout)
+
+
 # ================================================================================================
 # Benchmark report scripts (`scripts/engine_*_report.py`)
 # ================================================================================================

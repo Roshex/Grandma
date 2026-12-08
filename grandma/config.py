@@ -145,8 +145,8 @@ class GlobalContext:
         """
         # Certain fields should not be allowed to be changed
         forbidden_keys = {"seed", "pickles", "maps", "plot", "norun", "nolog", "bench", "sample",
-        "orth_opt", "assess_backbone", "lookahead", "breadth_max", "max_iter", "start_pt", "resume_from", "mixed_switch", "nesting",
-        "min_gt_lvs", "min_st_lvs", "root_spec", "strict_max", "allow_redun", "root_dir", "log_file", "history"}
+        "orth_opt", "assess_backbone", "lookahead", "breadth_max", "max_iter", "start_pt", "resume_from", "mixed_switch",
+        "min_gt_lvs", "min_st_lvs", "root_spec", "nesting", "strict_max", "allow_redun", "root_dir", "log_file", "history"}
         # Safety check to ensure we aren't inventing new fields
         valid_fields = {f.name for f in fields(self)}
         for key in changes:
@@ -314,7 +314,7 @@ ENGINES: Dict[str, Tuple[int, bool, bool]] = {
     'grampa': (1 | 2, True, False),
     'pw':     (1 | 2 | 8, True, False),
     'sw-pw':  (1 | 2 | 4 | 8, True, False),
-    'dp':     (1 | 2 | 8 | 16, False, False),
+    'dp':     (1 | 8 | 16, False, False),
     'sw-dp':  (1 | 2 | 4 | 8 | 16, True, False),
     'routed': (1 | 2 | 4 | 8 | 16, False, True),
     'mswdp':  (1 | 4 | 8 | 16, False, False),
