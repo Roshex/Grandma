@@ -403,7 +403,7 @@ class GranLogger:
 
             step_elapsed = f"{current_time - self.step_start_time:.5f}"
 
-            if self.benchmarks is not None:
+            if self.benchmarks is not None and status != "INFO":
                 self.benchmarks.append((step_name, step_elapsed))
             
             # Legacy logic: File gets full line, Screen gets partial update or full update

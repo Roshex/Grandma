@@ -261,7 +261,7 @@ def test_mswdp_single_mode_variants(tmp_path):
         if tag == "map_all":
             assert "scored and mapped in one pairwise pass" in log_txt, log_txt
         else:
-            assert "Engine mswdp:" in log_txt and "Building eager" not in log_txt, log_txt
+            assert "Engine mswdp skips the MUL-tree building step" in log_txt and "Building eager" not in log_txt, log_txt
 
 
 def test_mswdp_full_mode_multidepth_c3(tmp_path):
@@ -279,7 +279,7 @@ def test_mswdp_full_mode_multidepth_c3(tmp_path):
     assert (tmp_path / "mswdp" / "final_multree.tre").read_text() == (tmp_path / "routed" / "final_multree.tre").read_text()
 
     root_log = (tmp_path / "mswdp" / "grandma.log").read_text(encoding="utf-8", errors="replace")
-    assert "Multi-graft target-swept DP (TS-DP)" in root_log, root_log
+    assert "Multi-graft Target Sweep DP (TS-DP)" in root_log, root_log
     assert "On (TS-DP scores & DP canonical maps)" in root_log, root_log
 
     depth_dirs = sorted(p.name for p in (tmp_path / "mswdp").iterdir() if p.is_dir() and "." in p.name)
@@ -292,8 +292,8 @@ def test_mswdp_full_mode_multidepth_c3(tmp_path):
         assert (ms_out / "grandma-detailed.txt").read_text() == (dp_out / "grandma-detailed.txt").read_text(), dd
         log_txt = (ms_out / "grandma.log").read_text(encoding="utf-8", errors="replace")
         assert "Building eager" not in log_txt, f"Depth {dd} unexpectedly built eager multi-MTs"
-        assert "multi-graft target-swept DP (scores) and DP canonical maps" in log_txt, log_txt
-        if "multi-target candidates across" in log_txt and "and 0 multi-target" not in log_txt:
+        assert "multi-graft target-sweep DP scores and canonical maps" in log_txt, log_txt
+        if "multi-MTs" in log_txt:
             saw_multi_swept = True
     assert saw_multi_swept, "Expected at least one depth >= 1 with multi-target (c >= 3) candidates swept by mswdp"
 
@@ -425,7 +425,7 @@ def test_compound_additivity_uses_mswdp_exact_parity(tmp_path):
     assert len(d_ms) > 0, "Expected >= 1 scored compound set on 2-event synthetic dataset"
     assert d_ms == d_dp
     ms_log = (o_ms / "compound_additivity.log").read_text(encoding="utf-8", errors="replace")
-    assert "Engine mswdp:" in ms_log and "Building selected MUL-trees" in ms_log, ms_log
+    assert "Engine mswdp skips the MUL-tree building step" in ms_log and "Building selected MUL-trees" in ms_log, ms_log
 
 
 # ================================================================================================
@@ -730,8 +730,8 @@ def test_adaptive_high_demand_thresholds_and_auto_sweep_fallback(tmp_path, monke
             (out / "grandma.log").read_text(),
         )
 
-    assert "adaptive high map demand" not in outputs["normal_sweep"][3]
-    assert "adaptive high map demand" in outputs["auto_1pass"][3]
+    assert "Adaptive high map demand" not in outputs["normal_sweep"][3]
+    assert "Adaptive high map demand" in outputs["auto_1pass"][3]
     assert outputs["normal_sweep"][0] == outputs["auto_1pass"][0]
     _score_cols = lambda txt: [tuple(l.split("\t")[:4]) for l in txt.splitlines()[1:] if l.strip()]
     assert _score_cols(outputs["normal_sweep"][1]) == _score_cols(outputs["auto_1pass"][1])
