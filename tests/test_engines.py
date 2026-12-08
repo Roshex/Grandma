@@ -570,7 +570,7 @@ def test_use_dp_bit_unifies_scores_and_canonical_maps(tmp_path):
     assert ENGINES["grampa"] == (1 | 2, True, False)
     assert ENGINES["pw"] == (1 | 2 | 8, True, False)
     assert ENGINES["sw-pw"] == (1 | 2 | 4 | 8, True, False)
-    assert ENGINES["dp"] == (1 | 2 | 8 | 16, False, False)
+    assert ENGINES["dp"] == (1 | 8 | 16, False, False)
     assert ENGINES["sw-dp"] == (1 | 2 | 4 | 8 | 16, True, False)
     assert ENGINES["routed"] == (1 | 2 | 4 | 8 | 16, False, True)
     assert ENGINES["mswdp"] == (1 | 4 | 8 | 16, False, False)

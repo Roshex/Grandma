@@ -18,7 +18,7 @@ flowchart TD
     D --> D1["grampa: optim=3 (1|2)\ncap=15, auto=F\n(const, all tied maps)"]
     D --> D2["pw: optim=11 (1|2|8)\ncap=15, auto=F\n(exact, all tied maps)"]
     D --> D3["sw-pw: optim=15 (1|2|4|8)\ncap=15, auto=F\n(exact, all tied maps)"]
-    D --> D4["dp: optim=27 (1|2|8|16)\ncap=NO_CAP, auto=F\n(exact, canonical alpha*)"]
+    D --> D4["dp: optim=25 (1|8|16)\ncap=NO_CAP, auto=F\n(exact, canonical alpha*)"]
     D --> D5["sw-dp: optim=31 (1|2|4|8|16)\ncap=15, auto=F\n(exact, canonical alpha*)"]
     D --> D6["routed: optim=31 (1|2|4|8|16)\ncap=NO_CAP, auto=T\n(exact, canonical alpha*)"]
     D --> D7["mswdp [DEFAULT]: optim=29 (1|4|8|16)\ncap=NO_CAP, auto=F\n(exact, canonical alpha*)"]

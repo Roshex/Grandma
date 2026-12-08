@@ -278,14 +278,15 @@ def test_model_and_rectify_multicopy_targets_regression(tmp_path):
 
     # End-to-end check on simulated `full` (<2>->b, y->x) and `semi` (<2>->b, w-><1>):
     # full_m places y|0.1 -> [x, x|0.1] in one step; full_r/full_s place y|0.1 -> x|0.1 + nested fix -> x.
-    gen_dir = REPO / "data" / "gen_test"
+    spec_file = tmp_path / "species.tre"
+    spec_file.write_text("(((a,(x,(y,z)<1>)<2>)<3>,b)<4>,((c,w)<5>,d)<6>)<7>;\n")
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({
         "task": "g", "n": 15, "rates": {"h_err": 0.0, "dup_err": 0.0, "loss_err": 0.0},
         "datasets": {"full": [["<2>", "b"], ["y", "x"]], "semi": [["<2>", "b"], ["w", "<1>"]]},
     }))
     sim_dir = tmp_path / "sim"
-    grandma("-s", gen_dir / "spectree.tre", "--generate", plan, "-o", sim_dir, "--seed", "42", "-v", "0")
+    grandma("-s", spec_file, "--generate", plan, "-o", sim_dir, "--seed", "42", "-v", "0")
 
     for ds in ("full", "semi"):
         d = sim_dir / ds
