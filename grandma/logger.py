@@ -328,7 +328,7 @@ class GranLogger:
                 self.parent_logger.assimilate(worker_log_path, warnings)
 
     def space(self, s: Any, width: int) -> str:
-        return str(s) + " " * (width - len(str(s)))
+        return str(s) + " " * max(1, width - len(str(s)))
 
     def get_date_time(self) -> str:
         return datetime.datetime.now().strftime("%m.%d.%Y  %H:%M:%S")
@@ -375,6 +375,10 @@ class GranLogger:
             mem_str = str(mem)
             vmem_str = str(vmem)
 
+        if status == "INFO":
+            full_update = True
+            step_name = status+": "+step_name
+
         if status == "In progress...":
             # Step start
             self.step_active = True
@@ -413,6 +417,8 @@ class GranLogger:
             ]
             if HAS_PSUTIL:
                 full_parts += [mem_str, vmem_str]
+            if status == "INFO":
+                full_parts = full_parts[:3]
             
             file_line = "".join([self.space(p, w) for p, w in zip(full_parts, col_widths)])
             
@@ -632,7 +638,7 @@ class GranLogger:
                     log_(space("Engine routing policy:", pad) + "Sweep or DP per gene tree; enumeration or DP per pair")
                 if mode != "check-nums":
                     method_str = (
-                        "Multi-graft target-swept DP (TS-DP)" if tcf.engine == 'mswdp' else
+                        "Multi-graft Target Sweep DP (TS-DP)" if tcf.engine == 'mswdp' else
                         "Routed (Target Sweep + Pairwise DP)" if (tcf.auto_route and tcf.use_sweep) else
                         "Target Sweep" if tcf.use_sweep else "Pairwise"
                     )

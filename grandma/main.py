@@ -975,10 +975,10 @@ class Engine:
             rec = fm.assimilate_batch(batch, i, self.tcf.n_best, force_pass=True,
                                       apply_filters=False, check_serial=perm_tcf)[0]
             if not rec.events:
-                self.flow_logger.log(f"Nested Fix {i}.{j}: no MUL-tree could be built for H1 -> "
-                                     f"'{target}' (ploidy or redundancy constraints). Copy not placed.", 'w')
                 if rec.res is not None:
                     rec.iter_logger.end_report(*rec.min_repr)
+                self.flow_logger.log(f"Nested Fix {i}.{j}: no MUL-tree could be built for H1 -> "
+                                     f"'{target}' (ploidy or redundancy constraints). Copy not placed.", 'w')
                 continue
 
             event = rec.events[0]
@@ -1048,10 +1048,17 @@ class Engine:
                 # The last unblocked event relabels the task's gene trees in place; the
                 # others work on copies taken before that happens.
                 last_idx = unblocked[-1][0] if unblocked else None
+                relabelled = []
                 for ev in unblocked:
                     next_mt, next_gts, targets = fm.relabel_problem(
                         depth, rec.res, ev, iter_out=rec.iter_out, iter_logger=rec.iter_logger,
                         copy_gts=(ev[0] != last_idx))
+                    relabelled.append((ev, next_mt, next_gts, targets))
+                # Close this task's log (summary + END TASK LOG) right after its handoff
+                # step, before running any nested-fix sub-tasks (depth, 1), (depth, 2), ...
+                rec.iter_logger.end_report(*rec.min_repr)
+
+                for ev, next_mt, next_gts, targets in relabelled:
                     state = ev[2]
                     if targets:
                         next_mt, next_gts, state, perm_tcf, chain_end = self.autocorrect(
@@ -1069,7 +1076,6 @@ class Engine:
                         self.recovered.append((next_mt.mt, next_gts, (depth + 1, 0), state))
                         continue
                     next_frontier.append((next_mt.mt, next_gts, (depth + 1, 0), state))
-                rec.iter_logger.end_report(*rec.min_repr)
 
             if next_frontier and hold is None and self._checkpointing and (depth + 1) < self.ctx.max_iter:
                 fm.save_checkpoint(depth + 1, 'serial', next_frontier, perm_tcf)

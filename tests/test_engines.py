@@ -299,7 +299,7 @@ def test_mswdp_full_mode_multidepth_c3(tmp_path):
 
 
 def test_mswdp_serial_dedup_latch_propagates(tmp_path):
-    """run_mswdp must propagate dedup_latch_next=False from _dedup_views to gene_mgr when duplicate
+    """run_mswdp must propagate dedup_latch_next=False from _ensure_dedup to gene_mgr when duplicate
     gene trees exist (>=5%), so depth >= 1 in -m full does not falsely disable dedup."""
     d = EXAMPLE / "full"
     gt_lines = [l for l in (d / "gene_trees.tre").read_text().splitlines() if l.strip()]
@@ -310,8 +310,70 @@ def test_mswdp_serial_dedup_latch_propagates(tmp_path):
     grandma("-s", d / "species_tree.tre", "-g", dup_gts, "-o", out, "-m", "full", "-i", "2", "-v", "3")
     d0_log = (out / "0.0" / "output" / "grandma.log").read_text(encoding="utf-8", errors="replace")
     d1_log = (out / "1.0" / "output" / "grandma.log").read_text(encoding="utf-8", errors="replace")
-    assert "[mswdp] Gene-tree de-duplication:" in d0_log, d0_log
-    assert "[mswdp] Gene-tree de-duplication:" in d1_log, f"Dedup falsely latched off at depth 1!\n{d1_log}"
+    d0_lines = [l for l in d0_log.splitlines() if "De-duplicating gene trees" in l]
+    d1_lines = [l for l in d1_log.splitlines() if "De-duplicating gene trees" in l]
+    assert len(d0_lines) == 1 and "labelled topologies (" in d0_lines[0], d0_log
+    assert len(d1_lines) == 1 and "labelled topologies (" in d1_lines[0], f"Dedup falsely latched off at depth 1!\n{d1_log}"
+
+
+def test_dedup_logs_once_as_task_step_across_engines(tmp_path, monkeypatch):
+    """Every engine with dedup enabled logs 'De-duplicating gene trees' with
+    'Success: x labelled topologies (y%)' exactly once per task — including routed with
+    both light and heavy gene trees across single-only and multi-MT depths — while dedup-off
+    (--optim 28) logs it zero times."""
+    import re
+    import grandma.ops as ops_mod
+
+    step_re = re.compile(r"De-duplicating gene trees\s+Success: (\d+) labelled topologies \((\d+\.\d+)%\)")
+    d = EXAMPLE / "full"
+    gt_lines = [l for l in (d / "gene_trees.tre").read_text().splitlines() if l.strip()]
+    dup_gts = tmp_path / "dup.tre"
+    dup_gts.write_text("\n".join(gt_lines * 2) + "\n", encoding="utf-8")
+
+    # 1. All 7 engines on single mode: exactly 1 step line each, identical (kept, pct).
+    seen = set()
+    for eng in ENGINES:
+        out = tmp_path / f"single_{eng}"
+        grandma("-s", d / "species_tree.tre", "-g", dup_gts, "-o", out, "-m", "single", "-e", eng, "-v", "0")
+        log = (out / "grandma.log").read_text(encoding="utf-8", errors="replace")
+        hits = [l for l in log.splitlines() if "De-duplicating" in l or "labelled topologies" in l]
+        assert len(hits) == 1, (eng, hits)
+        m = step_re.search(hits[0])
+        assert m, hits[0]
+        seen.add((int(m.group(1)), m.group(2)))
+    assert len(seen) == 1, f"Engines disagreed on dedup stats: {seen}"
+
+    # 2. Dedup off (--optim 28): 0 dedup step lines.
+    out_off = tmp_path / "single_off"
+    grandma("-s", d / "species_tree.tre", "-g", dup_gts, "-o", out_off, "-m", "single", "--optim", "28", "-v", "0")
+    log_off = (out_off / "grandma.log").read_text(encoding="utf-8", errors="replace")
+    assert "De-duplicating" not in log_off
+
+    # 3. Routed with forced heavy + light split at depth 0 (single-only) and depth 1 (with eager multi-MTs):
+    #    exactly 1 dedup step per depth, and exact score parity with mswdp.
+    orig_route = ops_mod.GeneTreeManager.route_by_sweep_work
+
+    def _split_half_heavy(self, gts, *a, **kw):
+        orig_route(self, gts, *a, **kw)
+        by_sig = {}
+        for g, t in gts.items():
+            by_sig.setdefault(t.canon_sig, []).append(g)
+        sigs = list(by_sig)
+        return {g for s in sigs[:max(1, len(sigs) // 2)] for g in by_sig[s]}
+
+    monkeypatch.setattr(ops_mod.GeneTreeManager, "route_by_sweep_work", _split_half_heavy)
+    out_routed = tmp_path / "routed_heavy"
+    grandma("-s", d / "species_tree.tre", "-g", dup_gts, "-o", out_routed,
+            "-m", "full", "-i", "2", "-e", "routed", "-v", "0")
+    out_mswdp = tmp_path / "mswdp_ref"
+    grandma("-s", d / "species_tree.tre", "-g", dup_gts, "-o", out_mswdp,
+            "-m", "full", "-i", "2", "-e", "mswdp", "-v", "0")
+
+    for depth in ("0.0", "1.0"):
+        dlog = (out_routed / depth / "output" / "grandma.log").read_text(encoding="utf-8", errors="replace")
+        hits = [l for l in dlog.splitlines() if "De-duplicating" in l or "labelled topologies" in l]
+        assert len(hits) == 1 and step_re.search(hits[0]), (depth, hits)
+        assert scores_dict(out_routed / depth / "output") == scores_dict(out_mswdp / depth / "output"), depth
 
 
 def test_mswdp_with_a_cap_has_no_enumeration_limit(tmp_path):

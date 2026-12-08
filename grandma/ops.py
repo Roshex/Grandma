@@ -24,7 +24,7 @@ ARCHIVE_COMPRESSLEVEL = 2
 MAX_LG_COMB = 24
 
 def plan_dedup(gene_trees: Dict[int, FlatTree], threshold: float, enabled: bool=True, latched_off: bool=False,
-               logger: Optional[GranLogger]=None, label: str=""):
+               logger: Optional[GranLogger]=None):
     """
     Returns (rep_of, latch_off_downstream).
 
@@ -41,6 +41,10 @@ def plan_dedup(gene_trees: Dict[int, FlatTree], threshold: float, enabled: bool=
     if not enabled or latched_off or not gene_trees or threshold >= 1.0:
         return {}, True
 
+    step = f"De-duplicating gene trees"
+    if logger is not None:
+        logger.report_step(step, "In progress...")
+
     first, rep_of = {}, {}
     for idx, gt in gene_trees.items():
         rep = first.setdefault(gt.canon_sig, idx)
@@ -50,12 +54,12 @@ def plan_dedup(gene_trees: Dict[int, FlatTree], threshold: float, enabled: bool=
     frac = len(rep_of) / len(gene_trees)
     latch = frac < threshold
     if logger is not None:
-        tag = f"{label} " if label else ""
         kept = len(gene_trees) - len(rep_of)
-        tail = (f" < {100*threshold:.1f}% threshold - used here, disabled "
-                f"for subsequent iterations." if latch else ".")
-        logger.log(f"{tag}Gene-tree de-duplication: {len(gene_trees)} trees -> {kept} "
-                f"distinct labelled topologies ({100*frac:.1f}%){tail}", 'i')
+        logger.report_step(step, f"Success: {kept} labelled topologies ({100*frac:.1f}%)")
+        if latch:
+            logger.report_step(
+                f"Duplicate rate ({100*frac:.1f}%) < {100*threshold:.1f}% threshold - "
+                f"used here, disabled for subsequent iterations", "INFO")
     return rep_of, latch
 
 
@@ -1154,7 +1158,8 @@ class MulTreeManager:
             return {}, [], [], {} # Returns empty dict to signal main.py to exit
 
         if sweep_mode:
-            self.logger.log("Sweep mode enabled: skipping MUL-tree building step.", 'i')
+            engine = "mswdp" if self.tcf.engine == "mswdp" else "sweep"
+            self.logger.report_step(f"Engine {engine} skips the MUL-tree building step", 'INFO')
             return (mt_meta, single, multi), h1_resolved, h2_resolved, self.ploidies
 
         # --- BUILDING STEP ---
@@ -1760,19 +1765,19 @@ class GeneTreeManager:
         check-nums mode consumes."""
         return self.tcf.mode == "check-nums" or getattr(self.tcf, 'write_checknums', False)
 
-    def collapse_groups(self, mul_trees: Dict[int, MulTree], gene_trees: Dict[int, SmrtTree], registry: NameRegistry, label: str = ''):
+    def collapse_groups(self, mul_trees: Dict[int, MulTree], gene_trees: Dict[int, SmrtTree], registry: NameRegistry,
+                        label: str = '', rep_of: Optional[Dict[int, int]] = None):
         """
         Computes groups for all MUL-trees and dumps them to pickle immediately.
         Returns (fails_by_mt, counts_by_mt, reused_mt_ids); the counts feed
         filter_and_check directly so it never has to read the pickles back.
+        If `rep_of` is supplied (already decided earlier in this task), it is reused
+        (restricted to `gene_trees`) without re-running or re-logging de-duplication.
         """
         tcf = self.tcf
         pickle_dir = tcf.pickle_dir
         self.unpack_archive_(pickle_dir)
         pickle_dir.mkdir(parents=True, exist_ok=True)
-
-        step = f"Collapsing {label}gene tree groupings"
-        self.logger.report_step(step, "In progress...")
 
         # --- PRIME CACHES BEFORE FORKING ------------------------------------------
         # linearize() registers every species name, full leaf name and internal name, so
@@ -1781,12 +1786,21 @@ class GeneTreeManager:
         # are only ever traversed, never LCA-queried. Reconciliation reuses them as-is.
         for gt in gene_trees.values():
             gt.make_flat(registry)
-        # ONE decision for the whole task; reconcile reuses it rather than re-deciding.
-        self.rep_of, self.dedup_latch_next = plan_dedup(
-            gene_trees, self.dedup_threshold, enabled=tcf.dedup_gts,
-            latched_off=getattr(tcf, 'dedup_latch', False),
-            logger=self.logger)
-        if self.rep_of:
+        # ONE decision for the whole task; reconcile and later collapse_groups calls reuse it.
+        # Run before starting the Collapsing step so the De-duplicating step logs cleanly on its own row.
+        if rep_of is None:
+            self.rep_of, self.dedup_latch_next = plan_dedup(
+                gene_trees, self.dedup_threshold, enabled=tcf.dedup_gts,
+                latched_off=getattr(tcf, 'dedup_latch', False),
+                logger=self.logger)
+            active_rep_of = self.rep_of
+        else:
+            active_rep_of = {g: r for g, r in rep_of.items() if g in gene_trees and r in gene_trees}
+
+        step = f"Collapsing {label}gene tree groupings"
+        self.logger.report_step(step, "In progress...")
+
+        if active_rep_of:
             # canon is computed from the flat tree, which __getstate__ does not ship;
             # priming it here is what lets the workers use it without rebuilding.
             for gt in gene_trees.values():
@@ -1816,7 +1830,7 @@ class GeneTreeManager:
         counts_by_mt: Dict[int, Dict[int, Tuple[int, int, float]]] = {}
 
         state = {'trees': gene_trees, 'registry': registry, 'group_cap': cap,
-            'want_counts': want_counts, 'rep_of': self.rep_of, 'rule': tcf.unit_rule,
+            'want_counts': want_counts, 'rep_of': active_rep_of, 'rule': tcf.unit_rule,
             'cap_by_work': tcf.cap_by_work, 'use_exact': tcf.use_exact,
             'pickle_dir': str(pickle_dir), 'run_prefix': tcf.run_prefix,
             'weights': tuple(tcf.weights), 'use_dp': tcf.use_dp}
